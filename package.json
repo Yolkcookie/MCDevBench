@@ -2,7 +2,7 @@
     "name": "mcdev-tools",
     "displayName": "MC Dev Tools",
     "description": "基于 MCDevTool、NetherLink 与 mcdev-tools 深度整合的网易我的世界 PC/PE 一体化 VS Code 开发扩展。",
-    "version": "0.2.2",
+    "version": "0.2.3",
     "license": "MIT AND BSD-3-Clause",
     "author": "Yolkcookie",
     "publisher": "Yolkcookie",

@@ -4,6 +4,7 @@ import {
   ManagedRuntimeSession,
   NetherLinkSimulatorFrame,
   NetherLinkStateSnapshot,
+  NetherLinkStreamCodecMode,
   NlkExecResult,
   NlkUiControl,
   NlkUiQueryResult,
@@ -22,13 +23,24 @@ interface TouchRipple {
   kind: 'tap' | 'hold';
 }
 
-interface DragVector {
+interface LiveTouchSession {
+  pointerId: number;
   startX: number;
   startY: number;
+  startClientX: number;
+  startClientY: number;
   curX: number;
   curY: number;
   startedAt: number;
+  exceededSlop: boolean;
+  isLiveStreamTouch: boolean;
+  rafId: number | null;
+  pendingMove: boolean;
+  keepAliveTimer: number | null;
 }
+
+const TOUCH_SLOP_PX = 5;
+const LIVE_TOUCH_KEEPALIVE_MS = 3000;
 
 const NETHERLINK_PREFIX = 'netherlink-';
 
@@ -97,12 +109,12 @@ export default function GameViewportApp() {
   const [actionError, setActionError] = useState<string | null>(null);
 
   const [ripples, setRipples] = useState<TouchRipple[]>([]);
-  const [dragVec, setDragVec] = useState<DragVector | null>(null);
 
   const anchorRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLDivElement>(null);
   const streamCanvasRef = useRef<HTMLCanvasElement>(null);
   const streamPlayerRef = useRef<NetherLinkStreamPlayer | null>(null);
+  const liveTouchRef = useRef<LiveTouchSession | null>(null);
   const rippleSeqRef = useRef(1);
   const lastKeyDispatchAtRef = useRef<Record<string, number>>({});
 
@@ -142,24 +154,33 @@ export default function GameViewportApp() {
       (activeNlkDevice ? activeNlkDevice.online && activeNlkDevice.game?.phase === 'in_world' : activeSession?.state === 'running'),
   );
 
-  const rawRefreshMs =
-    activeNlkDeviceId && nlkSnapshot?.deviceRefreshMs?.[activeNlkDeviceId] !== undefined
-      ? nlkSnapshot.deviceRefreshMs[activeNlkDeviceId]
-      : nlkSnapshot?.autoRefreshMs;
-  const autoRefreshMs =
-    rawRefreshMs !== undefined && [-1, 500, 1000, 1500].includes(rawRefreshMs) ? rawRefreshMs : -1;
+  const rawCodecMode =
+    activeNlkDeviceId && nlkSnapshot?.deviceCodecModes?.[activeNlkDeviceId] !== undefined
+      ? nlkSnapshot.deviceCodecModes[activeNlkDeviceId]
+      : nlkSnapshot?.streamCodecMode;
+  const desiredCodecMode: NetherLinkStreamCodecMode =
+    rawCodecMode === 'h265' || rawCodecMode === 'h264' || rawCodecMode === 'mjpeg'
+      ? rawCodecMode
+      : 'auto';
+  const desiredCodecModeRef = useRef(desiredCodecMode);
+  desiredCodecModeRef.current = desiredCodecMode;
+
+  const rawSelectedFps =
+    activeNlkDeviceId && nlkSnapshot?.deviceStreamFps?.[activeNlkDeviceId] !== undefined
+      ? nlkSnapshot.deviceStreamFps[activeNlkDeviceId]
+      : nlkSnapshot?.streamFps;
+  const selectedFpsOption =
+    rawSelectedFps !== undefined && [0, 60, 45, 30, 15].includes(rawSelectedFps) ? rawSelectedFps : 0;
+
   const lastCaptureElapsedMs = activeFrame?.captureElapsedMs ?? 300;
   const lastFrameAt = activeFrame?.capturedAt ?? 0;
 
   const desiredStreamFps = useMemo(() => {
-    if (autoRefreshMs === 500) {
-      return 2;
-    }
-    if (autoRefreshMs === 1000 || autoRefreshMs === 1500) {
-      return 1;
+    if (selectedFpsOption > 0) {
+      return selectedFpsOption;
     }
     return activeNlkDevice?.route === 'usb' ? 50 : 35;
-  }, [autoRefreshMs, activeNlkDevice?.route]);
+  }, [selectedFpsOption, activeNlkDevice?.route]);
   const desiredStreamFpsRef = useRef(desiredStreamFps);
   desiredStreamFpsRef.current = desiredStreamFps;
 
@@ -312,6 +333,7 @@ export default function GameViewportApp() {
       token: streamEndpoint.token,
       deviceId: devId,
       fps: desiredStreamFpsRef.current,
+      codecMode: desiredCodecModeRef.current,
       maxEdge: 960,
     });
 
@@ -328,10 +350,14 @@ export default function GameViewportApp() {
     };
   }, [isCrossPlatformTab, inWorld, activeNlkDeviceId, streamEndpoint, isLegacyStreamFallback]);
 
-  // 左侧面板切换刷新档位时，动态热更新流帧率而不中断视频流
+  // 左侧面板切换编码模式或帧率档位时，动态热更新编码器与目标帧率
   useEffect(() => {
     streamPlayerRef.current?.updateTargetFps(desiredStreamFps);
   }, [desiredStreamFps]);
+
+  useEffect(() => {
+    streamPlayerRef.current?.updateCodecMode(desiredCodecMode);
+  }, [desiredCodecMode]);
 
   // 旧版 APK 兼容保底：仅当实时流不可用（isLegacyStreamFallback）时启用单帧轮询
   useEffect(() => {
@@ -339,36 +365,26 @@ export default function GameViewportApp() {
       return;
     }
 
-    if (autoRefreshMs === -1) {
-      const adaptiveDelay = lastFrameAt === 0
-        ? 80
-        : Math.max(200, Math.min(800, Math.round(lastCaptureElapsedMs * 0.55)));
-      const nextTimer = window.setTimeout(() => {
-        vscode.postMessage({
-          type: 'netherlinkCapture',
-          deviceId: activeNlkDeviceId,
-        });
-      }, adaptiveDelay);
-      const watchdog = window.setInterval(() => {
-        vscode.postMessage({
-          type: 'netherlinkCapture',
-          deviceId: activeNlkDeviceId,
-        });
-      }, 2200);
-      return () => {
-        window.clearTimeout(nextTimer);
-        window.clearInterval(watchdog);
-      };
-    }
-
-    const timer = window.setInterval(() => {
+    const adaptiveDelay = lastFrameAt === 0
+      ? 80
+      : Math.max(200, Math.min(800, Math.round(lastCaptureElapsedMs * 0.55)));
+    const nextTimer = window.setTimeout(() => {
       vscode.postMessage({
         type: 'netherlinkCapture',
         deviceId: activeNlkDeviceId,
       });
-    }, autoRefreshMs);
-    return () => window.clearInterval(timer);
-  }, [isCrossPlatformTab, inWorld, isLegacyStreamFallback, autoRefreshMs, activeNlkDeviceId, lastFrameAt, lastCaptureElapsedMs]);
+    }, adaptiveDelay);
+    const watchdog = window.setInterval(() => {
+      vscode.postMessage({
+        type: 'netherlinkCapture',
+        deviceId: activeNlkDeviceId,
+      });
+    }, 2200);
+    return () => {
+      window.clearTimeout(nextTimer);
+      window.clearInterval(watchdog);
+    };
+  }, [isCrossPlatformTab, inWorld, isLegacyStreamFallback, activeNlkDeviceId, lastFrameAt, lastCaptureElapsedMs]);
 
   // 跨端测试标签激活时：支持键盘直接控制（WASD 移动、空格跳跃、方向键转视角、E 背包、Esc/Backspace 返回）
   useEffect(() => {
@@ -557,7 +573,32 @@ export default function GameViewportApp() {
     return [x, y];
   };
 
-  // 自然鼠标触控：轻点=点击(tap)，原地按住≥450ms=长按(hold)，按住拖动=滑动(swipe)
+  const cleanupLiveTouchSession = useCallback((sendCancel: boolean) => {
+    const session = liveTouchRef.current;
+    if (!session) {
+      return;
+    }
+    liveTouchRef.current = null;
+    if (session.rafId !== null) {
+      window.cancelAnimationFrame(session.rafId);
+      session.rafId = null;
+    }
+    if (session.keepAliveTimer !== null) {
+      window.clearInterval(session.keepAliveTimer);
+      session.keepAliveTimer = null;
+    }
+    if (sendCancel && session.isLiveStreamTouch) {
+      streamPlayerRef.current?.sendTouch('cancel', session.curX, session.curY);
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      cleanupLiveTouchSession(true);
+    };
+  }, [cleanupLiveTouchSession, activeNlkDeviceId, inWorld]);
+
+  // 实时触控流：按下立即触发 ACTION_DOWN，拖动实时同步发送 ACTION_MOVE（无轨迹划线），松手立即触发 ACTION_UP
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!inWorld || e.button !== 0) {
       return;
@@ -566,43 +607,107 @@ export default function GameViewportApp() {
     if (!pt) {
       return;
     }
-    e.currentTarget.setPointerCapture(e.pointerId);
+    cleanupLiveTouchSession(true);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // 忽略异常
+    }
     setActionError(null);
-    setDragVec({
+
+    const player = streamPlayerRef.current;
+    const isLiveStreamTouch = Boolean(player && player.isConnected && !isLegacyStreamFallback);
+
+    const session: LiveTouchSession = {
+      pointerId: e.pointerId,
       startX: pt[0],
       startY: pt[1],
+      startClientX: e.clientX,
+      startClientY: e.clientY,
       curX: pt[0],
       curY: pt[1],
       startedAt: Date.now(),
-    });
+      exceededSlop: false,
+      isLiveStreamTouch,
+      rafId: null,
+      pendingMove: false,
+      keepAliveTimer: null,
+    };
+    liveTouchRef.current = session;
+
+    if (isLiveStreamTouch) {
+      player!.sendTouch('down', pt[0], pt[1]);
+      session.keepAliveTimer = window.setInterval(() => {
+        if (liveTouchRef.current === session) {
+          streamPlayerRef.current?.sendTouch('move', session.curX, session.curY);
+        }
+      }, LIVE_TOUCH_KEEPALIVE_MS);
+    }
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!dragVec) {
+    const session = liveTouchRef.current;
+    if (!session || session.pointerId !== e.pointerId) {
       return;
     }
     const pt = toNormalizedPoint(e.clientX, e.clientY);
     if (!pt) {
       return;
     }
-    setDragVec((prev) => (prev ? { ...prev, curX: pt[0], curY: pt[1] } : null));
+    session.curX = pt[0];
+    session.curY = pt[1];
+
+    if (!session.exceededSlop) {
+      const movedPx = Math.hypot(e.clientX - session.startClientX, e.clientY - session.startClientY);
+      if (movedPx < TOUCH_SLOP_PX) {
+        return;
+      }
+      session.exceededSlop = true;
+    }
+
+    if (session.isLiveStreamTouch) {
+      session.pendingMove = true;
+      if (session.rafId === null) {
+        session.rafId = window.requestAnimationFrame(() => {
+          session.rafId = null;
+          if (liveTouchRef.current === session && session.pendingMove) {
+            session.pendingMove = false;
+            streamPlayerRef.current?.sendTouch('move', session.curX, session.curY);
+          }
+        });
+      }
+    }
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!dragVec) {
+    const session = liveTouchRef.current;
+    if (!session || session.pointerId !== e.pointerId) {
       return;
     }
-    const pt = toNormalizedPoint(e.clientX, e.clientY) ?? [dragVec.curX, dragVec.curY];
-    const dist = Math.hypot(pt[0] - dragVec.startX, pt[1] - dragVec.startY);
-    const heldMs = Date.now() - dragVec.startedAt;
-    setDragVec(null);
+    const pt = toNormalizedPoint(e.clientX, e.clientY) ?? [session.curX, session.curY];
+    const heldMs = Date.now() - session.startedAt;
+    cleanupLiveTouchSession(false);
 
+    if (session.isLiveStreamTouch) {
+      const finalX = session.exceededSlop ? pt[0] : session.startX;
+      const finalY = session.exceededSlop ? pt[1] : session.startY;
+      if (session.exceededSlop) {
+        streamPlayerRef.current?.sendTouch('move', finalX, finalY);
+      } else if (heldMs < 380) {
+        spawnRipple(finalX, finalY, 'tap');
+      }
+      streamPlayerRef.current?.sendTouch('up', finalX, finalY);
+      return;
+    }
+
+    // 旧版未升级 APK 的兼容保底路径（同样无划线）
+    const dist = Math.hypot(pt[0] - session.startX, pt[1] - session.startY);
     if (dist >= 0.035) {
       vscode.postMessage({
         type: 'netherlinkSwipe',
         deviceId: activeNlkDeviceId,
-        x1: dragVec.startX,
-        y1: dragVec.startY,
+        x1: session.startX,
+        y1: session.startY,
         x2: pt[0],
         y2: pt[1],
         durationMs: Math.min(1800, Math.max(160, heldMs)),
@@ -618,6 +723,14 @@ export default function GameViewportApp() {
         holdMs: isHold ? Math.max(600, heldMs) : undefined,
       });
     }
+  };
+
+  const handlePointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
+    const session = liveTouchRef.current;
+    if (!session || session.pointerId !== e.pointerId) {
+      return;
+    }
+    cleanupLiveTouchSession(true);
   };
 
   const queryUi = (overrideText?: string, overrideAll?: boolean) => {
@@ -713,23 +826,9 @@ export default function GameViewportApp() {
         <div className="gv-bar-right">
           {isCrossPlatformTab ? (
             <>
-              {!isLegacyStreamFallback && activeStreamMetrics && (
-                <span
-                  className="gv-codec-pill"
-                  title={`${activeStreamMetrics.codec.toUpperCase()}${
-                    activeStreamMetrics.encoder ? ` (${activeStreamMetrics.encoder})` : ''
-                  }${activeStreamMetrics.fps > 0 ? ` · ${activeStreamMetrics.fps} FPS` : ''}`}
-                >
-                  {activeStreamMetrics.codec === 'h265'
-                    ? 'H.265'
-                    : activeStreamMetrics.codec === 'h264'
-                      ? 'H.264'
-                      : 'MJPEG'}
-                </span>
-              )}
               <span className="gv-hint">
                 {isZh
-                  ? '鼠标点击/长按/拖拽触控 · WASD 移动 · 方向键视角 · Space 跳跃 · E 背包 · Esc 返回'
+                  ? '鼠标点击/长按/实时拖动 · WASD 移动 · 方向键视角 · Space 跳跃 · E 背包 · Esc 返回'
                   : 'Mouse tap/hold/drag · WASD move · Arrows look · Space jump · E bag · Esc back'}
               </span>
               <button
@@ -800,6 +899,8 @@ export default function GameViewportApp() {
                 onPointerDown={handlePointerDown}
                 onPointerMove={handlePointerMove}
                 onPointerUp={handlePointerUp}
+                onPointerCancel={handlePointerCancel}
+                onLostPointerCapture={handlePointerCancel}
               >
                 <canvas ref={streamCanvasRef} className="gv-stream-canvas" />
 
@@ -814,21 +915,6 @@ export default function GameViewportApp() {
                   <div className="gv-ui-highlight" style={highlightStyle}>
                     <span>{hoveredControl?.text || hoveredControl?.path}</span>
                   </div>
-                )}
-
-                {dragVec && (
-                  <svg className="gv-drag-overlay" viewBox="0 0 1000 1000" preserveAspectRatio="none">
-                    <line
-                      x1={dragVec.startX * 1000}
-                      y1={dragVec.startY * 1000}
-                      x2={dragVec.curX * 1000}
-                      y2={dragVec.curY * 1000}
-                      stroke="#4fc1ff"
-                      strokeWidth="6"
-                      strokeLinecap="round"
-                    />
-                    <circle cx={dragVec.curX * 1000} cy={dragVec.curY * 1000} r="14" fill="#4fc1ff" />
-                  </svg>
                 )}
 
                 {ripples.map((r) => (
@@ -847,6 +933,8 @@ export default function GameViewportApp() {
                 onPointerDown={handlePointerDown}
                 onPointerMove={handlePointerMove}
                 onPointerUp={handlePointerUp}
+                onPointerCancel={handlePointerCancel}
+                onLostPointerCapture={handlePointerCancel}
               >
                 <img src={activeFrame.imageDataUrl} alt="Cross-Platform Game Screen" draggable={false} />
 
@@ -854,21 +942,6 @@ export default function GameViewportApp() {
                   <div className="gv-ui-highlight" style={highlightStyle}>
                     <span>{hoveredControl?.text || hoveredControl?.path}</span>
                   </div>
-                )}
-
-                {dragVec && (
-                  <svg className="gv-drag-overlay" viewBox="0 0 1000 1000" preserveAspectRatio="none">
-                    <line
-                      x1={dragVec.startX * 1000}
-                      y1={dragVec.startY * 1000}
-                      x2={dragVec.curX * 1000}
-                      y2={dragVec.curY * 1000}
-                      stroke="#4fc1ff"
-                      strokeWidth="6"
-                      strokeLinecap="round"
-                    />
-                    <circle cx={dragVec.curX * 1000} cy={dragVec.curY * 1000} r="14" fill="#4fc1ff" />
-                  </svg>
                 )}
 
                 {ripples.map((r) => (
@@ -893,8 +966,8 @@ export default function GameViewportApp() {
                 </div>
                 <div className="gv-placeholder-desc">
                   {isZh
-                    ? '进入世界后将在此直接显示画面，可在左侧“跨端测试”面板调整刷新率或点击“刷新画面”。'
-                    : 'Screen frames will appear once in world. Adjust refresh rate in the left Cross-Platform Test panel.'}
+                    ? '进入世界后将在此直接显示实时画面，可在左侧“设备配对管理”切换视频编码模式与目标帧率。'
+                    : 'Real-time video will appear once in world. Switch codec mode and FPS in Device Pairing Management.'}
                 </div>
               </div>
             )

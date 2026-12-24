@@ -458,6 +458,10 @@ export interface I18nText {
   netherlinkRefresh05: string;
   netherlinkRefresh10: string;
   netherlinkRefresh15: string;
+  netherlinkCodecAuto: string;
+  netherlinkFpsAuto: string;
+  netherlinkCodecTooltip: string;
+  netherlinkFpsTooltip: string;
   netherlinkRefreshNowBtn: string;
   netherlinkReloadPyBtn: string;
   netherlinkReloadWorldBtn: string;
@@ -933,6 +937,10 @@ export const i18n: Record<string, I18nText> = {
     netherlinkRefresh05: '0.5s',
     netherlinkRefresh10: '1.0s',
     netherlinkRefresh15: '1.5s',
+    netherlinkCodecAuto: 'Auto Codec',
+    netherlinkFpsAuto: 'Auto FPS',
+    netherlinkCodecTooltip: 'Video Codec Mode',
+    netherlinkFpsTooltip: 'Stream Frame Rate',
     netherlinkRefreshNowBtn: 'Refresh Cross-Platform Screen',
     netherlinkReloadPyBtn: 'Reload Python',
     netherlinkReloadWorldBtn: 'Reload World',
@@ -1406,6 +1414,10 @@ export const i18n: Record<string, I18nText> = {
     netherlinkRefresh05: '0.5s',
     netherlinkRefresh10: '1.0s',
     netherlinkRefresh15: '1.5s',
+    netherlinkCodecAuto: '自动编码',
+    netherlinkFpsAuto: '自动帧率',
+    netherlinkCodecTooltip: '视频编码模式',
+    netherlinkFpsTooltip: '实时画面帧率',
     netherlinkRefreshNowBtn: '刷新画面',
     netherlinkReloadPyBtn: '热更脚本',
     netherlinkReloadWorldBtn: '重进存档',

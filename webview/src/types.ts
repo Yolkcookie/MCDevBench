@@ -408,6 +408,8 @@ export interface NetherLinkPairingOffer {
   userSteps?: string[];
 }
 
+export type NetherLinkStreamCodecMode = 'auto' | 'h265' | 'h264' | 'mjpeg';
+
 export interface NetherLinkStateSnapshot {
   available: boolean;
   nlkPath: string;
@@ -423,6 +425,10 @@ export interface NetherLinkStateSnapshot {
   autoSyncOnSave: boolean;
   autoRefreshMs: number;
   deviceRefreshMs: Record<string, number>;
+  streamCodecMode?: NetherLinkStreamCodecMode;
+  deviceCodecModes?: Record<string, NetherLinkStreamCodecMode>;
+  streamFps?: number;
+  deviceStreamFps?: Record<string, number>;
   streamCodecs?: Record<string, string>;
   pairing: NetherLinkPairingOffer | null;
   busyAction: string | null;

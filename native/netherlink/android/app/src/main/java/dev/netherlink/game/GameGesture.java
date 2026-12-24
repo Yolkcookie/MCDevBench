@@ -18,9 +18,169 @@ import java.util.concurrent.TimeUnit;
 
 /** In-process swipes only. All View access and pointer transitions run on the UI thread. */
 final class GameGesture {
+    private static final long LIVE_TOUCH_WATCHDOG_MS = 15_000L;
+
     private final Handler main = new Handler(Looper.getMainLooper());
     private Swipe active;
     private String cancelledId;
+
+    // 实时单指触控流状态（仅在 UI 主线程读写）
+    private final MotionEvent.PointerProperties[] liveProps = new MotionEvent.PointerProperties[1];
+    private final MotionEvent.PointerCoords[] liveCoords = new MotionEvent.PointerCoords[1];
+    private final int[] liveOrigin = new int[2];
+    private boolean livePressed;
+    private long liveDownTime;
+    private float liveLastX;
+    private float liveLastY;
+    private Activity liveActivity;
+    private final Runnable liveWatchdog = this::cancelLiveOnUiThread;
+
+    GameGesture() {
+        MotionEvent.PointerProperties prop = new MotionEvent.PointerProperties();
+        prop.id = 0;
+        prop.toolType = MotionEvent.TOOL_TYPE_FINGER;
+        liveProps[0] = prop;
+
+        MotionEvent.PointerCoords coord = new MotionEvent.PointerCoords();
+        coord.size = 0.06f;
+        coord.pressure = 1.0f;
+        liveCoords[0] = coord;
+    }
+
+    /**
+     * 处理来自桌面端实时画面流的单指触控事件（down / move / up / cancel），立即投递主线程零阻塞返回。
+     */
+    String dispatchLiveTouch(Activity activity, JSONObject params) {
+        final String phase = params.optString("phase", "");
+        final float relX = (float) params.optDouble("x", 0.5);
+        final float relY = (float) params.optDouble("y", 0.5);
+        if (phase.isEmpty()) {
+            return "{\"ok\":false}";
+        }
+        main.post(() -> handleLiveTouchOnUiThread(activity, phase, relX, relY));
+        return "{\"ok\":true}";
+    }
+
+    void cancelLiveTouch() {
+        main.post(this::cancelLiveOnUiThread);
+    }
+
+    private void handleLiveTouchOnUiThread(Activity activity, String phase, float relX, float relY) {
+        if ("cancel".equals(phase)) {
+            cancelLiveOnUiThread();
+            return;
+        }
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+            cancelLiveOnUiThread();
+            return;
+        }
+        View decor = activity.getWindow() != null ? activity.getWindow().getDecorView() : null;
+        if (decor == null) {
+            cancelLiveOnUiThread();
+            return;
+        }
+        SurfaceView surface = ScreenCapture.findSurface(decor);
+        View target = (surface != null && surface.getWidth() > 0 && surface.getHeight() > 0) ? surface : decor;
+        int w = target.getWidth();
+        int h = target.getHeight();
+        if (w <= 0 || h <= 0) {
+            return;
+        }
+        target.getLocationInWindow(liveOrigin);
+        float clampedX = Math.max(0.001f, Math.min(0.999f, relX));
+        float clampedY = Math.max(0.001f, Math.min(0.999f, relY));
+        float px = liveOrigin[0] + (w - 1) * clampedX;
+        float py = liveOrigin[1] + (h - 1) * clampedY;
+
+        if ("down".equals(phase)) {
+            if (active != null) {
+                active.finish("Interrupted by live touch");
+            }
+            if (livePressed) {
+                sendLiveMotion(liveActivity != null ? liveActivity : activity, MotionEvent.ACTION_CANCEL, liveLastX, liveLastY);
+                livePressed = false;
+            }
+            liveActivity = activity;
+            liveDownTime = SystemClock.uptimeMillis();
+            liveLastX = px;
+            liveLastY = py;
+            livePressed = true;
+            sendLiveMotion(activity, MotionEvent.ACTION_DOWN, px, py);
+            armLiveWatchdog();
+        } else if ("move".equals(phase)) {
+            if (!livePressed) {
+                if (active != null) {
+                    active.finish("Interrupted by live touch");
+                }
+                liveActivity = activity;
+                liveDownTime = SystemClock.uptimeMillis();
+                liveLastX = px;
+                liveLastY = py;
+                livePressed = true;
+                sendLiveMotion(activity, MotionEvent.ACTION_DOWN, px, py);
+            } else {
+                liveActivity = activity;
+                liveLastX = px;
+                liveLastY = py;
+                sendLiveMotion(activity, MotionEvent.ACTION_MOVE, px, py);
+            }
+            armLiveWatchdog();
+        } else if ("up".equals(phase)) {
+            main.removeCallbacks(liveWatchdog);
+            if (livePressed) {
+                livePressed = false;
+                liveLastX = px;
+                liveLastY = py;
+                sendLiveMotion(activity, MotionEvent.ACTION_UP, px, py);
+                liveActivity = null;
+            }
+        }
+    }
+
+    private void armLiveWatchdog() {
+        main.removeCallbacks(liveWatchdog);
+        main.postDelayed(liveWatchdog, LIVE_TOUCH_WATCHDOG_MS);
+    }
+
+    private void cancelLiveOnUiThread() {
+        main.removeCallbacks(liveWatchdog);
+        if (livePressed) {
+            livePressed = false;
+            Activity act = liveActivity;
+            liveActivity = null;
+            if (act != null && !act.isFinishing() && !act.isDestroyed()) {
+                sendLiveMotion(act, MotionEvent.ACTION_CANCEL, liveLastX, liveLastY);
+            }
+        }
+    }
+
+    private void sendLiveMotion(Activity activity, int action, float px, float py) {
+        liveCoords[0].x = px;
+        liveCoords[0].y = py;
+        long now = action == MotionEvent.ACTION_DOWN ? liveDownTime : Math.max(liveDownTime, SystemClock.uptimeMillis());
+        MotionEvent event = MotionEvent.obtain(
+                liveDownTime,
+                now,
+                action,
+                1,
+                liveProps,
+                liveCoords,
+                0,
+                0,
+                1f,
+                1f,
+                0,
+                0,
+                InputDevice.SOURCE_TOUCHSCREEN,
+                0
+        );
+        try {
+            activity.dispatchTouchEvent(event);
+        } catch (RuntimeException ignored) {
+        } finally {
+            event.recycle();
+        }
+    }
 
     // Called on a Binder worker. Never let an expired request start after a stalled UI thread recovers.
     String dispatch(Activity activity, String json) {
@@ -53,6 +213,7 @@ final class GameGesture {
 
     void cancel() {
         main.post(() -> {
+            cancelLiveOnUiThread();
             if (active != null) active.finish("Session ended");
         });
     }

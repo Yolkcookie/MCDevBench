@@ -28,6 +28,7 @@ import {
     NetherLinkPairingOffer,
     NetherLinkSimulatorFrame,
     NetherLinkStateSnapshot,
+    NetherLinkStreamCodecMode,
     NlkDeviceSummary,
     NlkEnvelope,
     NlkExecResult,
@@ -41,13 +42,19 @@ import {
 const AUTO_SYNC_KEY = 'netherlink.autoSyncOnSave.v2';
 const AUTO_REFRESH_MS_KEY = 'netherlink.autoRefreshMs';
 const DEVICE_REFRESH_MAP_KEY = 'netherlink.deviceRefreshMs';
+const STREAM_CODEC_MODE_KEY = 'netherlink.streamCodecMode';
+const DEVICE_CODEC_MODE_MAP_KEY = 'netherlink.deviceCodecModes';
+const STREAM_FPS_KEY = 'netherlink.streamFps';
+const DEVICE_STREAM_FPS_MAP_KEY = 'netherlink.deviceStreamFps';
 const USB_PAIRED_DEVICES_KEY = 'netherlink.usbPairedDeviceIds';
 const SELECTED_DEVICE_KEY = 'netherlink.selectedDeviceId';
 const STATUS_POLL_INTERVAL_MS = 2500;
 const LOG_POLL_INTERVAL_MS = 1200;
 const DEFAULT_AUTO_REFRESH_MS = -1;
 const VALID_AUTO_REFRESH_VALUES = [-1, 500, 1000, 1500] as const;
-const APK_FILENAME = 'NetherLink-0.2.2.apk';
+const VALID_STREAM_CODEC_MODES: readonly NetherLinkStreamCodecMode[] = ['auto', 'h265', 'h264', 'mjpeg'];
+const VALID_STREAM_FPS_VALUES = [0, 60, 45, 30, 15] as const;
+const APK_FILENAME = 'NetherLink-0.2.3.apk';
 
 interface RunNlkOptions {
     cwd?: string;
@@ -101,6 +108,10 @@ export class NetherLinkManager implements vscode.Disposable {
     private autoSyncOnSave: boolean;
     private autoRefreshMs: number;
     private deviceRefreshMs: Record<string, number>;
+    private streamCodecMode: NetherLinkStreamCodecMode;
+    private deviceCodecModes: Record<string, NetherLinkStreamCodecMode>;
+    private streamFps: number;
+    private deviceStreamFps: Record<string, number>;
     private pairingOffer: NetherLinkPairingOffer | null = null;
     private busyAction: string | null = null;
     private lastSyncSummary?: string;
@@ -127,6 +138,30 @@ export class NetherLinkManager implements vscode.Disposable {
             for (const [devId, val] of Object.entries(rawMap)) {
                 if ((VALID_AUTO_REFRESH_VALUES as readonly number[]).includes(val)) {
                     this.deviceRefreshMs[devId] = val;
+                }
+            }
+        }
+
+        const savedCodec = context.workspaceState.get<NetherLinkStreamCodecMode>(STREAM_CODEC_MODE_KEY, 'auto');
+        this.streamCodecMode = VALID_STREAM_CODEC_MODES.includes(savedCodec) ? savedCodec : 'auto';
+        const rawCodecMap = context.workspaceState.get<Record<string, NetherLinkStreamCodecMode>>(DEVICE_CODEC_MODE_MAP_KEY, {});
+        this.deviceCodecModes = {};
+        if (rawCodecMap && typeof rawCodecMap === 'object') {
+            for (const [devId, val] of Object.entries(rawCodecMap)) {
+                if (VALID_STREAM_CODEC_MODES.includes(val)) {
+                    this.deviceCodecModes[devId] = val;
+                }
+            }
+        }
+
+        const savedFps = context.workspaceState.get<number>(STREAM_FPS_KEY, 0);
+        this.streamFps = (VALID_STREAM_FPS_VALUES as readonly number[]).includes(savedFps) ? savedFps : 0;
+        const rawFpsMap = context.workspaceState.get<Record<string, number>>(DEVICE_STREAM_FPS_MAP_KEY, {});
+        this.deviceStreamFps = {};
+        if (rawFpsMap && typeof rawFpsMap === 'object') {
+            for (const [devId, val] of Object.entries(rawFpsMap)) {
+                if ((VALID_STREAM_FPS_VALUES as readonly number[]).includes(val)) {
+                    this.deviceStreamFps[devId] = val;
                 }
             }
         }
@@ -200,6 +235,14 @@ export class NetherLinkManager implements vscode.Disposable {
                 ? this.deviceRefreshMs[target.id]
                 : this.autoRefreshMs,
             deviceRefreshMs: { ...this.deviceRefreshMs },
+            streamCodecMode: (target && this.deviceCodecModes[target.id] !== undefined)
+                ? this.deviceCodecModes[target.id]
+                : this.streamCodecMode,
+            deviceCodecModes: { ...this.deviceCodecModes },
+            streamFps: (target && this.deviceStreamFps[target.id] !== undefined)
+                ? this.deviceStreamFps[target.id]
+                : this.streamFps,
+            deviceStreamFps: { ...this.deviceStreamFps },
             streamCodecs: { ...this.activeStreamCodecs },
             pairing: this.pairingOffer,
             busyAction: this.busyAction,
@@ -245,6 +288,37 @@ export class NetherLinkManager implements vscode.Disposable {
         if (deviceId) {
             this.deviceRefreshMs[deviceId] = sanitized;
             await this.context.workspaceState.update(DEVICE_REFRESH_MAP_KEY, this.deviceRefreshMs);
+        }
+        this.emitState();
+    }
+
+    public async setStreamConfig(options: {
+        deviceId?: string;
+        codecMode?: string;
+        fps?: number;
+    }): Promise<void> {
+        const { deviceId, codecMode, fps } = options;
+        if (codecMode !== undefined) {
+            const sanitizedCodec: NetherLinkStreamCodecMode = VALID_STREAM_CODEC_MODES.includes(
+                codecMode as NetherLinkStreamCodecMode
+            )
+                ? (codecMode as NetherLinkStreamCodecMode)
+                : 'auto';
+            this.streamCodecMode = sanitizedCodec;
+            await this.context.workspaceState.update(STREAM_CODEC_MODE_KEY, sanitizedCodec);
+            if (deviceId) {
+                this.deviceCodecModes[deviceId] = sanitizedCodec;
+                await this.context.workspaceState.update(DEVICE_CODEC_MODE_MAP_KEY, this.deviceCodecModes);
+            }
+        }
+        if (fps !== undefined) {
+            const sanitizedFps = (VALID_STREAM_FPS_VALUES as readonly number[]).includes(fps) ? fps : 0;
+            this.streamFps = sanitizedFps;
+            await this.context.workspaceState.update(STREAM_FPS_KEY, sanitizedFps);
+            if (deviceId) {
+                this.deviceStreamFps[deviceId] = sanitizedFps;
+                await this.context.workspaceState.update(DEVICE_STREAM_FPS_MAP_KEY, this.deviceStreamFps);
+            }
         }
         this.emitState();
     }
@@ -330,6 +404,14 @@ export class NetherLinkManager implements vscode.Disposable {
             if (this.deviceRefreshMs[deviceId] !== undefined) {
                 delete this.deviceRefreshMs[deviceId];
                 await this.context.workspaceState.update(DEVICE_REFRESH_MAP_KEY, this.deviceRefreshMs);
+            }
+            if (this.deviceCodecModes[deviceId] !== undefined) {
+                delete this.deviceCodecModes[deviceId];
+                await this.context.workspaceState.update(DEVICE_CODEC_MODE_MAP_KEY, this.deviceCodecModes);
+            }
+            if (this.deviceStreamFps[deviceId] !== undefined) {
+                delete this.deviceStreamFps[deviceId];
+                await this.context.workspaceState.update(DEVICE_STREAM_FPS_MAP_KEY, this.deviceStreamFps);
             }
             if (this.usbPairedDeviceIds.delete(deviceId)) {
                 await this.persistUsbPairedDeviceIds();

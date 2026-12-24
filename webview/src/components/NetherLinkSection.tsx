@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef } from 'react';
 import { I18nText } from '../i18n';
 import { usePersistedBoolean } from '../hooks/usePersistedBoolean';
-import { NetherLinkStateSnapshot, NlkDeviceSummary } from '../types';
+import { NetherLinkStateSnapshot, NetherLinkStreamCodecMode, NlkDeviceSummary } from '../types';
 import { vscode } from '../vscode';
 
 interface Props {
@@ -25,8 +25,12 @@ function pickActiveDevice(snapshot: NetherLinkStateSnapshot | null): NlkDeviceSu
   return snapshot.devices.find((d) => d.online) ?? snapshot.devices[0];
 }
 
-function sanitizeRefreshOption(value?: number): number {
-  return value !== undefined && [-1, 500, 1000, 1500].includes(value) ? value : -1;
+function sanitizeCodecMode(value?: string): NetherLinkStreamCodecMode {
+  return value === 'h265' || value === 'h264' || value === 'mjpeg' ? value : 'auto';
+}
+
+function sanitizeFpsOption(value?: number): number {
+  return value !== undefined && [0, 60, 45, 30, 15].includes(value) ? value : 0;
 }
 
 const QrMatrixSvg: React.FC<{ rows: string[] }> = ({ rows }) => {
@@ -77,7 +81,8 @@ export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, openPairSignal
   const activeDevice = pickActiveDevice(snapshot);
   const busy = Boolean(snapshot?.busyAction);
   const pairingOpen = Boolean(snapshot?.pairing?.open);
-  const fallbackRefresh = sanitizeRefreshOption(snapshot?.autoRefreshMs);
+  const fallbackCodecMode = sanitizeCodecMode(snapshot?.streamCodecMode);
+  const fallbackFps = sanitizeFpsOption(snapshot?.streamFps);
 
   const sendAction = (action: string, extra: Record<string, unknown> = {}) => {
     vscode.postMessage({ type: 'netherlinkAction', action, ...extra });
@@ -154,8 +159,11 @@ export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, openPairSignal
                       ? t.netherlinkOnlineUsb
                       : t.netherlinkOnlineLan
                     : t.netherlinkOffline;
-                  const devRefresh = sanitizeRefreshOption(
-                    snapshot?.deviceRefreshMs?.[dev.id] ?? fallbackRefresh,
+                  const devCodecMode = sanitizeCodecMode(
+                    snapshot?.deviceCodecModes?.[dev.id] ?? fallbackCodecMode,
+                  );
+                  const devFps = sanitizeFpsOption(
+                    snapshot?.deviceStreamFps?.[dev.id] ?? fallbackFps,
                   );
                   const activeStreamCodec = snapshot?.streamCodecs?.[dev.id];
                   const streamCodecBadge =
@@ -200,23 +208,44 @@ export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, openPairSignal
                         </small>
                       </div>
 
-                      <select
-                        className="nl-device-refresh-select"
-                        value={String(devRefresh)}
-                        onClick={(e) => e.stopPropagation()}
-                        onChange={(e) => {
-                          e.stopPropagation();
-                          sendAction('setAutoRefresh', {
-                            deviceId: dev.id,
-                            intervalMs: Number(e.target.value),
-                          });
-                        }}
-                      >
-                        <option value="-1">{t.netherlinkRefreshAuto}</option>
-                        <option value="500">{t.netherlinkRefresh05}</option>
-                        <option value="1000">{t.netherlinkRefresh10}</option>
-                        <option value="1500">{t.netherlinkRefresh15}</option>
-                      </select>
+                      <div className="nl-device-stream-controls" onClick={(e) => e.stopPropagation()}>
+                        <select
+                          className="nl-device-refresh-select"
+                          title={t.netherlinkCodecTooltip}
+                          value={devCodecMode}
+                          onChange={(e) => {
+                            e.stopPropagation();
+                            sendAction('setStreamConfig', {
+                              deviceId: dev.id,
+                              codecMode: e.target.value,
+                            });
+                          }}
+                        >
+                          <option value="auto">{t.netherlinkCodecAuto}</option>
+                          <option value="h265">H.265</option>
+                          <option value="h264">H.264</option>
+                          <option value="mjpeg">MJPEG</option>
+                        </select>
+
+                        <select
+                          className="nl-device-refresh-select"
+                          title={t.netherlinkFpsTooltip}
+                          value={String(devFps)}
+                          onChange={(e) => {
+                            e.stopPropagation();
+                            sendAction('setStreamConfig', {
+                              deviceId: dev.id,
+                              fps: Number(e.target.value),
+                            });
+                          }}
+                        >
+                          <option value="0">{t.netherlinkFpsAuto}</option>
+                          <option value="60">60 FPS</option>
+                          <option value="45">45 FPS</option>
+                          <option value="30">30 FPS</option>
+                          <option value="15">15 FPS</option>
+                        </select>
+                      </div>
 
                       <button
                         type="button"

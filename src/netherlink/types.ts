@@ -150,6 +150,8 @@ export interface NetherLinkPairingOffer {
     readonly userSteps?: readonly string[];
 }
 
+export type NetherLinkStreamCodecMode = 'auto' | 'h265' | 'h264' | 'mjpeg';
+
 export interface NetherLinkStateSnapshot {
     readonly available: boolean;
     readonly nlkPath: string;
@@ -165,6 +167,10 @@ export interface NetherLinkStateSnapshot {
     readonly autoSyncOnSave: boolean;
     readonly autoRefreshMs: number;
     readonly deviceRefreshMs: Readonly<Record<string, number>>;
+    readonly streamCodecMode: NetherLinkStreamCodecMode;
+    readonly deviceCodecModes: Readonly<Record<string, NetherLinkStreamCodecMode>>;
+    readonly streamFps: number;
+    readonly deviceStreamFps: Readonly<Record<string, number>>;
     readonly streamCodecs?: Readonly<Record<string, string>>;
     readonly pairing: NetherLinkPairingOffer | null;
     readonly busyAction: string | null;

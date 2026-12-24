@@ -8,6 +8,7 @@
  */
 
 export type StreamCodecName = 'h265' | 'h264' | 'mjpeg';
+export type StreamCodecMode = 'auto' | StreamCodecName;
 
 export interface StreamRenderMetrics {
   readonly codec: StreamCodecName;
@@ -223,6 +224,7 @@ export interface StreamConnectParams {
   readonly token: string;
   readonly deviceId: string;
   readonly fps: number;
+  readonly codecMode?: StreamCodecMode;
   readonly maxEdge?: number;
 }
 
@@ -268,6 +270,10 @@ export class NetherLinkStreamPlayer {
     this.canvasCtx = this.canvas.getContext('2d', { alpha: false });
   }
 
+  public get isConnected(): boolean {
+    return Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
+  }
+
   public async connect(params: StreamConnectParams): Promise<void> {
     if (this.disposed) {
       return;
@@ -276,7 +282,18 @@ export class NetherLinkStreamPlayer {
     this.closeTransportOnly();
 
     const supported = await probeSupportedStreamCodecs();
-    const allowed = supported.filter((c) => !this.disabledCodecs.has(c));
+    const mode: StreamCodecMode = params.codecMode ?? 'auto';
+    let preferredOrder: StreamCodecName[];
+    if (mode === 'h265') {
+      preferredOrder = supported.includes('h265') ? ['h265', 'h264', 'mjpeg'] : supported;
+    } else if (mode === 'h264') {
+      preferredOrder = supported.includes('h264') ? ['h264', 'mjpeg'] : ['mjpeg'];
+    } else if (mode === 'mjpeg') {
+      preferredOrder = ['mjpeg'];
+    } else {
+      preferredOrder = supported;
+    }
+    const allowed = preferredOrder.filter((c) => !this.disabledCodecs.has(c));
     const codecsToUse: StreamCodecName[] = allowed.length > 0 ? allowed : ['mjpeg'];
 
     const qs = new URLSearchParams({
@@ -337,6 +354,24 @@ export class NetherLinkStreamPlayer {
       this.currentParams = { ...this.currentParams, fps: clamped };
     }
     this.sendControl({ op: 'update', fps: clamped });
+  }
+
+  public updateCodecMode(mode: StreamCodecMode): void {
+    if (this.disposed || !this.currentParams) {
+      return;
+    }
+    const prevMode = this.currentParams.codecMode ?? 'auto';
+    if (prevMode === mode) {
+      return;
+    }
+    this.disabledCodecs.clear();
+    const nextParams: StreamConnectParams = { ...this.currentParams, codecMode: mode };
+    this.currentParams = nextParams;
+    void this.connect(nextParams);
+  }
+
+  public sendTouch(phase: 'down' | 'move' | 'up' | 'cancel', x: number, y: number): void {
+    this.sendControl({ op: 'touch', phase, x, y });
   }
 
   public requestKeyframe(): void {

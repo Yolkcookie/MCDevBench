@@ -158,20 +158,6 @@
   border-color: var(--vscode-focusBorder);
 }
 
-.gv-codec-pill {
-  height: 18px;
-  padding: 0 6px;
-  border-radius: 3px;
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.03em;
-  color: var(--vscode-testing-iconPassed, #73c991);
-  background: color-mix(in srgb, var(--vscode-testing-iconPassed, #73c991) 14%, transparent);
-  border: 1px solid color-mix(in srgb, var(--vscode-testing-iconPassed, #73c991) 34%, transparent);
-  display: inline-flex;
-  align-items: center;
-}
-
 .gv-info-banner {
   display: flex;
   align-items: center;
@@ -302,14 +288,6 @@
   font-size: 10px;
   border-radius: 3px;
   white-space: nowrap;
-}
-
-.gv-drag-overlay {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  pointer-events: none;
 }
 
 .gv-touch-ripple {

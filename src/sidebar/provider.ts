@@ -1004,6 +1004,13 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
                         );
                     }
                     break;
+                case 'setStreamConfig':
+                    await manager.setStreamConfig({
+                        deviceId: typeof msg.deviceId === 'string' ? msg.deviceId : undefined,
+                        codecMode: typeof msg.codecMode === 'string' ? msg.codecMode : undefined,
+                        fps: typeof msg.fps === 'number' ? msg.fps : undefined,
+                    });
+                    break;
                 case 'manualCapture':
                     manager.requestManualCapture(typeof msg.deviceId === 'string' ? msg.deviceId : undefined);
                     break;

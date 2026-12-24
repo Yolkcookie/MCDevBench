@@ -490,7 +490,7 @@ final class ScreenStreamer {
                     MediaFormat format = MediaFormat.createVideoFormat(mime, w, h);
                     format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
                     format.setInteger(MediaFormat.KEY_BIT_RATE, autoBitrate);
-                    format.setInteger(MediaFormat.KEY_FRAME_RATE, Math.max(30, targetFps));
+                    format.setInteger(MediaFormat.KEY_FRAME_RATE, 60);
                     format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
 
                     if (attempt == 0) {

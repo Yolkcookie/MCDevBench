@@ -66,11 +66,25 @@ final class AgentLink implements ServiceConnection {
 
         @Override
         public String startStream(String paramsJson, android.os.ParcelFileDescriptor sink) {
+            gestures.cancelLiveTouch();
             return ScreenStreamer.start(activity, paramsJson, sink);
         }
 
         @Override
         public String controlStream(String paramsJson) {
+            if (paramsJson != null && !paramsJson.isEmpty()) {
+                try {
+                    JSONObject params = new JSONObject(paramsJson);
+                    String op = params.optString("op", "");
+                    if ("touch".equals(op)) {
+                        return gestures.dispatchLiveTouch(activity, params);
+                    }
+                    if ("stop".equals(op)) {
+                        gestures.cancelLiveTouch();
+                    }
+                } catch (JSONException ignored) {
+                }
+            }
             return ScreenStreamer.control(paramsJson);
         }
     };

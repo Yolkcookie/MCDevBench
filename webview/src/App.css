@@ -3852,14 +3852,21 @@ button.mod-review-status:disabled {
   color: var(--vscode-testing-iconPassed, #73c991);
 }
 
+.nl-device-stream-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: 0 0 auto;
+}
+
 .nl-device-refresh-select {
   height: 22px;
-  padding: 0 4px;
+  padding: 0 3px;
   border-radius: 4px;
   border: 1px solid var(--panel-border);
   background-color: var(--panel-surface);
   color: var(--vscode-foreground);
-  font-size: 10.5px;
+  font-size: 10px;
   flex: 0 0 auto;
   cursor: pointer;
 }
