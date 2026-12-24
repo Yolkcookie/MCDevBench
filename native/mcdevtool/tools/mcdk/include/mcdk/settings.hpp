@@ -108,6 +108,8 @@ namespace mcdk {
         std::string                launchSummary; // 启动参数 JSON，记进会话记录
         // 不激活游戏窗口、不抢前台，输入只走窗口消息。
         bool                       background = false;
+        // > 0 时：后台会话连续超过该秒数无任何 MCP 活动自动关闭游戏退出，防止孤儿进程永久驻留。
+        int                        idleTimeoutSeconds = 0;
     };
 
     struct UserConfig {

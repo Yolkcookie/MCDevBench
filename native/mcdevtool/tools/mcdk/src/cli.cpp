@@ -204,8 +204,9 @@ namespace {
         return text;
     }
 
-    constexpr auto DefaultSessionName = "default";
-    constexpr auto PollInterval       = std::chrono::milliseconds(200);
+    constexpr auto DefaultSessionName             = "default";
+    constexpr auto PollInterval                   = std::chrono::milliseconds(200);
+    constexpr int  DefaultDetachedIdleTimeoutSecs = 900;
 
     struct RunOptions {
         std::string              project;
@@ -220,6 +221,7 @@ namespace {
         bool                     reuse      = false;
         bool                     background = false;
         bool                     hotReload  = false;
+        std::optional<int>       idleTimeoutSeconds;
         std::string              fingerprint;
     };
 
@@ -373,6 +375,7 @@ namespace {
             config.mcpServer.requirePostInput   = true;
             config.windowStyle.alwaysOnTop      = false;
         }
+        config.automation.idleTimeoutSeconds = std::max(0, options.idleTimeoutSeconds.value_or(0));
 
         if (!options.session.empty()) {
             // 隔离会话：数据目录按 Lane 级别隔离，端口和输入也归自己。
@@ -503,6 +506,10 @@ namespace {
         }
         if (options.hotReload) {
             command += L" --hot-reload";
+        }
+        const int effectiveIdleSeconds = options.idleTimeoutSeconds.value_or(DefaultDetachedIdleTimeoutSecs);
+        if (effectiveIdleSeconds > 0) {
+            command += L" --idle-timeout " + std::to_wstring(effectiveIdleSeconds);
         }
 
         // 后台实例自己把输出写进轮转日志，这里只给它 NUL。
@@ -650,16 +657,26 @@ namespace {
         options.fingerprint = runFingerprint(options, configPath);
         const auto name     = options.session.empty() ? std::string(DefaultSessionName) : options.session;
         if (options.reuse) {
-            const auto record = mcdk::readSessionRecord(mcdk::sessionRecordPath(fs::current_path(), name));
+            const auto recPath = mcdk::sessionRecordPath(fs::current_path(), name);
+            const auto record  = mcdk::readSessionRecord(recPath);
             if (record && mcdk::isSessionAlive(*record)) {
-                if (record->configFingerprint != options.fingerprint) {
-                    std::cerr << "[ERROR] 会话 " << name << " 正在运行，但与本次启动不同，不能复用：\n"
-                              << describeLaunchDifference(record->launch, launchSummary(options, configPath))
-                              << "先 mcdk stop --session " << name << " 再启动\n";
-                    return ExitConfig;
+                if (record->configFingerprint == options.fingerprint) {
+                    printJson(sessionToJson(*record));
+                    return ExitOk;
                 }
-                printJson(sessionToJson(*record));
-                return ExitOk;
+                // 配置变更时自动停止旧实例并用新配置热替换，避免调用方被迫改会话名叠加后台僵尸进程
+                std::cerr << "[MCDK] 会话 " << name << " 启动配置已更新，正在自动停止旧实例并重新启动...\n";
+                terminateGame(*record);
+                const auto stopDeadline = Clock::now() + std::chrono::seconds(20);
+                auto       current      = *record;
+                while (mcdk::isSessionAlive(current)) {
+                    if (Clock::now() >= stopDeadline) {
+                        std::cerr << "[ERROR] 等待旧会话退出超时：" << name << '\n';
+                        return ExitTimeout;
+                    }
+                    std::this_thread::sleep_for(PollInterval);
+                    current = mcdk::readSessionRecord(recPath).value_or(current);
+                }
             }
         }
         try {
@@ -767,38 +784,72 @@ namespace {
         }
     }
 
-    int stopCommand(const SessionOptions& options, bool all) {
-        enterProject(options.project);
-        std::vector<mcdk::SessionRecord> targets;
-        if (all) {
-            targets = mcdk::listSessionRecords(fs::current_path());
-            std::erase_if(targets, [](const auto& record) { return !mcdk::isSessionAlive(record); });
+    int stopCommand(const SessionOptions& options, bool all, bool allProjects) {
+        struct TargetEntry {
+            fs::path            recordPath;
+            mcdk::SessionRecord record;
+        };
+        std::vector<TargetEntry> targets;
+
+        if (allProjects) {
+            std::error_code ec;
+            const auto      projectsRoot = mcdk::runtimeStorageRoot() / "projects";
+            if (fs::is_directory(projectsRoot, ec)) {
+                for (const auto& projEntry : fs::directory_iterator(projectsRoot, ec)) {
+                    if (!projEntry.is_directory(ec)) {
+                        continue;
+                    }
+                    const auto sessDir = projEntry.path() / "sessions";
+                    if (!fs::is_directory(sessDir, ec)) {
+                        continue;
+                    }
+                    for (const auto& recFile : fs::directory_iterator(sessDir, ec)) {
+                        if (recFile.path().extension() != ".json") {
+                            continue;
+                        }
+                        if (auto rec = mcdk::readSessionRecord(recFile.path()); rec && mcdk::isSessionAlive(*rec)) {
+                            targets.push_back({recFile.path(), std::move(*rec)});
+                        }
+                    }
+                }
+            }
         } else {
-            targets.push_back(resolveSession(options.session));
+            enterProject(options.project);
+            if (all) {
+                for (auto& rec : mcdk::listSessionRecords(fs::current_path())) {
+                    if (mcdk::isSessionAlive(rec)) {
+                        auto p = mcdk::sessionRecordPath(fs::current_path(), rec.name);
+                        targets.push_back({std::move(p), std::move(rec)});
+                    }
+                }
+            } else {
+                auto rec = resolveSession(options.session);
+                auto p   = mcdk::sessionRecordPath(fs::current_path(), rec.name);
+                targets.push_back({std::move(p), std::move(rec)});
+            }
         }
 
-        for (const auto& record : targets) {
-            if (mcdk::isSessionAlive(record)) {
-                terminateGame(record);
+        for (const auto& item : targets) {
+            if (mcdk::isSessionAlive(item.record)) {
+                terminateGame(item.record);
             }
         }
 
         // 等到 mcdk 进程结束，此时端口已释放，同名会话可以马上重开。
         const auto deadline = Clock::now() + std::chrono::seconds(options.timeoutSeconds);
         auto       stopped  = Json::array();
-        for (const auto& target : targets) {
-            const auto path    = mcdk::sessionRecordPath(fs::current_path(), target.name);
-            auto       current = target;
+        for (const auto& item : targets) {
+            auto current = item.record;
             while (mcdk::isSessionAlive(current)) {
                 if (Clock::now() >= deadline) {
-                    std::cerr << "[ERROR] 等待会话退出超时：" << target.name << '\n';
+                    std::cerr << "[ERROR] 等待会话退出超时：" << item.record.name << '\n';
                     return ExitTimeout;
                 }
                 std::this_thread::sleep_for(PollInterval);
-                current = mcdk::readSessionRecord(path).value_or(current);
+                current = mcdk::readSessionRecord(item.recordPath).value_or(current);
             }
             // 循环里最后读到的可能是退出前的记录，mcdk 写完 exited 才退出，此时再读一次。
-            current = mcdk::readSessionRecord(path).value_or(current);
+            current = mcdk::readSessionRecord(item.recordPath).value_or(current);
             stopped.push_back(sessionToJson(current));
         }
         printJson(stopped);
@@ -1324,7 +1375,7 @@ namespace mcdk::cli {
         run->add_flag(
             "--reuse",
             runOptions.reuse,
-            "同名会话已在运行且配置与参数相同时直接复用，打印会话信息并返回；不同则报错"
+            "同名会话已在运行时直接复用；配置或参数有变化时自动先停止旧实例再以新配置重开"
         );
         run->add_option("--lane", runOptions.lane, "Lane 级别：addons、worlds（默认）、full，需要 --session")
             ->type_name("LEVEL");
@@ -1342,6 +1393,12 @@ namespace mcdk::cli {
             "保存文件就自动热更新。默认关闭：改完代码用 mcdk call reload_scripts 重载并拿到结果，"
             "避免同一工程的多个会话被一次保存一起带动、模块被重复执行"
         );
+        run->add_option(
+                "--idle-timeout",
+                runOptions.idleTimeoutSeconds,
+                "连续无任何工具调用时自动结束后台会话的秒数（--detach 默认 900 秒，0 表示不限）"
+            )
+            ->type_name("SECONDS");
         run->add_option("--log-file", runOptions.logFile)->group("");
         run->footer(std::string(LaneHelp) + ExitCodeHelp);
 
@@ -1406,11 +1463,13 @@ namespace mcdk::cli {
         wait->footer(ExitCodeHelp);
 
         SessionOptions stopOptions{.timeoutSeconds = 30};
-        bool           stopAll = false;
-        auto*          stop    = app.add_subcommand("stop", "结束会话的游戏进程并等待 mcdk 退出");
+        bool           stopAll         = false;
+        bool           stopAllProjects = false;
+        auto*          stop            = app.add_subcommand("stop", "结束会话的游戏进程并等待 mcdk 退出");
         addProjectOption(stop, stopOptions.project);
         addSessionOption(stop, stopOptions.session);
         stop->add_flag("--all", stopAll, "结束本项目全部运行中的会话");
+        stop->add_flag("--all-projects", stopAllProjects, "结束本机所有项目全部运行中的自动化会话");
         stop->add_option("--timeout", stopOptions.timeoutSeconds, "超时秒数（默认 30）");
         stop->footer(ExitCodeHelp);
 
@@ -1489,7 +1548,7 @@ namespace mcdk::cli {
                 return waitCommand(waitOptions, waitState, waitAfter);
             }
             if (stop->parsed()) {
-                return stopCommand(stopOptions, stopAll);
+                return stopCommand(stopOptions, stopAll, stopAllProjects);
             }
             if (games->parsed()) {
                 return gamesCommand(gamesOptions);

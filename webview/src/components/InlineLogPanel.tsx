@@ -326,11 +326,58 @@ export const InlineLogPanel: React.FC<Props> = ({
 
             <button
               type="button"
-              className={`btn-icon inline-log-tool-btn ${!hideSystemLogs ? 'is-active' : ''}`}
+              className={`btn-icon inline-log-tool-btn ${hideSystemLogs ? 'is-active' : ''}`}
               onClick={() => onToggleHideSystemLogs(!hideSystemLogs)}
               title={hideSystemLogs ? t.runtimeLogsHideSystem : t.runtimeLogsShowSystem}
+              aria-pressed={hideSystemLogs}
             >
-              <span className="codicon codicon-terminal"></span>
+              {hideSystemLogs ? (
+                <svg
+                  width="15"
+                  height="15"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <path
+                    fillRule="evenodd"
+                    clipRule="evenodd"
+                    d="M4.5 2.5H12.9A1.6 1.6 0 0 1 14.5 4.1V12.5L4.5 2.5ZM8.3 4.7H12.5V5.9H8.3V4.7ZM10.5 7.0H12.5V8.2H10.5V7.0ZM1.5 3.5L11.5 13.5H3.1A1.6 1.6 0 0 1 1.5 11.9V3.5ZM3.5 6.9L6.3 9.2L3.5 11.5L2.7 10.6L4.4 9.2L2.7 7.8L3.5 6.9Z"
+                    fill="currentColor"
+                  />
+                  <path
+                    d="M2.1 2.1L13.9 13.9"
+                    stroke="currentColor"
+                    strokeWidth="1.4"
+                    strokeLinecap="round"
+                  />
+                </svg>
+              ) : (
+                <svg
+                  width="15"
+                  height="15"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <rect
+                    x="1.5"
+                    y="2.5"
+                    width="13"
+                    height="11"
+                    rx="1.6"
+                    stroke="currentColor"
+                    strokeWidth="1.25"
+                  />
+                  <path
+                    d="M4.1 6.4L6.3 8.1L4.1 9.8M7.9 6.5H11.9M7.9 9.6H11.9"
+                    stroke="currentColor"
+                    strokeWidth="1.25"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              )}
             </button>
 
             <button
@@ -346,9 +393,47 @@ export const InlineLogPanel: React.FC<Props> = ({
               type="button"
               className={`btn-icon inline-log-tool-btn ${errorsOnly ? 'is-active' : ''}`}
               onClick={() => setErrorsOnly((v) => !v)}
-              title={t.runtimeLogsErrorsOnly}
+              title={errorsOnly ? t.runtimeLogsErrorsOnlyEnabled : t.runtimeLogsErrorsOnly}
+              aria-pressed={errorsOnly}
             >
-              <span className="codicon codicon-error"></span>
+              {errorsOnly ? (
+                <svg
+                  width="15"
+                  height="15"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <path
+                    fillRule="evenodd"
+                    clipRule="evenodd"
+                    d="M8 1.4A6.6 6.6 0 1 1 8 14.6A6.6 6.6 0 1 1 8 1.4ZM8 7.04L9.85 5.19L10.81 6.15L8.96 8L10.81 9.85L9.85 10.81L8 8.96L6.15 10.81L5.19 9.85L7.04 8L5.19 6.15L6.15 5.19L8 7.04Z"
+                    fill="currentColor"
+                  />
+                </svg>
+              ) : (
+                <svg
+                  width="15"
+                  height="15"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <circle
+                    cx="8"
+                    cy="8"
+                    r="6.25"
+                    stroke="currentColor"
+                    strokeWidth="1.25"
+                  />
+                  <path
+                    d="M5.75 5.75L10.25 10.25M10.25 5.75L5.75 10.25"
+                    stroke="currentColor"
+                    strokeWidth="1.25"
+                    strokeLinecap="round"
+                  />
+                </svg>
+              )}
             </button>
 
             <button

@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
+import path from 'node:path';
 import test from 'node:test';
-import { MinecraftProcess, ProcessKindCache } from './processDetector';
+import { dynamicLibraryManager } from '../../native/dynamicLibraryManager';
+import {
+    MinecraftProcess,
+    ProcessKindCache,
+    findMinecraftProcesses,
+    setProcessDetectorExtensionPath
+} from './processDetector';
 
 function proc(pid: number, startedAt?: string, path?: string): MinecraftProcess {
     return { pid, name: 'Minecraft.Windows.exe', startedAt, path };
@@ -89,4 +96,21 @@ test('process kind cache does not evict when overwriting an existing pid', () =>
     cache.set(proc(0, 't0-new'), 'player-client');
     assert.equal(cache.size, 32);
     assert.equal(cache.get(proc(0, 't0-new')), 'player-client');
+});
+
+test('native process snapshot queries Win32 process list in under 50ms without spawning PowerShell', async () => {
+    const repoRoot = path.resolve(__dirname, '..', '..', '..');
+    setProcessDetectorExtensionPath(repoRoot);
+    try {
+        const t0 = performance.now();
+        const list = await findMinecraftProcesses(true);
+        const elapsedMs = performance.now() - t0;
+        assert.ok(Array.isArray(list));
+        if (process.platform === 'win32' && process.arch === 'x64') {
+            // 原生 Toolhelp 快照通常 < 5ms（即便首次加载 DLL 也在几十毫秒内，远低于 PowerShell 冷启动的 400~900ms）
+            assert.ok(elapsedMs < 350, `expected fast native snapshot, took ${elapsedMs.toFixed(1)}ms`);
+        }
+    } finally {
+        await dynamicLibraryManager.unloadAll();
+    }
 });

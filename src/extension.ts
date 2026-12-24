@@ -10,7 +10,7 @@ import { McDevToolsSidebarProvider } from './sidebar';
 import { dynamicLibraryManager } from './native/dynamicLibraryManager';
 import { GameDebuggerPanel, HostBridgeManager, PreparedHostBridgeLaunch } from './hostBridge';
 import { shutdownAllNativeProfilerCaptures } from './hostBridge/nativeProfilerCapture';
-import { McdevConfigStore } from './config';
+import { McdevConfigStore, migrateLegacyGlobalLogFilterRules } from './config';
 import { McdkProcessManager } from './runtime';
 import { GameViewportPanel } from './viewport/gameViewportPanel';
 import { NetherLinkManager } from './netherlink';
@@ -32,6 +32,9 @@ let activeSidebarProvider: McDevToolsSidebarProvider | undefined;
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
     console.log('Minecraft ModPC Debug 插件已激活');
     extensionContext = context;
+    void migrateLegacyGlobalLogFilterRules().catch((err) => {
+        console.warn('迁移旧版全局日志过滤规则失败:', err);
+    });
 
     mcdevConfigStore = new McdevConfigStore();
     mcdkProcessManager = new McdkProcessManager(context.extensionPath);
@@ -43,6 +46,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         mcdevConfigStore
     );
     ptvsd.setPtvsdProcessManager(mcdkProcessManager);
+    ptvsd.setProcessDetectorExtensionPath(context.extensionPath);
     context.subscriptions.push(
         mcdevConfigStore,
         mcdkProcessManager,
@@ -344,8 +348,8 @@ async function runMcdk(options?: { forceHostBridge?: boolean }): Promise<void> {
         return;
     }
 
-    // 检查是否已有 Minecraft 进程在运行（sub 模式）
-    const mcRunning = await ptvsd.isModpcRunning();
+    // 检查是否已有前台用户启动的 Minecraft 进程在运行（忽略 AI 后台 --background 自动化测试实例）
+    const mcRunning = await ptvsd.isForegroundModpcRunning();
 
     // 不设置 ptvsd 环境变量，正常启动（无调试）
     const env: NodeJS.ProcessEnv = { 

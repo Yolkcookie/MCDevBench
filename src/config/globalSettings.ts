@@ -6,7 +6,9 @@ import {
     McdevGlobalSettings,
     normalizeDebugKeyCode,
     normalizeGlobalDebugKeybindings,
-    normalizeGlobalLogFilterConfig
+    normalizeGlobalLogFilterConfig,
+    normalizeLogFilterRules,
+    upgradeAndMergeBuiltinLogFilterRules
 } from './logFilterRules';
 
 const CONFIG_SECTION = 'mcdev-tools';
@@ -145,4 +147,39 @@ export async function migrateLegacyProjectDebugKeybindings(
         }
     }
     return migrated;
+}
+
+/**
+ * 自动迁移或清理 VS Code 用户全局 settings.json 中残留的旧版内置日志过滤规则快照：
+ * - 若全局 rules 仅包含历史/当前内置规则（无任何用户自定义规则），自动重置为 undefined 以干净跟随插件最新默认规则；
+ * - 若同时包含用户自定义规则与旧版内置规则，则原地升级旧版内置项并补齐新增默认项，完整保留用户自定义规则。
+ */
+export async function migrateLegacyGlobalLogFilterRules(): Promise<boolean> {
+    const config = vscode.workspace.getConfiguration(CONFIG_SECTION);
+    const globalRules = inspectGlobalValue<unknown>(config, `${LOG_FILTER_PREFIX}.rules`);
+    if (!Array.isArray(globalRules) || globalRules.length === 0) {
+        return false;
+    }
+    const mode = inspectGlobalValue<string>(config, `${LOG_FILTER_PREFIX}.mode`)
+        ?? config.get<string>(`${LOG_FILTER_PREFIX}.mode`);
+    if (mode === 'include') {
+        return false;
+    }
+    const normalized = normalizeLogFilterRules(globalRules, false);
+    if (normalized.length === 0) {
+        return false;
+    }
+    const result = upgradeAndMergeBuiltinLogFilterRules(normalized);
+    if (result.matchedBuiltinCount === 0) {
+        return false;
+    }
+    if (!result.hasCustomRules) {
+        await config.update(`${LOG_FILTER_PREFIX}.rules`, undefined, vscode.ConfigurationTarget.Global);
+        return true;
+    }
+    if (result.changed) {
+        await config.update(`${LOG_FILTER_PREFIX}.rules`, result.rules, vscode.ConfigurationTarget.Global);
+        return true;
+    }
+    return false;
 }

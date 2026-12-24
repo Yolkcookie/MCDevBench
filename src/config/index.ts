@@ -6,6 +6,7 @@ export {
     isCloseLogOnExitEnabled
 } from './mcdevConfigStore';
 export {
+    BuiltinLogFilterRulesUpgradeResult,
     DEFAULT_GLOBAL_DEBUG_KEYBINDINGS,
     DEFAULT_GLOBAL_LOG_FILTER_RULES,
     EnginePseudoTracebackFilter,
@@ -18,6 +19,7 @@ export {
     McdevGlobalSettings,
     annotateBatchWithLogFilter,
     cloneDefaultLogFilterRules,
+    findTrailingIncompleteTracebackStart,
     isEngineOfflinePseudoTraceback,
     normalizeDebugKeyCode,
     normalizeGlobalDebugKeybindings,
@@ -26,11 +28,13 @@ export {
     resolveEffectiveDebugOptions,
     resolveEffectiveLogFilterConfig,
     shouldHideByLogFilter,
-    stripLegacyLogFilterPlugin
+    stripLegacyLogFilterPlugin,
+    upgradeAndMergeBuiltinLogFilterRules
 } from './logFilterRules';
 export {
     getGlobalSettings,
     isDebugKeybindingField,
+    migrateLegacyGlobalLogFilterRules,
     migrateLegacyProjectDebugKeybindings,
     setGlobalDebugKeybinding,
     setGlobalHideSystemLogs,

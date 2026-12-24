@@ -23,6 +23,7 @@ export interface I18nText {
   runtimeLogsFilterEnabled: string;
   runtimeLogsFilterDisabled: string;
   runtimeLogsErrorsOnly: string;
+  runtimeLogsErrorsOnlyEnabled: string;
   runtimeLogsAutoScroll: string;
   runtimeLogsCopy: string;
   runtimeLogsCopied: string;
@@ -891,13 +892,14 @@ export const i18n: Record<string, I18nText> = {
     runtimeLogsRunning: 'Running',
     runtimeLogsExited: 'Exited',
     runtimeLogsEmpty: 'No logs yet. Launch the game to stream logs directly here.',
-    runtimeLogsHiddenSystemHint: 'Waiting for mod logs (system startup logs hidden — click the terminal icon above to show)',
+    runtimeLogsHiddenSystemHint: 'Waiting for mod logs (system startup logs hidden — click "Hide system logs" above to show)...',
     runtimeLogsSearchPlaceholder: 'Filter logs...',
-    runtimeLogsHideSystem: 'System logs hidden (click to show [MCDK] / [HotReload] / [IPCSystem])',
-    runtimeLogsShowSystem: 'System logs visible (click to hide system logs)',
+    runtimeLogsHideSystem: 'Hide system logs enabled (click to disable and show [MCDK] / [HotReload] / [IPCSystem])',
+    runtimeLogsShowSystem: 'Hide system logs disabled (click to enable and hide system logs)',
     runtimeLogsFilterEnabled: 'Log filter enabled (click to show raw engine noise logs)',
     runtimeLogsFilterDisabled: 'Log filter disabled (click to enable log filter rules)',
-    runtimeLogsErrorsOnly: 'Errors only',
+    runtimeLogsErrorsOnly: 'Errors only (click to show error logs only)',
+    runtimeLogsErrorsOnlyEnabled: 'Errors only enabled (click to disable and show all visible logs)',
     runtimeLogsAutoScroll: 'Auto-scroll to bottom',
     runtimeLogsCopy: 'Copy visible logs',
     runtimeLogsCopied: 'Copied',
@@ -1368,13 +1370,14 @@ export const i18n: Record<string, I18nText> = {
     runtimeLogsRunning: '运行中',
     runtimeLogsExited: '已结束',
     runtimeLogsEmpty: '暂无运行日志，启动游戏后日志将直接在此实时显示。',
-    runtimeLogsHiddenSystemHint: '正在等待模组日志输出（已隐藏系统启动日志，点击上方系统日志图标可显示）...',
+    runtimeLogsHiddenSystemHint: '正在等待模组日志输出（已隐藏系统启动日志，点击上方“隐藏系统日志”按钮可取消隐藏）...',
     runtimeLogsSearchPlaceholder: '搜索过滤日志...',
-    runtimeLogsHideSystem: '已隐藏系统日志（点击显示 [MCDK] / [HotReload] / [IPCSystem] 等系统日志）',
-    runtimeLogsShowSystem: '正在显示系统日志（点击隐藏系统日志）',
+    runtimeLogsHideSystem: '已启用隐藏系统日志（点击关闭并显示 [MCDK] / [HotReload] / [IPCSystem] 等系统日志）',
+    runtimeLogsShowSystem: '已关闭隐藏系统日志（点击启用以隐藏系统日志）',
     runtimeLogsFilterEnabled: '已启用日志过滤器（点击关闭过滤并显示全部原始日志）',
     runtimeLogsFilterDisabled: '已关闭日志过滤器（点击启用过滤规则隐藏引擎刷屏日志）',
-    runtimeLogsErrorsOnly: '仅看错误',
+    runtimeLogsErrorsOnly: '仅看错误（点击仅显示错误与异常日志）',
+    runtimeLogsErrorsOnlyEnabled: '已启用仅看错误（点击关闭并恢复显示常规日志）',
     runtimeLogsAutoScroll: '自动滚动到底部',
     runtimeLogsCopy: '复制当前日志',
     runtimeLogsCopied: '已复制',

@@ -6,13 +6,15 @@ import {
     EnginePseudoTracebackFilter,
     LogFilterRule,
     annotateBatchWithLogFilter,
+    findTrailingIncompleteTracebackStart,
     normalizeDebugKeyCode,
     normalizeGlobalDebugKeybindings,
     normalizeGlobalLogFilterConfig,
     resolveEffectiveDebugOptions,
     resolveEffectiveLogFilterConfig,
     shouldHideByLogFilter,
-    stripLegacyLogFilterPlugin
+    stripLegacyLogFilterPlugin,
+    upgradeAndMergeBuiltinLogFilterRules
 } from './logFilterRules';
 
 function matchesLogFilter(line: string, rules: readonly LogFilterRule[], ignoreCase = false): boolean {
@@ -38,6 +40,12 @@ test('default 12 builtin log filter rules suppress all engine startup and exit n
         '[Python] ',
         "[Python] ('=======InitState equipped ', '-8589934591', False)",
         '[Python] [2026-12-22 20:33:18,315] [INFO][Developer] get_cls_by_clsstr client.ui.settingsScreenProxy SettingsScreenProxy',
+        '[Python] [2026-12-24 22:57:33,621] [DEBUG][Developer] get_cls_by_clsstr client.ui.settingsScreenProxy SettingsScreenProxy',
+        '[Python] [2026-12-24 22:57:33,622] [DEBUG][Developer] get_cls',
+        '[Python] [2026-12-24 22:57:33,622] [DEBUG][Developer] get_cls success!!!',
+        '[Python] [2026-12-24 22:57:41,364] [DEBUG][Developer] get_cls_by_clsstr netease_scripts_1f134184.Module.Screen TerrainTestScreen',
+        '[Python] [2026-12-24 22:57:33,647] [WARNING][Engine] [GlobalAgentRuntime] already started, skip',
+        '[Python] [2026-12-24 22:57:31,100] [INFO] Start to clean world pack jsons',
         '[Python] [2026-12-22 20:33:18,440] [ERROR][Engine] get_world_record: None',
         '[Python] ecs_framework create entity  VipLogicServerEntity -8589934591',
         "[Python] {'-8589934591': <server.appmgr.vipLogic.e_entity.VipLogicServerEntity.VipLogicServerEntity object at 0x0000016889DB5A58>}",
@@ -88,6 +96,8 @@ test('default 12 builtin log filter rules suppress all engine startup and exit n
         '[Python] [suc][AddonTemplate] 主引擎加载完成 (Time: 5.25s)',
         '[Python] [2026-12-24 00:23:51,753] [INFO][Developer] [warning] get_screen_def error!!! uidef is nonestr db1c1006:splash_and_ripple_hud',
         "[Python] [2026-12-24 00:23:51,753] [INFO][Developer] [error] ui_def is not a list!!!  <type 'str'>",
+        '[Python] [2026-12-24 22:57:41,365] [DEBUG][Developer] [warning] get_screen_def error!!! uidef is nonestr',
+        '[Python] [FAST_RELOAD] Reloaded module successfully: "netease_scripts_1f134184.Module.Screen"',
         '[Python] Traceback (most recent call last):',
         '[Python]   File "mod/common/system/eventBus.py", line 223, in PostEvent',
         '[Python] ZeroDivisionError: division by zero',
@@ -192,12 +202,22 @@ test('shouldHideByLogFilter and EnginePseudoTracebackFilter drop offline builtin
         '  File "minecraft/neteaseHttp.py", line 174, in tickUpdate',
         '  File "mod/server/appmgr/playerVipMgr.py", line 581, in callbackBenefit',
         "AttributeError: 'NoneType' object has no attribute 'get'",
-        // 3. 用户模组自身触发的真实异常堆栈（包含引擎置顶帧 + 用户脚本帧，必须 100% 原样保留）
+        // 3. PC 端带 [Python] 前缀的内置宠物聊天窗口缩放伪错误（验证 [Python] 后 2 空格缩进不被误吞）
+        '[Python] Traceback (most recent call last):',
+        '[Python]   File "mod/common/utils/timer.py", line 35, in call',
+        '[Python]   File "mod/client/ui/petChatHudScreen.py", line 670, in _resize',
+        "[Python] TypeError: 'NoneType' object has no attribute '__getitem__'",
+        // 4. 用户模组自身触发的真实异常堆栈（包含引擎置顶帧 + 用户脚本帧，必须 100% 原样保留）
         'Traceback (most recent call last):',
         '  File "mod/common/system/eventBus.py", line 300, in Post',
         '  File "mod/common/system/eventHandler.py", line 27, in Call',
         '  File "netease_scripts_00000000/Client.py", line 88, in OnTick',
         "AttributeError: 'NoneType' object has no attribute 'get'",
+        // 5. PC 端带 [Python] 前缀的用户模组 timer 回调真实异常（即使顶层经过 timer.py 也必须 100% 保留）
+        '[Python] Traceback (most recent call last):',
+        '[Python]   File "mod/common/utils/timer.py", line 35, in call',
+        '[Python]   File "netease_scripts_1f134184/Module/Screen.py", line 42, in _onTimer',
+        "[Python] TypeError: 'NoneType' object has no attribute '__getitem__'",
         '[suc][AddonTemplate] 主引擎加载完成 (Time: 2.95s)',
     ];
 
@@ -209,26 +229,148 @@ test('shouldHideByLogFilter and EnginePseudoTracebackFilter drop offline builtin
         '  File "mod/common/system/eventHandler.py", line 27, in Call',
         '  File "netease_scripts_00000000/Client.py", line 88, in OnTick',
         "AttributeError: 'NoneType' object has no attribute 'get'",
+        '[Python] Traceback (most recent call last):',
+        '[Python]   File "mod/common/utils/timer.py", line 35, in call',
+        '[Python]   File "netease_scripts_1f134184/Module/Screen.py", line 42, in _onTimer',
+        "[Python] TypeError: 'NoneType' object has no attribute '__getitem__'",
         '[suc][AddonTemplate] 主引擎加载完成 (Time: 2.95s)',
     ]);
 
-    // 验证无损打标 annotateBatchWithLogFilter 保留全部原始行并精准标注 filtered，以便在 UI 实时切换显隐
+    // 验证无损打标 annotateBatchWithLogFilter 保留全部原始行并精准标注 filtered（含带 [Python] 前缀的 3.11 实机日志）
     const annotated = annotateBatchWithLogFilter(
         [
             { level: 'system', text: '[MCDK] 已连接游戏' },
-            { level: 'info', text: '[2026-12-24] [INFO][Engine] register_event_id Foo' },
-            { level: 'error', text: 'Traceback (most recent call last):' },
-            { level: 'error', text: '  File "mod/client/system/petSysClient.py", line 614, in OnSummonPet' },
-            { level: 'error', text: "AttributeError: 'NoneType' object has no attribute 'show_toast'" },
-            { level: 'success', text: '[suc][AddonTemplate] 服务端加载完成' },
+            { level: 'info', text: '[Python] [2026-12-24 22:57:33,621] [DEBUG][Developer] get_cls_by_clsstr client.ui.settingsScreenProxy SettingsScreenProxy' },
+            { level: 'warn', text: '[Python] [2026-12-24 22:57:33,647] [WARNING][Engine] [GlobalAgentRuntime] already started, skip' },
+            { level: 'error', text: '[Python] Traceback (most recent call last):' },
+            { level: 'error', text: '[Python]   File "mod/common/utils/timer.py", line 35, in call' },
+            { level: 'error', text: '[Python]   File "mod/client/ui/petChatHudScreen.py", line 670, in _resize' },
+            { level: 'error', text: "[Python] TypeError: 'NoneType' object has no attribute '__getitem__'" },
+            { level: 'success', text: '[Python] [suc][TerrainTest] 服务端加载完成' },
         ],
         cfg
     );
-    assert.equal(annotated.length, 6);
+    assert.equal(annotated.length, 8);
     assert.equal(Boolean(annotated[0].filtered), false);
     assert.equal(annotated[1].filtered, true);
     assert.equal(annotated[2].filtered, true);
     assert.equal(annotated[3].filtered, true);
     assert.equal(annotated[4].filtered, true);
-    assert.equal(Boolean(annotated[5].filtered), false);
+    assert.equal(annotated[5].filtered, true);
+    assert.equal(annotated[6].filtered, true);
+    assert.equal(Boolean(annotated[7].filtered), false);
+});
+
+test('legacy global logFilter.rules snapshots auto-upgrade to 3.11 rules while preserving custom rules and incomplete traceback detection works', () => {
+    // 1. 纯旧版内置规则残留快照：升级旧正则并补齐 3.11 新增规则，且标记 hasCustomRules = false
+    const legacySnapshot: LogFilterRule[] = [
+        { type: 'keyword', pattern: '[ERROR][Engine] get_world_record: None' },
+        { type: 'regex', pattern: '\\[INFO\\]\\[Developer\\](?!\\s*\\[(?:warning|error|WARNING|ERROR)\\])' },
+        { type: 'regex', pattern: '\\[INFO\\]\\[Engine\\](?!\\s*\\[(?:warning|error|WARNING|ERROR|Shader Compile Error)\\])' },
+    ];
+    const pureUpgrade = upgradeAndMergeBuiltinLogFilterRules(legacySnapshot);
+    assert.equal(pureUpgrade.hasCustomRules, false);
+    assert.equal(pureUpgrade.changed, true);
+
+    const normalizedFromLegacy = normalizeGlobalLogFilterConfig({
+        enabled: true,
+        mode: 'exclude',
+        rules: legacySnapshot,
+    });
+    assert.equal(
+        shouldHideByLogFilter(
+            '[Python] [2026-12-24 22:57:33,621] [DEBUG][Developer] get_cls success!!!',
+            false,
+            normalizedFromLegacy
+        ),
+        true
+    );
+    assert.equal(
+        shouldHideByLogFilter(
+            '[Python] [2026-12-24 22:57:33,647] [WARNING][Engine] [GlobalAgentRuntime] already started, skip',
+            false,
+            normalizedFromLegacy
+        ),
+        true
+    );
+
+    // 2. 混有用户自定义规则的快照：升级内置规则并保留自定义规则
+    const mixedUpgrade = upgradeAndMergeBuiltinLogFilterRules([
+        ...legacySnapshot,
+        { type: 'keyword', pattern: '[MyCustomSpam]' },
+    ]);
+    assert.equal(mixedUpgrade.hasCustomRules, true);
+    assert.equal(
+        mixedUpgrade.rules.some(r => r.pattern === '[MyCustomSpam]'),
+        true
+    );
+
+    // 3. 用户完全自建的精简过滤规则：不注入默认内置规则
+    const customOnly = normalizeGlobalLogFilterConfig({
+        enabled: true,
+        mode: 'exclude',
+        rules: [{ type: 'keyword', pattern: '[OnlyThisNoise]' }],
+    });
+    assert.deepEqual(customOnly.rules, [{ type: 'keyword', pattern: '[OnlyThisNoise]' }]);
+
+    // 4. 检测批次末尾未闭合的 Traceback 起始位置（避免跨 50ms 管道分片拆断伪错误堆栈）
+    const partialBatch = [
+        '[Python] [suc][TerrainTest] 玩家进入客户端',
+        '[Python] Traceback (most recent call last):',
+        '[Python]   File "mod/common/utils/timer.py", line 35, in call',
+    ];
+    assert.equal(findTrailingIncompleteTracebackStart(partialBatch, line => line), 1);
+
+    const closedBatch = [
+        ...partialBatch,
+        '[Python]   File "mod/client/ui/petChatHudScreen.py", line 670, in _resize',
+        "[Python] TypeError: 'NoneType' object has no attribute '__getitem__'",
+    ];
+    assert.equal(findTrailingIncompleteTracebackStart(closedBatch, line => line), -1);
+});
+
+test('package.json default logFilter.rules stays strictly in sync with DEFAULT_GLOBAL_LOG_FILTER_RULES and filters full 3.11 TerrainTest session log', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const pkg = require('../../package.json') as {
+        contributes: {
+            configuration: {
+                properties: {
+                    'mcdev-tools.logFilter.rules': { default: LogFilterRule[] };
+                };
+            };
+        };
+    };
+    assert.deepEqual(
+        pkg.contributes.configuration.properties['mcdev-tools.logFilter.rules'].default,
+        DEFAULT_GLOBAL_LOG_FILTER_RULES
+    );
+
+    const realSessionSample = [
+        '[Python] [suc][TerrainTest] 服务端注册完成',
+        '[Python] [suc][TerrainTest] 服务端联动就绪',
+        '[Python] [suc][TerrainTest] 服务端加载完成',
+        '[Python] [2026-12-24 22:57:33,621] [DEBUG][Developer] get_cls_by_clsstr client.ui.settingsScreenProxy SettingsScreenProxy',
+        '[Python] [2026-12-24 22:57:33,622] [DEBUG][Developer] get_cls',
+        '[Python] [2026-12-24 22:57:33,622] [DEBUG][Developer] get_cls success!!!',
+        '[Python] [2026-12-24 22:57:33,647] [WARNING][Engine] [GlobalAgentRuntime] already started, skip',
+        '[Python] [2026-12-24 22:57:41,364] [DEBUG][Developer] get_cls_by_clsstr netease_scripts_1f134184.Module.Screen TerrainTestScreen',
+        '[Python] [2026-12-24 22:57:41,364] [DEBUG][Developer] get_cls',
+        '[Python] [2026-12-24 22:57:41,364] [DEBUG][Developer] get_cls success!!!',
+        '[Python] Traceback (most recent call last):',
+        '[Python]   File "mod/common/utils/timer.py", line 35, in call',
+        '[Python]   File "mod/client/ui/petChatHudScreen.py", line 670, in _resize',
+        "[Python] TypeError: 'NoneType' object has no attribute '__getitem__'",
+        '[Python] [FAST_RELOAD] Reloaded module successfully: "netease_scripts_1f134184.Module.Screen"',
+        '[Python] [suc][TerrainTest] 主引擎加载完成 (Time: 5.5s)',
+    ].map(text => ({ level: 'info', text }));
+
+    const annotated = annotateBatchWithLogFilter(realSessionSample, normalizeGlobalLogFilterConfig(undefined));
+    const visibleTexts = annotated.filter(item => !item.filtered).map(item => item.text);
+    assert.deepEqual(visibleTexts, [
+        '[Python] [suc][TerrainTest] 服务端注册完成',
+        '[Python] [suc][TerrainTest] 服务端联动就绪',
+        '[Python] [suc][TerrainTest] 服务端加载完成',
+        '[Python] [FAST_RELOAD] Reloaded module successfully: "netease_scripts_1f134184.Module.Screen"',
+        '[Python] [suc][TerrainTest] 主引擎加载完成 (Time: 5.5s)',
+    ]);
 });

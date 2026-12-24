@@ -425,7 +425,7 @@
                 "mcdev-tools.logFilter.rules": {
                     "type": "array",
                     "scope": "application",
-                    "markdownDescription": "全局日志过滤规则数组（保存在 VS Code `settings.json` 中，由 `mcdk` 原生内置执行，任意一条命中即匹配）。\n\n每条规则为包含 `type` 和 `pattern` 两个字段的对象：\n- **`keyword`（子串匹配）**：日志行中只要包含 `pattern` 原文即命中，方括号 `[]`、圆括号 `()`、点号 `.` 等均按字面字符匹配，**无需正则转义**。\n- **`regex`（ECMAScript 正则匹配）**：按正则表达式搜索日志行；在 `settings.json` 中编写时，正则反斜杠需写成双反斜杠 `\\\\`（例如匹配 `[Python]` 空行写为 `\"^\\\\[Python\\\\]\\\\s*$\"`）。\n\n**`settings.json` 编写示例：**\n```json\n\"mcdev-tools.logFilter.rules\": [\n  { \"type\": \"keyword\", \"pattern\": \"[ERROR][Engine] get_world_record: None\" },\n  { \"type\": \"regex\", \"pattern\": \"^\\\\[Python\\\\]\\\\s*$\" },\n  { \"type\": \"regex\", \"pattern\": \"\\\\[INFO\\\\]\\\\[Developer\\\\](?!\\\\s*\\\\[(?:warning|error|WARNING|ERROR)\\\\])\" }\n]\n```\n> 提示：若想恢复插件内置默认规则，可在设置齿轮菜单点击 **重置设置 (Reset Setting)**，或在 `settings.json` 中删除 `\"mcdev-tools.logFilter.rules\"` 字段。",
+                    "markdownDescription": "全局日志过滤规则数组（保存在 VS Code `settings.json` 中，由 `mcdk` 原生内置执行，任意一条命中即匹配）。\n\n每条规则为包含 `type` 和 `pattern` 两个字段的对象：\n- **`keyword`（子串匹配）**：日志行中只要包含 `pattern` 原文即命中，方括号 `[]`、圆括号 `()`、点号 `.` 等均按字面字符匹配，**无需正则转义**。\n- **`regex`（ECMAScript 正则匹配）**：按正则表达式搜索日志行；在 `settings.json` 中编写时，正则反斜杠需写成双反斜杠 `\\\\`（例如匹配 `[Python]` 空行写为 `\"^\\\\[Python\\\\]\\\\s*$\"`）。\n\n**`settings.json` 编写示例：**\n```json\n\"mcdev-tools.logFilter.rules\": [\n  { \"type\": \"keyword\", \"pattern\": \"[ERROR][Engine] get_world_record: None\" },\n  { \"type\": \"regex\", \"pattern\": \"^\\\\[Python\\\\]\\\\s*$\" },\n  { \"type\": \"regex\", \"pattern\": \"\\\\[(?:INFO|DEBUG)\\\\]\\\\[Developer\\\\](?!\\\\s*\\\\[(?:warning|error|WARNING|ERROR)\\\\])\" }\n]\n```\n> 提示：若想恢复插件内置默认规则，可在设置齿轮菜单点击 **重置设置 (Reset Setting)**，或在 `settings.json` 中删除 `\"mcdev-tools.logFilter.rules\"` 字段。",
                     "default": [
                         {
                             "type": "keyword",
@@ -453,11 +453,19 @@
                         },
                         {
                             "type": "regex",
-                            "pattern": "\\[INFO\\]\\[Developer\\](?!\\s*\\[(?:warning|error|WARNING|ERROR)\\])"
+                            "pattern": "\\[(?:INFO|DEBUG)\\]\\[Developer\\](?!\\s*\\[(?:warning|error|WARNING|ERROR)\\])"
                         },
                         {
                             "type": "regex",
-                            "pattern": "\\[INFO\\]\\[Engine\\](?!\\s*\\[(?:warning|error|WARNING|ERROR|Shader Compile Error)\\])"
+                            "pattern": "\\[(?:INFO|DEBUG)\\]\\[Engine\\](?!\\s*\\[(?:warning|error|WARNING|ERROR|Shader Compile Error)\\])"
+                        },
+                        {
+                            "type": "keyword",
+                            "pattern": "[WARNING][Engine] [GlobalAgentRuntime] already started, skip"
+                        },
+                        {
+                            "type": "keyword",
+                            "pattern": "[INFO] Start to clean world pack jsons"
                         },
                         {
                             "type": "regex",

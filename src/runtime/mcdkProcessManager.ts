@@ -1,7 +1,11 @@
 import * as cp from 'child_process';
 import { StringDecoder } from 'string_decoder';
 import * as vscode from 'vscode';
-import { annotateBatchWithLogFilter, getGlobalSettings } from '../config';
+import {
+    annotateBatchWithLogFilter,
+    findTrailingIncompleteTracebackStart,
+    getGlobalSettings
+} from '../config';
 import { closeNativeViewportGame } from '../native/viewportDock';
 import {
     ParsedLogLine,
@@ -14,6 +18,7 @@ const MAX_LOG_LINES_PER_SESSION = 5000;
 const MIN_PROTECTED_UNFILTERED_LINES = 1500;
 const MAX_RETAINED_EXITED_SESSIONS = 4;
 const LOG_FLUSH_INTERVAL_MS = 50;
+const MAX_PENDING_TRACEBACK_WAIT_MS = 150;
 const GRACEFUL_CLOSE_TIMEOUT_MS = 5000;
 const GAME_EXITED_LOG_LINE = '[MCDK] [Game] 已结束进程';
 
@@ -63,6 +68,7 @@ interface InternalManagedSession {
     nextSeq: number;
     logs: ParsedLogLine[];
     pendingBatch: ParsedLogLine[];
+    pendingTracebackSince?: number;
 }
 
 export class McdkProcessManager implements vscode.Disposable {
@@ -146,7 +152,7 @@ export class McdkProcessManager implements vscode.Disposable {
             ) {
                 this.appendLine(session, GAME_EXITED_LOG_LINE, 'stdout');
             }
-            this.flushPendingLogs();
+            this.flushPendingLogs(true);
 
             const exitedSnapshot = this.toSnapshot(session);
             this.sessionExitedEmitter.fire(exitedSnapshot);
@@ -190,6 +196,7 @@ export class McdkProcessManager implements vscode.Disposable {
         }
         session.logs = [];
         session.pendingBatch = [];
+        session.pendingTracebackSince = undefined;
         this.logClearedEmitter.fire(sessionId);
         this.emitSessionsChanged();
     }
@@ -327,7 +334,7 @@ export class McdkProcessManager implements vscode.Disposable {
         }
         session.state = 'exited';
         session.exitCode = exitCode;
-        this.flushPendingLogs();
+        this.flushPendingLogs(true);
         const snapshot = this.toSnapshot(session);
         this.sessionExitedEmitter.fire(snapshot);
         this.pruneExitedSessions();
@@ -463,7 +470,7 @@ export class McdkProcessManager implements vscode.Disposable {
             for (const line of splitter.flush()) {
                 this.appendLine(session, line, kind);
             }
-            this.flushPendingLogs();
+            this.flushPendingLogs(true);
         });
     }
 
@@ -494,18 +501,45 @@ export class McdkProcessManager implements vscode.Disposable {
         this.flushTimer.unref?.();
     }
 
-    private flushPendingLogs(): void {
+    private flushPendingLogs(force = false): void {
         if (this.disposed) {
             return;
         }
         const logFilter = getGlobalSettings().logFilter;
+        const now = Date.now();
         let anyFlushed = false;
+        let needReschedule = false;
         for (const session of this.sessions.values()) {
             if (session.pendingBatch.length === 0) {
+                session.pendingTracebackSince = undefined;
                 continue;
             }
-            const rawBatch = session.pendingBatch;
-            session.pendingBatch = [];
+            let rawBatch = session.pendingBatch;
+            if (!force && session.child && session.state === 'running') {
+                const incompleteStart = findTrailingIncompleteTracebackStart(rawBatch, line => line.text);
+                if (incompleteStart >= 0) {
+                    if (session.pendingTracebackSince === undefined) {
+                        session.pendingTracebackSince = now;
+                    }
+                    if (now - session.pendingTracebackSince < MAX_PENDING_TRACEBACK_WAIT_MS) {
+                        session.pendingBatch = rawBatch.slice(incompleteStart);
+                        rawBatch = rawBatch.slice(0, incompleteStart);
+                        needReschedule = true;
+                        if (rawBatch.length === 0) {
+                            continue;
+                        }
+                    } else {
+                        session.pendingBatch = [];
+                        session.pendingTracebackSince = undefined;
+                    }
+                } else {
+                    session.pendingBatch = [];
+                    session.pendingTracebackSince = undefined;
+                }
+            } else {
+                session.pendingBatch = [];
+                session.pendingTracebackSince = undefined;
+            }
 
             let batch = rawBatch;
             if (session.child) {
@@ -525,6 +559,9 @@ export class McdkProcessManager implements vscode.Disposable {
         }
         if (anyFlushed) {
             this.emitSessionsChanged();
+        }
+        if (needReschedule) {
+            this.scheduleFlush();
         }
     }
 

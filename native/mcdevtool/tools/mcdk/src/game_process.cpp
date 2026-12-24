@@ -282,6 +282,18 @@ mcdk::GameRunResult mcdk::launchGameExe(
     // 后台模式看守游戏窗口，进出存档时游戏可能再次抢前台。
     const auto backgroundGuard =
         userConfig.automation.background ? std::make_shared<mcdk::BackgroundWindowGuard>() : nullptr;
+    const int  idleTimeoutSeconds = userConfig.automation.idleTimeoutSeconds;
+    const auto nowSteadySeconds   = []() noexcept -> std::int64_t {
+        return std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::steady_clock::now().time_since_epoch()
+        )
+            .count();
+    };
+    const auto lastActivitySeconds = std::make_shared<std::atomic<std::int64_t>>(nowSteadySeconds());
+    const auto touchActivity       = [lastActivitySeconds, nowSteadySeconds]() noexcept {
+        lastActivitySeconds->store(nowSteadySeconds(), std::memory_order_relaxed);
+    };
+    mcpServer.setActivityCallback(touchActivity);
     if (!userConfig.automation.sessionName.empty()) {
         const auto& name = userConfig.automation.sessionName;
         sessionRecord    = std::make_shared<mcdk::SessionRecordWriter>(
@@ -916,7 +928,9 @@ mcdk::GameRunResult mcdk::launchGameExe(
         ipcServer->setClientCountChangedCallback(
             [tracker = session.gameLifecycle(),
              sessionRecord,
-             backgroundGuard](std::size_t clientCount, bool connected, unsigned short peerPort) {
+             backgroundGuard,
+             touchActivity](std::size_t clientCount, bool connected, unsigned short peerPort) {
+                touchActivity();
                 const auto eventId = connected ? mcdk::plugin_host::EventId::IpcClientConnected
                                                : mcdk::plugin_host::EventId::IpcClientDisconnected;
                 MCDK_EMIT(eventId, [clientCount, peerPort] {
@@ -1314,6 +1328,25 @@ mcdk::GameRunResult mcdk::launchGameExe(
         }
     }
     styleProcessor.start();
+    bool       idleTerminated    = false;
+    const auto checkIdleExpired  = [&]() -> bool {
+        if (idleTimeoutSeconds <= 0 || idleTerminated) {
+            return false;
+        }
+        const auto idleElapsed = nowSteadySeconds() - lastActivitySeconds->load(std::memory_order_relaxed);
+        if (idleElapsed < idleTimeoutSeconds) {
+            return false;
+        }
+        idleTerminated = true;
+        printColoredAtomic(
+            "[MCDK] [Automation] 后台会话连续空闲 " + std::to_string(idleElapsed)
+                + " 秒，自动结束游戏释放进程资源",
+            ConsoleColor::Yellow
+        );
+        TerminateProcess(processHandle.get(), mcdk::SessionStopExitCode);
+        return true;
+    };
+
     // 等待子进程退出（子进程退出后会关闭写端，使 ReadFile 返回
     // ERROR_BROKEN_PIPE）
     if (safaiaReceiver) {
@@ -1332,8 +1365,24 @@ mcdk::GameRunResult mcdk::launchGameExe(
                     "WaitForSingleObject failed while polling Safaia"
                 );
             }
+            checkIdleExpired();
         }
         safaiaReceiver->stop();
+    } else if (idleTimeoutSeconds > 0) {
+        while (true) {
+            const auto waitResult = WaitForSingleObject(processHandle.get(), 1000);
+            if (waitResult == WAIT_OBJECT_0) {
+                break;
+            }
+            if (waitResult == WAIT_FAILED) {
+                throw std::system_error(
+                    static_cast<int>(GetLastError()),
+                    std::system_category(),
+                    "WaitForSingleObject failed while monitoring idle timeout"
+                );
+            }
+            checkIdleExpired();
+        }
     } else {
         WaitForSingleObject(processHandle.get(), INFINITE);
     }

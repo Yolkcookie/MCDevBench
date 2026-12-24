@@ -28,6 +28,29 @@ namespace {
         require(filter.shouldHide("LAUNCHER show_patch_loading_ui", false), "launcher noise");
         require(filter.shouldHide("[Python] ", false), "empty python line");
         require(filter.shouldHide("[Python] [INFO][Developer] get_cls success!!!", false), "developer info");
+        require(
+            filter.shouldHide(
+                "[Python] [2026-12-24 22:57:33,621] [DEBUG][Developer] get_cls_by_clsstr client.ui.settingsScreenProxy SettingsScreenProxy",
+                false
+            ),
+            "developer debug get_cls_by_clsstr"
+        );
+        require(filter.shouldHide("[Python] [2026-12-24 22:57:33,622] [DEBUG][Developer] get_cls", false), "developer debug get_cls");
+        require(
+            filter.shouldHide("[Python] [2026-12-24 22:57:33,622] [DEBUG][Developer] get_cls success!!!", false),
+            "developer debug get_cls success"
+        );
+        require(
+            filter.shouldHide(
+                "[Python] [2026-12-24 22:57:33,647] [WARNING][Engine] [GlobalAgentRuntime] already started, skip",
+                false
+            ),
+            "engine global agent runtime duplicate start warning"
+        );
+        require(
+            filter.shouldHide("[Python] [2026-12-24 22:57:31,100] [INFO] Start to clean world pack jsons", false),
+            "start to clean world pack jsons"
+        );
         require(filter.shouldHide("[Python] [2026-12-24 00:23:47,427] [INFO][Developer] [GeneralSetting] _hasCocos=False", false), "developer general setting");
         require(filter.shouldHide("[Python] [INFO] sendWinPlayWorldDCLog: engine_launch game_screen 0 done", false), "dc log");
         require(

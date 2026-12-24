@@ -434,38 +434,57 @@ export class NetherLinkManager implements vscode.Disposable {
 
         this.statusRefreshInFlight = true;
         try {
-            if (!this.cachedVersion) {
-                const verRes = await this.runNlk<{ version?: string }>(['version'], { timeoutMs: 5000 });
-                if (verRes.envelope?.ok && verRes.envelope.data?.version) {
-                    this.cachedVersion = verRes.envelope.data.version;
+            let handledViaTcp = false;
+            const liveInfo = readNlkDaemonInfo();
+            if (!forceStartDaemon && liveInfo && liveInfo.keepAliveCapable && liveInfo.streamCapable && !this.isRunningDaemonOutdated(nlkPath)) {
+                const statusReply = await this.daemonControl.call<Record<string, unknown>>('daemon.status', {}, 4000).catch(() => null);
+                if (statusReply?.ok && statusReply.result) {
+                    handledViaTcp = true;
+                    if (!this.cachedVersion && typeof statusReply.result.version === 'string' && statusReply.result.version) {
+                        this.cachedVersion = statusReply.result.version;
+                    }
+                    this.applyDaemonStatusPayload(statusReply.result);
+                    const usbReply = await this.daemonControl.call<NlkUsbStatus>('usb.status', {}, 4000).catch(() => null);
+                    if (usbReply?.ok && usbReply.result) {
+                        this.usbStatus = usbReply.result;
+                    }
                 }
             }
 
-            const daemonRes = await this.runNlk<Record<string, unknown>>(
-                forceStartDaemon ? ['devices'] : ['daemon', 'status'],
-                { timeoutMs: 8000 }
-            );
+            if (!handledViaTcp) {
+                if (!this.cachedVersion) {
+                    const verRes = await this.runNlk<{ version?: string }>(['version'], { timeoutMs: 5000 });
+                    if (verRes.envelope?.ok && verRes.envelope.data?.version) {
+                        this.cachedVersion = verRes.envelope.data.version;
+                    }
+                }
 
-            if (forceStartDaemon && daemonRes.envelope?.ok) {
-                const statusRes = await this.runNlk<Record<string, unknown>>(['daemon', 'status'], { timeoutMs: 6000 });
-                this.applyDaemonStatusPayload(statusRes.envelope?.data);
-            } else {
-                this.applyDaemonStatusPayload(daemonRes.envelope?.data);
-            }
+                const daemonRes = await this.runNlk<Record<string, unknown>>(
+                    forceStartDaemon ? ['devices'] : ['daemon', 'status'],
+                    { timeoutMs: 8000 }
+                );
 
-            // 若后台常驻 daemon 早于当前磁盘上的 nlk.exe 编译时间或缺少实时流能力，立即静默重启升级
-            if (this.daemonRunning && (this.isRunningDaemonOutdated(nlkPath) || !readNlkDaemonInfo()?.streamCapable)) {
-                await this.runNlk(['daemon', 'stop'], { timeoutMs: 5000 }).catch(() => undefined);
-                this.daemonRunning = false;
-                this.daemonStartedAtMs = 0;
-                const restartedRes = await this.runNlk<Record<string, unknown>>(['daemon', 'status'], { timeoutMs: 6000 });
-                this.applyDaemonStatusPayload(restartedRes.envelope?.data);
-            }
+                if (forceStartDaemon && daemonRes.envelope?.ok) {
+                    const statusRes = await this.runNlk<Record<string, unknown>>(['daemon', 'status'], { timeoutMs: 6000 });
+                    this.applyDaemonStatusPayload(statusRes.envelope?.data);
+                } else {
+                    this.applyDaemonStatusPayload(daemonRes.envelope?.data);
+                }
 
-            if (this.daemonRunning) {
-                const usbRes = await this.runNlk<NlkUsbStatus>(['usb', 'status'], { timeoutMs: 6000 });
-                if (usbRes.envelope?.ok && usbRes.envelope.data) {
-                    this.usbStatus = usbRes.envelope.data;
+                // 若后台常驻 daemon 早于当前磁盘上的 nlk.exe 编译时间或缺少实时流能力，立即静默重启升级
+                if (this.daemonRunning && (this.isRunningDaemonOutdated(nlkPath) || !readNlkDaemonInfo()?.streamCapable)) {
+                    await this.runNlk(['daemon', 'stop'], { timeoutMs: 5000 }).catch(() => undefined);
+                    this.daemonRunning = false;
+                    this.daemonStartedAtMs = 0;
+                    const restartedRes = await this.runNlk<Record<string, unknown>>(['daemon', 'status'], { timeoutMs: 6000 });
+                    this.applyDaemonStatusPayload(restartedRes.envelope?.data);
+                }
+
+                if (this.daemonRunning) {
+                    const usbRes = await this.runNlk<NlkUsbStatus>(['usb', 'status'], { timeoutMs: 6000 });
+                    if (usbRes.envelope?.ok && usbRes.envelope.data) {
+                        this.usbStatus = usbRes.envelope.data;
+                    }
                 }
             }
 

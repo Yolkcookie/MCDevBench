@@ -39,8 +39,8 @@ export const DEFAULT_GLOBAL_DEBUG_KEYBINDINGS: Readonly<McdevGlobalDebugKeybindi
 });
 
 /**
- * 适配最新 PC 与 PE 引擎（3.10+）的全局默认日志过滤规则（同时由 mcdk.exe 与跨端日志桥执行）：
- * 覆盖双端启动期、运行期与退出期的引擎内部刷屏噪声，同时精准放行 [INFO][Developer] / [INFO][Engine] 下的真实模组诊断警告、错误与自定义着色器编译错误
+ * 适配最新 PC 与 PE 引擎（3.10 / 3.11+）的全局默认日志过滤规则（同时由 mcdk.exe 与跨端日志桥执行）：
+ * 覆盖双端启动期、运行期与退出期的引擎内部刷屏噪声，同时精准放行 [INFO/DEBUG][Developer] / [INFO/DEBUG][Engine] 下的真实模组诊断警告、错误与自定义着色器编译错误
  */
 export const DEFAULT_GLOBAL_LOG_FILTER_RULES: readonly LogFilterRule[] = Object.freeze([
     {
@@ -69,11 +69,19 @@ export const DEFAULT_GLOBAL_LOG_FILTER_RULES: readonly LogFilterRule[] = Object.
     },
     {
         type: 'regex',
-        pattern: '\\[INFO\\]\\[Developer\\](?!\\s*\\[(?:warning|error|WARNING|ERROR)\\])'
+        pattern: '\\[(?:INFO|DEBUG)\\]\\[Developer\\](?!\\s*\\[(?:warning|error|WARNING|ERROR)\\])'
     },
     {
         type: 'regex',
-        pattern: '\\[INFO\\]\\[Engine\\](?!\\s*\\[(?:warning|error|WARNING|ERROR|Shader Compile Error)\\])'
+        pattern: '\\[(?:INFO|DEBUG)\\]\\[Engine\\](?!\\s*\\[(?:warning|error|WARNING|ERROR|Shader Compile Error)\\])'
+    },
+    {
+        type: 'keyword',
+        pattern: '[WARNING][Engine] [GlobalAgentRuntime] already started, skip'
+    },
+    {
+        type: 'keyword',
+        pattern: '[INFO] Start to clean world pack jsons'
     },
     {
         type: 'regex',
@@ -206,19 +214,118 @@ export function normalizeLogFilterRules(rawRules: unknown, preserveEmpty = false
     return result;
 }
 
+function buildLogFilterRuleKey(rule: LogFilterRule): string {
+    return `${rule.type}:${rule.pattern}`;
+}
+
+const CURRENT_DEFAULT_RULE_KEY_SET: ReadonlySet<string> = new Set(
+    DEFAULT_GLOBAL_LOG_FILTER_RULES.map(buildLogFilterRuleKey)
+);
+
+/**
+ * 历史版本曾内置、现已升级替换的旧默认规则映射表（用于无缝升级用户 settings.json 中残留的旧快照）
+ */
+const LEGACY_BUILTIN_RULE_UPGRADES: ReadonlyMap<string, LogFilterRule> = new Map<string, LogFilterRule>([
+    [
+        'regex:\\[INFO\\]\\[Developer\\](?!\\s*\\[(?:warning|error|WARNING|ERROR)\\])',
+        {
+            type: 'regex',
+            pattern: '\\[(?:INFO|DEBUG)\\]\\[Developer\\](?!\\s*\\[(?:warning|error|WARNING|ERROR)\\])',
+        },
+    ],
+    [
+        'regex:\\[INFO\\]\\[Engine\\](?!\\s*\\[(?:warning|error|WARNING|ERROR|Shader Compile Error)\\])',
+        {
+            type: 'regex',
+            pattern: '\\[(?:INFO|DEBUG)\\]\\[Engine\\](?!\\s*\\[(?:warning|error|WARNING|ERROR|Shader Compile Error)\\])',
+        },
+    ],
+]);
+
+export interface BuiltinLogFilterRulesUpgradeResult {
+    rules: LogFilterRule[];
+    matchedBuiltinCount: number;
+    hasCustomRules: boolean;
+    changed: boolean;
+}
+
+/**
+ * 升级并补齐基于内置默认规则派生的规则列表：
+ * - 将旧版单 INFO 内置正则升级为 3.11+ 的 INFO|DEBUG 版本；
+ * - 若列表中包含内置规则快照（matchedBuiltinCount > 0），自动去重补齐新版新增的默认规则，同时完整保留用户自定义规则；
+ * - 若列表完全由用户自建（matchedBuiltinCount === 0），原样保留不注入默认规则。
+ */
+export function upgradeAndMergeBuiltinLogFilterRules(
+    inputRules: readonly LogFilterRule[]
+): BuiltinLogFilterRulesUpgradeResult {
+    const upgradedList: LogFilterRule[] = [];
+    const seenKeys = new Set<string>();
+    let matchedBuiltinCount = 0;
+    let hasCustomRules = false;
+    let changed = false;
+
+    for (const rule of inputRules) {
+        const origKey = buildLogFilterRuleKey(rule);
+        const upgraded = LEGACY_BUILTIN_RULE_UPGRADES.get(origKey);
+        if (upgraded) {
+            matchedBuiltinCount += 1;
+            changed = true;
+            const upgradedKey = buildLogFilterRuleKey(upgraded);
+            if (!seenKeys.has(upgradedKey)) {
+                seenKeys.add(upgradedKey);
+                upgradedList.push({ ...upgraded });
+            }
+            continue;
+        }
+        if (CURRENT_DEFAULT_RULE_KEY_SET.has(origKey)) {
+            matchedBuiltinCount += 1;
+        } else {
+            hasCustomRules = true;
+        }
+        if (!seenKeys.has(origKey)) {
+            seenKeys.add(origKey);
+            upgradedList.push({ ...rule });
+        } else {
+            changed = true;
+        }
+    }
+
+    if (matchedBuiltinCount > 0) {
+        for (const builtin of DEFAULT_GLOBAL_LOG_FILTER_RULES) {
+            const key = buildLogFilterRuleKey(builtin);
+            if (!seenKeys.has(key)) {
+                seenKeys.add(key);
+                upgradedList.push({ ...builtin });
+                changed = true;
+            }
+        }
+    }
+
+    return {
+        rules: upgradedList,
+        matchedBuiltinCount,
+        hasCustomRules,
+        changed,
+    };
+}
+
 export function normalizeGlobalLogFilterConfig(
     raw: Partial<Record<keyof McdevGlobalLogFilterConfig, unknown>> | undefined,
     preserveEmptyRules = false
 ): McdevGlobalLogFilterConfig {
     const mode: LogFilterMode = raw?.mode === 'include' ? 'include' : 'exclude';
+    let rules = raw?.rules === undefined
+        ? cloneDefaultLogFilterRules()
+        : normalizeLogFilterRules(raw.rules, preserveEmptyRules);
+    if (raw?.rules !== undefined && mode === 'exclude' && !preserveEmptyRules && rules.length > 0) {
+        rules = upgradeAndMergeBuiltinLogFilterRules(rules).rules;
+    }
     return {
         enabled: typeof raw?.enabled === 'boolean' ? raw.enabled : true,
         mode,
         keepError: typeof raw?.keepError === 'boolean' ? raw.keepError : false,
         ignoreCase: typeof raw?.ignoreCase === 'boolean' ? raw.ignoreCase : false,
-        rules: raw?.rules === undefined
-            ? cloneDefaultLogFilterRules()
-            : normalizeLogFilterRules(raw.rules, preserveEmptyRules)
+        rules,
     };
 }
 
@@ -413,8 +520,46 @@ const KNOWN_ENGINE_OFFLINE_PSEUDO_MODULES = [
 const TRACEBACK_FILE_FRAME_RE = /^\s+File\s+"([^"]+)"/;
 const MAX_BUFFERED_TRACEBACK_LINES = 32;
 
+/**
+ * 剥离 PC 端日志行首的 `[Python]` 标签及其后至多 1 个分隔空格，必须保留堆栈帧原有的 2 空格缩进
+ */
 function stripLeadingPythonPrefix(lineText: string): string {
-    return lineText.replace(/^\[Python\]\s*/, '');
+    return lineText.replace(/^\[Python\] ?/, '');
+}
+
+function isTracebackChainSeparatorLine(trimmedLine: string): boolean {
+    return (
+        trimmedLine === 'During handling of the above exception, another exception occurred:' ||
+        trimmedLine === 'The above exception was the direct cause of the following exception:'
+    );
+}
+
+/**
+ * 检测日志批次末尾是否存在尚未闭合（未收到异常结尾行）的 Python Traceback 起始索引；若已闭合或无 Traceback 则返回 -1
+ */
+export function findTrailingIncompleteTracebackStart<T>(
+    items: readonly T[],
+    getText: (item: T) => string
+): number {
+    let activeStart = -1;
+    for (let idx = 0; idx < items.length; idx++) {
+        const raw = stripLeadingPythonPrefix(getText(items[idx]));
+        const trimmed = raw.trim();
+        if (activeStart === -1) {
+            if (trimmed === 'Traceback (most recent call last):') {
+                activeStart = idx;
+            }
+            continue;
+        }
+        if (/^[ \t]/.test(raw) || isTracebackChainSeparatorLine(trimmed)) {
+            if (idx - activeStart + 1 >= MAX_BUFFERED_TRACEBACK_LINES) {
+                activeStart = -1;
+            }
+            continue;
+        }
+        activeStart = trimmed === 'Traceback (most recent call last):' ? idx : -1;
+    }
+    return activeStart;
 }
 
 /**
@@ -467,7 +612,7 @@ export class EnginePseudoTracebackFilter<T> {
             return [item];
         }
 
-        if (/^[ \t]/.test(raw)) {
+        if (/^[ \t]/.test(raw) || isTracebackChainSeparatorLine(raw.trim())) {
             this.buffer.push(item);
             if (this.buffer.length >= MAX_BUFFERED_TRACEBACK_LINES) {
                 return this.flush();

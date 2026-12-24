@@ -28,6 +28,13 @@ extern "C" {
 MCDK_API_EXPORT const char* const* mcdk_api_get_game_exe_paths(size_t* count) MCDK_API_NOEXCEPT;
 
 /*
+ * Query running Minecraft.Windows.exe and mcdk.exe processes directly via Win32 Toolhelp snapshot
+ * without spawning PowerShell/WMI subprocesses. Returns a thread-local UTF-8 JSON string:
+ * {"minecraft":[{"pid":123,"path":"...","startedAt":"..."}],"mcdkPids":[456]}
+ */
+MCDK_API_EXPORT const char* mcdk_api_query_processes_json(void) MCDK_API_NOEXCEPT;
+
+/*
  * Update the VS Code host window identifier and target viewport geometry (in physical pixels).
  * - host_title_marker: UTF-8 zero-width or text marker embedded in the tab title to identify host HWND.
  * - rel_x, rel_y: physical pixel offset of the viewport anchor from host HWND top-left (or from webview top-left when use_fallback_geometry != 0).

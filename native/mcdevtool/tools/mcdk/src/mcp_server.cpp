@@ -87,6 +87,7 @@ namespace mcdk {
         SimpleHandler                reloadUiHandler;    // 重载 UI definition 处理器
         ToolResultHandler            reloadScriptsHandler;
         MCDevTool::Input::TurnHandler turnHandler;
+        MCPServer::ActivityCallback  activityCallback;
         // The process id is published after server startup and read by HTTP worker threads.
         std::atomic<int>             mcPid = 0;
 
@@ -121,6 +122,7 @@ namespace mcdk {
         void setReloadUiHandler(SimpleHandler handler) { reloadUiHandler = std::move(handler); }
         void setReloadScriptsHandler(ToolResultHandler handler) { reloadScriptsHandler = std::move(handler); }
         void setTurnHandler(MCDevTool::Input::TurnHandler handler) { turnHandler = std::move(handler); }
+        void setActivityCallback(MCPServer::ActivityCallback callback) { activityCallback = std::move(callback); }
         void setMinecraftProcessId(int pid) { mcPid.store(pid, std::memory_order_relaxed); }
         int  getMinecraftProcessId() const { return mcPid.load(std::memory_order_relaxed); }
 
@@ -681,9 +683,21 @@ namespace mcdk {
             srv_conf.port = config.serverPort;
             server        = std::make_shared<mcp::server>(srv_conf);
             server->set_server_info("Minecraft(BE) MCP Server(MCDK)", "0.1.0");
-            // 按注册表发布，发布顺序即注册顺序
+            // 按注册表发布，发布顺序即注册顺序；每次工具调用均刷新后台会话活动时间戳
             toolRegistry->forEach([this](const runtime::McpToolEntry& entry) {
-                server->register_tool(entry.descriptor, entry.handler);
+                auto rawHandler = entry.handler;
+                server->register_tool(
+                    entry.descriptor,
+                    [this, handler = std::move(rawHandler)](
+                        const nlohmann::json& params,
+                        const std::string&    sessionId
+                    ) -> nlohmann::json {
+                        if (activityCallback) {
+                            activityCallback();
+                        }
+                        return handler(params, sessionId);
+                    }
+                );
             });
             if (!server->start(false)) { // 非阻塞启动
                 server.reset();
@@ -751,6 +765,8 @@ namespace mcdk {
     }
 
     void MCPServer::setTurnHandler(MCDevTool::Input::TurnHandler handler) { mImpl->setTurnHandler(std::move(handler)); }
+
+    void MCPServer::setActivityCallback(ActivityCallback callback) { mImpl->setActivityCallback(std::move(callback)); }
 
     void MCPServer::setMinecraftProcessId(int processId) { mImpl->setMinecraftProcessId(processId); }
 

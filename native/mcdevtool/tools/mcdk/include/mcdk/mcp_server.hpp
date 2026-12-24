@@ -23,6 +23,7 @@ namespace mcdk {
         using BoolParamHandler = std::function<bool(bool parameter)>;
         // 返回完整的 MCP 工具结果（content/isError）。
         using ToolResultHandler = std::function<nlohmann::json()>;
+        using ActivityCallback  = std::function<void()>;
 
         explicit MCPServer(const McpServerConfig& config);
         explicit MCPServer(McpServerConfig&& config);
@@ -41,6 +42,7 @@ namespace mcdk {
         void setReloadUiHandler(SimpleHandler handler);
         void setReloadScriptsHandler(ToolResultHandler handler);
         void setTurnHandler(MCDevTool::Input::TurnHandler handler);
+        void setActivityCallback(ActivityCallback callback);
         void setMinecraftProcessId(int processId);
 
         [[nodiscard]] int getMinecraftProcessId() const;
