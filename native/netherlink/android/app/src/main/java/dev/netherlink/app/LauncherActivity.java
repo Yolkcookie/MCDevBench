@@ -20,6 +20,8 @@ import dev.netherlink.BuildConfig;
 import dev.netherlink.R;
 import dev.netherlink.agent.AgentService;
 import dev.netherlink.agent.Readiness;
+import dev.netherlink.app.scan.PairingUri;
+import dev.netherlink.app.scan.PcFinder;
 import dev.netherlink.app.scan.ScannerActivity;
 import dev.netherlink.app.ui.Palette;
 import dev.netherlink.app.ui.Ui;
@@ -73,6 +75,10 @@ public final class LauncherActivity extends NlActivity implements AgentClient.Ob
         boolean fromHistory = (getIntent().getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0;
         boolean debugLaunch = saved == null && !fromHistory && isDebugLaunch(getIntent());
         String pairingRequest = saved == null && !fromHistory ? pairingRequest(getIntent()) : null;
+        if (pairingRequest != null && isSilentPairingIntent(getIntent(), pairingRequest)) {
+            handleSilentPairing(getIntent(), pairingRequest);
+            return;
+        }
         if (!debugLaunch && !Onboarding.isDone(this)) {
             Intent onboarding = new Intent(this, OnboardingActivity.class);
             if (pairingRequest != null) {
@@ -108,6 +114,10 @@ public final class LauncherActivity extends NlActivity implements AgentClient.Ob
         }
         String pairingRequest = fromHistory ? null : pairingRequest(intent);
         if (pairingRequest != null) {
+            if (isSilentPairingIntent(intent, pairingRequest)) {
+                handleSilentPairing(intent, pairingRequest);
+                return;
+            }
             openPairing(pairingRequest, false, true);
         }
         consumeIntent();
@@ -144,7 +154,82 @@ public final class LauncherActivity extends NlActivity implements AgentClient.Ob
             return null;
         }
         String uri = intent.getDataString();
-        return uri != null && uri.regionMatches(true, 0, "netherlink://pair?", 0, "netherlink://pair?".length()) ? uri : null;
+        return uri != null && uri.regionMatches(true, 0, "netherlink-mcdk://pair?", 0, "netherlink-mcdk://pair?".length()) ? uri : null;
+    }
+
+    private static boolean isSilentPairingIntent(Intent intent, String pairingUri) {
+        if (intent != null && intent.getBooleanExtra("silent_pair", false)) {
+            return true;
+        }
+        PairingUri parsed = PairingUri.parse(pairingUri);
+        return parsed != null && parsed.silent;
+    }
+
+    /**
+     * 桌面端通过已授权 ADB 自动发现连接器后发起的免交互静默自动配对：
+     * 自动完成首次引导与运行时自动确认，直接通知 :agent 进程完成配对并退回后台。
+     */
+    private void handleSilentPairing(Intent intent, String pairingUri) {
+        PairingUri parsed = PairingUri.parse(pairingUri);
+        if (parsed == null) {
+            consumeIntent();
+            finish();
+            return;
+        }
+        Onboarding.markDone(this);
+        DevRuntime.enableAutoConfirm(this);
+        try {
+            DevRuntime.Info runtime = DevRuntime.detect(this);
+            if (runtime.engineLibraryPresent && !DevRuntime.isConfirmed(this, runtime)) {
+                DevRuntime.confirm(this, runtime);
+            }
+        } catch (DevRuntime.NotInstalledException ignored) {
+            // 后续安装游戏时将由 enableAutoConfirm 自动确认
+        }
+
+        boolean finishAfter = intent == null || intent.getBooleanExtra("background_finish", true);
+        AgentClient silentClient = new AgentClient(this, state -> {});
+        Runnable watchdog = () -> {
+            silentClient.disconnect();
+            if (finishAfter && !isFinishing()) {
+                finish();
+                overridePendingTransition(0, 0);
+            }
+        };
+        main.postDelayed(watchdog, 12_000);
+        silentClient.connect();
+        silentClient.call(service -> {
+            java.util.List<String> chosen = new java.util.ArrayList<>();
+            for (String endpoint : parsed.endpoints) {
+                if (PairingUri.isLoopback(endpoint)) {
+                    chosen.add(endpoint);
+                }
+            }
+            java.util.List<String> lan = parsed.lanEndpoints();
+            if (!PcFinder.isEmulator() && lan.size() > 1) {
+                lan.removeIf(endpoint -> endpoint.startsWith("nl+tcp://10.0.2.2:"));
+            }
+            if (!lan.isEmpty()) {
+                String first = PcFinder.firstReachable(lan);
+                chosen.add(first);
+                lan.remove(first);
+                chosen.addAll(lan);
+            }
+            return service.pairPc(String.join(",", chosen), parsed.token);
+        }, result -> {
+            main.removeCallbacks(watchdog);
+            silentClient.disconnect();
+            if (finishAfter && !isFinishing()) {
+                moveTaskToBack(true);
+                finish();
+                overridePendingTransition(0, 0);
+            }
+        });
+        consumeIntent();
+        if (finishAfter) {
+            moveTaskToBack(true);
+            overridePendingTransition(0, 0);
+        }
     }
 
     private static boolean isDebugLaunch(Intent intent) {

@@ -12,6 +12,9 @@ endif()
 # MCDK C API shared library
 if(MC_DEV_TOOL_BUILD_MCDK_API)
     add_subdirectory(mcdk_api)
+    if(WIN32)
+        add_subdirectory(gpu_hook)
+    endif()
 endif()
 
 # MCDK stdio MCP bridge executable

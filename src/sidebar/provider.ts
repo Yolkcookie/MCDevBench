@@ -17,6 +17,7 @@ import {
 import { McdkProcessManager, ParsedLogLine } from '../runtime';
 import { GameViewportPanel } from '../viewport/gameViewportPanel';
 import { NetherLinkManager, isNlkGamePhaseLive } from '../netherlink';
+import { BuiltinEmulatorManager, EmulatorDevicePreset, EmulatorGpuMode } from '../emulator';
 import { HostBridgeManager } from '../hostBridge';
 import {
     getGameExecutablePaths,
@@ -42,6 +43,7 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
     private _lastPostedGameCount?: number;
     private _gameCountRefreshInFlight = false;
     private _hostBridgeManager?: HostBridgeManager;
+    private _emulatorManager?: BuiltinEmulatorManager;
     
     constructor(
         private readonly _extensionUri: vscode.Uri,
@@ -49,9 +51,11 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
         private readonly _processManager?: McdkProcessManager,
         private readonly _viewportPanel?: GameViewportPanel,
         private readonly _netherLinkManager?: NetherLinkManager,
-        hostBridgeManager?: HostBridgeManager
+        hostBridgeManager?: HostBridgeManager,
+        emulatorManager?: BuiltinEmulatorManager
     ) {
         this._hostBridgeManager = hostBridgeManager;
+        this._emulatorManager = emulatorManager;
     }
 
     public setHostBridgeManager(manager: HostBridgeManager | undefined): void {
@@ -251,6 +255,8 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
                 await this.handleOpenReviewReport(msg.path);
             } else if (msg?.type === 'openGameDebugger') {
                 await vscode.commands.executeCommand('mcdev-tools.openGameDebugger');
+            } else if (msg?.type === 'openPerfLimiter') {
+                await vscode.commands.executeCommand('mcdev-tools.openPerfLimiter');
             } else if (msg?.type === 'launchGameDebugger') {
                 await vscode.commands.executeCommand('mcdev-tools.launchGameDebugger');
             } else if (msg?.type === 'stopAllGames') {
@@ -305,6 +311,8 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
                 await this.handleManualHotReload(msg);
             } else if (msg?.type === 'netherlinkAction') {
                 await this.handleNetherLinkAction(webview, msg);
+            } else if (msg?.type === 'emulatorAction') {
+                await this.handleEmulatorAction(webview, msg);
             } else if (msg?.type === 'log') {
                 const prefix = `[Webview ${msg.level || 'log'}]`;
                 if (msg.level === 'error') {
@@ -987,6 +995,15 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
                 case 'pair':
                     await manager.startPairing(typeof msg.usb === 'boolean' ? msg.usb : undefined);
                     break;
+                case 'refreshQr':
+                    await manager.refreshPairingQr();
+                    break;
+                case 'startUsbPair':
+                    await manager.enableUsbPairing();
+                    break;
+                case 'cancelUsbPair':
+                    await manager.cancelUsbPairing();
+                    break;
                 case 'closePairing':
                     manager.dismissPairing();
                     break;
@@ -1039,6 +1056,68 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
                 type: 'netherlinkState',
                 snapshot: manager.getSnapshot(),
             });
+        }
+    }
+
+    private async handleEmulatorAction(webview: vscode.Webview, msg: any): Promise<void> {
+        const emu = this._emulatorManager;
+        if (!emu) {
+            return;
+        }
+        const action = typeof msg?.action === 'string' ? msg.action : '';
+        try {
+            switch (action) {
+                case 'refresh':
+                    await emu.refreshEnvironment();
+                    break;
+                case 'browseDir':
+                    await emu.browseAndSetRuntimeDir();
+                    break;
+                case 'provision':
+                    await emu.provisionRuntime();
+                    break;
+                case 'cancelProvision':
+                    emu.cancelProvision();
+                    break;
+                case 'setupAccel':
+                    await emu.setupHypervisorAcceleration();
+                    break;
+                case 'start':
+                    await emu.startEmulator();
+                    break;
+                case 'stop':
+                    await emu.stopEmulator();
+                    break;
+                case 'setWindowVisible':
+                    await emu.setWindowVisible(Boolean(msg.visible));
+                    break;
+                case 'setPreset':
+                    if (msg.preset === 'low' || msg.preset === 'mid' || msg.preset === 'high') {
+                        await emu.setPreset(msg.preset as EmulatorDevicePreset);
+                    }
+                    break;
+                case 'setGpuMode':
+                    if (typeof msg.gpuMode === 'string') {
+                        await emu.setGpuMode(msg.gpuMode as EmulatorGpuMode);
+                    }
+                    break;
+                case 'installApk':
+                    await emu.installApkFromDialog();
+                    break;
+                case 'installConnector':
+                    await emu.installConnectorApk();
+                    break;
+            }
+        } catch (err) {
+            const text = err instanceof Error ? err.message : String(err);
+            const isZh = vscode.env.language.toLowerCase().startsWith('zh');
+            vscode.window.showErrorMessage(`${isZh ? '内置模拟器' : 'Built-in Emulator'}: ${text}`);
+            if (this._netherLinkManager) {
+                await webview.postMessage({
+                    type: 'netherlinkState',
+                    snapshot: this._netherLinkManager.getSnapshot(),
+                });
+            }
         }
     }
 

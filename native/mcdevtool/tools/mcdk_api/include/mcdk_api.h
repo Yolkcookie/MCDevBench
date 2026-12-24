@@ -92,6 +92,45 @@ MCDK_API_EXPORT int  mcdk_api_viewport_close_game(unsigned int game_or_mcdk_pid)
 MCDK_API_EXPORT void mcdk_api_viewport_remove_game(unsigned int game_or_mcdk_pid) MCDK_API_NOEXCEPT;
 MCDK_API_EXPORT void mcdk_api_viewport_shutdown(void) MCDK_API_NOEXCEPT;
 
+/*
+ * Scan running Minecraft.Windows.exe and Android Emulator (qemu-system-*.exe) processes
+ * with real-time CPU%, GPU% (PDH), Private Memory bytes, IO Read/Write B/s and active limit states.
+ * Returns a thread-local UTF-8 JSON object string.
+ */
+MCDK_API_EXPORT const char* mcdk_api_perf_scan_processes_json(void) MCDK_API_NOEXCEPT;
+
+/*
+ * Apply or update performance limits on target process PID:
+ * - cpu_pct: -1 unchanged, 0 remove limit, 1..99 limit CPU core affinity ratio
+ * - gpu_pct: -1 unchanged, 0 remove limit, 1..99 inject gpu_hook.dll and throttle GPU compute %
+ * - mem_mb:  -1 unchanged, 0 remove limit, >0 limit process committed memory via Win32 Job Object
+ * - io_low:  -1 unchanged, 0 normal IO priority, 1 very-low IO priority
+ * Returns a thread-local UTF-8 JSON object string with per-subsystem results.
+ */
+MCDK_API_EXPORT const char* mcdk_api_perf_set_limit_json(
+    unsigned int pid,
+    int          cpu_pct,
+    int          gpu_pct,
+    long long    mem_mb,
+    int          io_low
+) MCDK_API_NOEXCEPT;
+
+/*
+ * Remove all performance limits (CPU, GPU, Memory, IO) for a single PID, or all PIDs on shutdown.
+ */
+MCDK_API_EXPORT int  mcdk_api_perf_remove_limit(unsigned int pid) MCDK_API_NOEXCEPT;
+MCDK_API_EXPORT void mcdk_api_perf_shutdown(void) MCDK_API_NOEXCEPT;
+
+/*
+ * Suppress console black windows and Qt floating toolbars owned by processes inside runtime_root_utf8,
+ * and park (hide_main_window != 0) or restore (hide_main_window == 0) the Android Emulator main window
+ * without stopping VSYNC rendering. Returns a thread-local UTF-8 JSON object string.
+ */
+MCDK_API_EXPORT const char* mcdk_api_emu_manage_windows_json(
+    const char* runtime_root_utf8,
+    int         hide_main_window
+) MCDK_API_NOEXCEPT;
+
 #if defined(__cplusplus)
 }
 #endif

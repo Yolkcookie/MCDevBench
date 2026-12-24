@@ -53,7 +53,7 @@ class PosixCli(unittest.TestCase):
         self.assertFalse(self.invoke("daemon", "status")["data"]["running"])
         self.assertEqual(self.invoke("devices")["data"]["devices"], [])
         state = self.invoke("daemon", "status")["data"]
-        home = self.root / ("Library/Application Support/NetherLink" if sys.platform == "darwin" else ".local/share/netherlink")
+        home = self.root / ("Library/Application Support/MCDK/NetherLink" if sys.platform == "darwin" else ".local/share/mcdk-netherlink")
         self.assertEqual(Path(state["home"]).resolve(), home.resolve())
         self.assertEqual((home / "daemon.json").stat().st_mode & 0o077, 0)
         self.assertEqual(state["listen"], self.env["NLK_LISTEN"])
@@ -65,7 +65,7 @@ class PosixCli(unittest.TestCase):
         plain = subprocess.run([self.link, "pair"], capture_output=True, env=self.env, timeout=5)
         self.assertEqual(plain.returncode, 10)
         self.assertNotIn(b"\x1b", plain.stderr)
-        self.assertNotIn(b"netherlink://", plain.stderr)
+        self.assertNotIn(b"netherlink-mcdk://", plain.stderr)
         self.assertIn(b"Pairing code", plain.stderr)
         output = self.pair_terminal(120).decode()
         blocks = [line[9:-4] for line in output.splitlines() if line.startswith("\x1b[30;107m")]

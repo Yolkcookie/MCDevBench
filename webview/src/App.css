@@ -3740,10 +3740,11 @@ button.mod-review-status:disabled {
 
 .nl-pairing-box {
   position: relative;
+  margin-top: 4px;
   padding: 10px 10px;
-  border-radius: var(--panel-radius);
-  border: 1px solid color-mix(in srgb, var(--vscode-button-background) 45%, var(--panel-border));
-  background-color: color-mix(in srgb, var(--vscode-button-background) 8%, var(--panel-surface));
+  border-radius: 6px;
+  border: 1px solid var(--panel-border);
+  background-color: color-mix(in srgb, var(--panel-surface) 80%, var(--vscode-editor-background));
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -3871,6 +3872,17 @@ button.mod-review-status:disabled {
   cursor: pointer;
 }
 
+.nl-device-refresh-select:focus,
+.nl-device-refresh-select:focus-visible {
+  outline: none;
+  border-color: #3794ff;
+}
+
+body.vscode-dark .nl-device-refresh-select,
+body.vscode-high-contrast .nl-device-refresh-select {
+  color-scheme: dark;
+}
+
 .nl-pairing-footer {
   padding-top: 6px;
   border-top: 1px dashed var(--panel-border);
@@ -3908,11 +3920,58 @@ button.mod-review-status:disabled {
 }
 
 .nl-qr-wrap {
+  position: relative;
   padding: 4px;
   border-radius: 8px;
   background-color: #ffffff;
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.22);
   display: inline-flex;
+  overflow: hidden;
+}
+
+.nl-qr-refresh-overlay {
+  position: absolute;
+  inset: 0;
+  border: 0;
+  border-radius: 8px;
+  background: rgba(18, 20, 24, 0.56);
+  backdrop-filter: blur(2px);
+  color: #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 150ms ease;
+}
+
+.nl-qr-wrap:hover .nl-qr-refresh-overlay,
+.nl-qr-wrap:focus-within .nl-qr-refresh-overlay,
+.nl-qr-refresh-overlay.is-spinning {
+  opacity: 1;
+}
+
+.nl-qr-refresh-overlay .codicon {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.62);
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  font-size: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 120ms ease, background-color 120ms ease;
+}
+
+.nl-qr-refresh-overlay:hover:not(:disabled) .codicon {
+  transform: scale(1.08);
+  background: var(--vscode-button-background, #0078d4);
+  border-color: transparent;
+}
+
+.nl-qr-refresh-overlay:disabled {
+  cursor: default;
 }
 
 .nl-qr-svg {
@@ -3957,6 +4016,17 @@ button.mod-review-status:disabled {
   display: flex;
   flex-direction: column;
   gap: 5px;
+}
+
+.nl-pairing-usb-row .nl-mini-btn {
+  border-color: color-mix(in srgb, var(--vscode-foreground, #d4d4d4) 30%, rgba(180, 186, 196, 0.35));
+}
+
+.nl-pairing-usb-row .nl-mini-btn:hover:not(:disabled),
+.nl-pairing-usb-row .nl-mini-btn:focus-visible,
+.nl-pairing-usb-row .nl-mini-btn.is-active {
+  outline: none;
+  border-color: #3794ff;
 }
 
 .nl-pairing-usb-ok {
@@ -4069,6 +4139,11 @@ button.mod-review-status:disabled {
   gap: 5px;
 }
 
+.nl-sub-actions.nl-top-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
 .nl-mini-btn {
   flex: 1 1 auto;
   min-height: 26px;
@@ -4117,4 +4192,241 @@ button.mod-review-status:disabled {
   color: var(--vscode-errorForeground, #f48771);
   border-color: color-mix(in srgb, var(--vscode-errorForeground, #f48771) 40%, var(--panel-border));
 }
+
+/* ─── Built-in Lightweight Android Emulator Card ─────────────────────────── */
+
+.nl-emu-card {
+  margin-top: 4px;
+  padding: 9px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--panel-border);
+  background-color: color-mix(in srgb, var(--panel-surface) 80%, var(--vscode-editor-background));
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.nl-emu-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.nl-emu-title-group {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.nl-emu-title-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 6px;
+}
+
+.nl-emu-title-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+}
+
+.nl-emu-title-line strong {
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.nl-emu-badge-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.nl-emu-icon {
+  font-size: 13px;
+  color: var(--vscode-textLink-foreground, #4fc1ff);
+}
+
+.nl-emu-subtitle {
+  font-size: 10px;
+  color: var(--vscode-descriptionForeground);
+}
+
+.nl-emu-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-family: inherit;
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  border: 1px solid color-mix(in srgb, var(--vscode-foreground, #cccccc) 22%, transparent);
+  background-color: color-mix(in srgb, var(--vscode-foreground, #cccccc) 7%, transparent);
+  color: var(--vscode-descriptionForeground);
+}
+
+.nl-emu-badge.tone-ok {
+  color: var(--vscode-testing-iconPassed, #73c991);
+  background-color: color-mix(in srgb, var(--vscode-testing-iconPassed, #73c991) 14%, transparent);
+  border-color: color-mix(in srgb, var(--vscode-testing-iconPassed, #73c991) 38%, transparent);
+}
+
+.nl-emu-badge.tone-warn {
+  color: var(--vscode-editorWarning-foreground, #cca700);
+  background-color: color-mix(in srgb, var(--vscode-editorWarning-foreground, #cca700) 14%, transparent);
+  border-color: color-mix(in srgb, var(--vscode-editorWarning-foreground, #cca700) 40%, transparent);
+}
+
+.nl-emu-badge.tone-err {
+  color: var(--vscode-errorForeground, #f48771);
+  background-color: color-mix(in srgb, var(--vscode-errorForeground, #f48771) 14%, transparent);
+  border-color: color-mix(in srgb, var(--vscode-errorForeground, #f48771) 40%, transparent);
+}
+
+.nl-emu-badge.is-clickable {
+  cursor: pointer;
+}
+
+.nl-emu-badge.is-clickable:hover:not(:disabled) {
+  filter: brightness(1.12);
+}
+
+.nl-emu-dir-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--vscode-descriptionForeground);
+}
+
+.nl-emu-dir-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--vscode-editor-font-family, monospace);
+}
+
+.nl-emu-link-btn {
+  flex: 0 0 auto;
+  border: 0;
+  padding: 1px 4px;
+  background: transparent;
+  color: var(--vscode-textLink-foreground, #4fc1ff);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.nl-emu-link-btn:hover:not(:disabled) {
+  text-decoration: underline;
+}
+
+.nl-emu-link-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.nl-emu-link-btn.is-danger {
+  color: var(--vscode-errorForeground, #f48771);
+}
+
+.nl-emu-primary-btn {
+  background-color: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
+  border-color: transparent;
+  font-weight: 600;
+}
+
+.nl-emu-primary-btn:hover:not(:disabled) {
+  background-color: var(--vscode-button-hoverBackground);
+}
+
+.nl-emu-progress-box {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.nl-emu-progress-bar {
+  height: 6px;
+  border-radius: 3px;
+  background-color: var(--vscode-editor-background);
+  overflow: hidden;
+  border: 1px solid var(--panel-border);
+}
+
+.nl-emu-progress-fill {
+  height: 100%;
+  background-color: var(--vscode-button-background);
+  transition: width 180ms ease;
+}
+
+.nl-emu-progress-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--vscode-descriptionForeground);
+}
+
+.nl-emu-spec-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: nowrap;
+}
+
+.nl-emu-spec-label {
+  margin: 0;
+  flex: 0 0 auto;
+  white-space: nowrap;
+  font-size: 11px;
+  line-height: 1;
+  color: var(--vscode-descriptionForeground);
+}
+
+.nl-emu-preset-select {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 26px;
+  padding: 0 6px;
+  font-size: 11px;
+  border: 1px solid color-mix(in srgb, var(--vscode-foreground, #d4d4d4) 30%, rgba(180, 186, 196, 0.35));
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.nl-emu-preset-select:hover:not(:disabled) {
+  border-color: color-mix(in srgb, #3794ff 65%, rgba(180, 186, 196, 0.45));
+}
+
+.nl-emu-preset-select:focus,
+.nl-emu-preset-select:focus-visible {
+  outline: none;
+  border-color: #3794ff;
+  box-shadow: 0 0 0 1px rgba(55, 148, 255, 0.35);
+}
+
+.nl-emu-preset-select:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.nl-emu-launch-btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  padding: 3px 10px;
+}
+
 

@@ -45,6 +45,7 @@ export interface McdevGameRules {
 }
 
 export interface McdevData {
+  version_fingerprint?: string;
   game_executable_path?: string;
   log_protocol?: 0 | 1;
   world_name?: string;
@@ -435,7 +436,105 @@ export interface NetherLinkStateSnapshot {
   lastSyncSummary?: string;
   lastMessage?: string;
   lastError?: string;
+  builtinEmulator?: BuiltinEmulatorSnapshot;
 }
+
+export type EmulatorDevicePreset = 'low' | 'mid' | 'high';
+export type EmulatorGpuMode = 'auto' | 'host' | 'swangle_indirect' | 'swiftshader_indirect';
+export type EmulatorProvisionState = 'not_installed' | 'checking' | 'provisioning' | 'ready' | 'error';
+export type EmulatorVmState = 'stopped' | 'starting' | 'running' | 'stopping' | 'error';
+
+export interface EmulatorPreflightReport {
+  vtState: 'ok' | 'off' | 'unknown';
+  whpxAvailable: boolean;
+  aehdInstalled: boolean;
+  accelReady: boolean;
+  accelKind: 'whpx' | 'aehd' | 'none';
+  cpuName: string;
+  logicalCores: number;
+  totalMemoryMB: number;
+  freeDiskMB: number;
+  fileSystem: string;
+  gpuName: string;
+  gpuVendor: 'nvidia' | 'amd' | 'intel' | 'unknown';
+}
+
+export interface EmulatorProvisionProgress {
+  stage: 'resolve' | 'download' | 'extract' | 'slim' | 'done';
+  component: 'platform-tools' | 'emulator' | 'system-image' | 'aehd';
+  percent: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  speedBps: number;
+  message: string;
+}
+
+export interface EmulatorComponentStatus {
+  adbReady: boolean;
+  emulatorReady: boolean;
+  systemImageReady: boolean;
+  adbPath?: string;
+  emulatorPath?: string;
+  emulatorVersion?: string;
+  systemImageDir?: string;
+  systemImageApi?: number;
+  systemImageTag?: string;
+}
+
+export interface BuiltinEmulatorSnapshot {
+  supported: boolean;
+  runtimeDir: string;
+  provisionState: EmulatorProvisionState;
+  components: EmulatorComponentStatus;
+  progress: EmulatorProvisionProgress | null;
+  preflight: EmulatorPreflightReport | null;
+  vmState: EmulatorVmState;
+  serial: string;
+  qemuPid: number;
+  windowVisible: boolean;
+  preset: EmulatorDevicePreset;
+  cores: number;
+  memoryMB: number;
+  dataPartitionMB: number;
+  gpuMode: EmulatorGpuMode;
+  netherLinkInstalled: boolean;
+  mcTestInstalled: boolean;
+  busyAction: string | null;
+  lastMessage?: string;
+  lastError?: string;
+}
+
+export type PerfProcessKind = 'pc_game' | 'android_emulator';
+
+export interface PerfProcessInfo {
+  pid: number;
+  name: string;
+  kind: PerfProcessKind;
+  exePath: string;
+  cpuUsage: number;
+  gpuUsage: number;
+  memoryUsage: number;
+  ioReadBytes: number;
+  ioWriteBytes: number;
+  cpuLimited: boolean;
+  gpuLimited: boolean;
+  memLimited: boolean;
+  ioLimited: boolean;
+  cpuLimitPct: number;
+  gpuLimitPct: number;
+  memLimitBytes: number;
+}
+
+export interface PerfScanSnapshot {
+  supported: boolean;
+  totalMemoryMB: number;
+  logicalCores: number;
+  gpuHookAvailable: boolean;
+  gpuHookPath: string;
+  processes: PerfProcessInfo[];
+}
+
+export type PerfDevicePresetId = 'extreme_low' | 'mobile_2g' | 'mobile_mid' | 'reset';
 
 export interface NetherLinkSimulatorFrame {
   imageDataUrl: string;

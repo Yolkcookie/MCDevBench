@@ -13,6 +13,7 @@ import { DisposableLike } from './types';
 import { PythonProfilerController } from './pythonProfilerController';
 import { PythonMemoryProfilerController } from './pythonMemoryProfilerController';
 import { NativeProfilerController } from './nativeProfilerController';
+import { PerfLimiterController } from '../perfLimiter';
 import {
     buildUiDebuggerChildrenCode,
     buildUiDebuggerNodeCode,
@@ -53,6 +54,8 @@ export class GameDebuggerPanel implements vscode.Disposable {
     private pythonProfilerController?: PythonProfilerController;
     private pythonMemoryProfilerController?: PythonMemoryProfilerController;
     private nativeProfilerController?: NativeProfilerController;
+    private perfLimiterController?: PerfLimiterController;
+    private pendingToolId?: string;
     private releasePromise: Promise<void> = Promise.resolve();
 
     constructor(
@@ -60,9 +63,17 @@ export class GameDebuggerPanel implements vscode.Disposable {
         private readonly hostBridgeManager: HostBridgeManager
     ) {}
 
-    public show(): void {
+    public show(initialToolId?: string): void {
+        if (initialToolId) {
+            this.pendingToolId = initialToolId;
+        }
         if (this.panel) {
             this.panel.reveal(this.panel.viewColumn, false);
+            if (this.pendingToolId) {
+                const toolId = this.pendingToolId;
+                this.pendingToolId = undefined;
+                void this.panel.webview.postMessage({ type: 'selectDebugTool', toolId });
+            }
             return;
         }
 
@@ -95,6 +106,7 @@ export class GameDebuggerPanel implements vscode.Disposable {
         this.panelDisposeSubscription = panel.onDidDispose(() => this.releasePanel());
         this.panelViewStateSubscription = panel.onDidChangeViewState(event => {
             this.nativeProfilerController?.setPanelVisible(event.webviewPanel.visible);
+            this.perfLimiterController?.setPanelVisible(event.webviewPanel.visible);
         });
     }
 
@@ -117,9 +129,12 @@ export class GameDebuggerPanel implements vscode.Disposable {
         const pythonProfilerController = this.pythonProfilerController;
         const pythonMemoryProfilerController = this.pythonMemoryProfilerController;
         const nativeProfilerController = this.nativeProfilerController;
+        const perfLimiterController = this.perfLimiterController;
         this.pythonProfilerController = undefined;
         this.pythonMemoryProfilerController = undefined;
         this.nativeProfilerController = undefined;
+        this.perfLimiterController = undefined;
+        this.pendingToolId = undefined;
         this.messageSubscription?.dispose();
         this.messageSubscription = undefined;
         this.bridgeSubscription?.dispose();
@@ -136,7 +151,8 @@ export class GameDebuggerPanel implements vscode.Disposable {
             pickerCleanup,
             pythonProfilerController?.disposeAsync(),
             pythonMemoryProfilerController?.disposeAsync(),
-            nativeProfilerController?.disposeAsync()
+            nativeProfilerController?.disposeAsync(),
+            perfLimiterController?.disposeAsync()
         ]).then(() => undefined);
         this.releasePromise = Promise.allSettled([this.releasePromise, cleanup]).then(results => {
             for (const result of results) {
@@ -181,6 +197,14 @@ export class GameDebuggerPanel implements vscode.Disposable {
             const controller = this.nativeProfilerController ??= new NativeProfilerController(
                 this.extensionUri.fsPath,
                 this.hostBridgeManager
+            );
+            controller.setPanelVisible(this.panel?.visible ?? true);
+            await controller.handleMessage(webview, message);
+            return;
+        }
+        if (typeof message?.type === 'string' && message.type.startsWith('perfLimiter')) {
+            const controller = this.perfLimiterController ??= new PerfLimiterController(
+                this.extensionUri.fsPath
             );
             controller.setPanelVisible(this.panel?.visible ?? true);
             await controller.handleMessage(webview, message);
@@ -743,6 +767,11 @@ export class GameDebuggerPanel implements vscode.Disposable {
             type: 'hostBridgeState',
             snapshot: this.hostBridgeManager.getSnapshot()
         });
+        if (this.pendingToolId) {
+            const toolId = this.pendingToolId;
+            this.pendingToolId = undefined;
+            await webview.postMessage({ type: 'selectDebugTool', toolId });
+        }
     }
 
     private getHtml(webview: vscode.Webview): string {

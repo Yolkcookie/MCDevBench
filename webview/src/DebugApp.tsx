@@ -6,6 +6,7 @@ import { UiDebuggerTool } from './components/debugger/UiDebuggerTool';
 import { PythonProfilerTool } from './components/debugger/PythonProfilerTool';
 import { PythonMemoryProfilerTool } from './components/debugger/PythonMemoryProfilerTool';
 import { NativeProfilerTool } from './components/debugger/NativeProfilerTool';
+import { PerfLimiterTool } from './components/debugger/PerfLimiterTool';
 import { I18nText, i18n } from './i18n';
 import { HostBridgeSessionSummary, HostBridgeSnapshot } from './types';
 import { vscode } from './vscode';
@@ -60,6 +61,12 @@ const DEBUG_TOOLS: DebugToolDefinition[] = [
     label: t => t.nativeProfilerTab,
     render: ({ session, t }) => <NativeProfilerTool session={session} t={t} />,
   },
+  {
+    id: 'perf-limiter',
+    icon: 'codicon-flame',
+    label: t => t.perfLimiterTab,
+    render: ({ t }) => <PerfLimiterTool t={t} />,
+  },
 ];
 
 const EMPTY_SNAPSHOT: HostBridgeSnapshot = { status: 'idle', sessions: [] };
@@ -75,6 +82,10 @@ function DebugApp() {
     const handleMessage = (event: MessageEvent) => {
       if (event.data?.type === 'hostBridgeState' && event.data.snapshot) {
         setSnapshot(event.data.snapshot as HostBridgeSnapshot);
+      } else if (event.data?.type === 'selectDebugTool' && typeof event.data.toolId === 'string') {
+        if (DEBUG_TOOLS.some(tool => tool.id === event.data.toolId)) {
+          setActiveToolId(event.data.toolId);
+        }
       }
     };
     window.addEventListener('message', handleMessage);

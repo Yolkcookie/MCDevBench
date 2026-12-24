@@ -41,7 +41,7 @@ export type ParsedStreamChunk =
     | { readonly kind: 'end'; readonly info: Record<string, unknown> };
 
 /**
- * 解析 NetherLink 状态目录路径（优先 NLK_HOME，其次 Windows %LOCALAPPDATA%\NetherLink）。
+ * 解析 NetherLink MCDK 独立状态目录路径（优先 NLK_HOME，其次 Windows %LOCALAPPDATA%\MCDK\NetherLink，与原版隔离）。
  */
 export function resolveNlkHomeDir(env: NodeJS.ProcessEnv = process.env): string {
     const explicit = (env.NLK_HOME || '').trim();
@@ -51,13 +51,13 @@ export function resolveNlkHomeDir(env: NodeJS.ProcessEnv = process.env): string 
     if (process.platform === 'win32') {
         const localAppData = (env.LOCALAPPDATA || '').trim();
         if (localAppData) {
-            return path.join(localAppData, 'NetherLink');
+            return path.join(localAppData, 'MCDK', 'NetherLink');
         }
     }
     if (process.platform === 'darwin') {
-        return path.join(os.homedir(), 'Library', 'Application Support', 'NetherLink');
+        return path.join(os.homedir(), 'Library', 'Application Support', 'MCDK', 'NetherLink');
     }
-    return path.join(os.homedir(), '.local', 'share', 'netherlink');
+    return path.join(os.homedir(), '.local', 'share', 'mcdk-netherlink');
 }
 
 /**

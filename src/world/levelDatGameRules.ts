@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as jsonc from 'jsonc-parser';
+import { reconcileProjectMcdevJsonOnDisk } from '../config/versionFingerprint';
 import { McdevConfig, McdevGameRules } from '../types';
 import { sanitizeWorldFolderName } from '../utils/worldName';
 
@@ -273,18 +274,17 @@ export async function prepareWorldGameRulesForLaunch(
         return undefined;
     }
 
-    const configPath = path.join(workspacePath, '.mcdev.json');
     let config: McdevConfig = {};
-    if (fs.existsSync(configPath)) {
-        try {
-            const text = await fs.promises.readFile(configPath, 'utf8');
-            const parsed: unknown = jsonc.parse(text);
+    try {
+        const reconciled = await reconcileProjectMcdevJsonOnDisk(workspacePath);
+        if (reconciled.configExists && reconciled.rawText) {
+            const parsed: unknown = jsonc.parse(reconciled.rawText);
             if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
                 config = parsed as McdevConfig;
             }
-        } catch (error) {
-            console.warn('[MCDevTools] 读取 .mcdev.json 游戏规则失败，将按默认规则处理:', error);
         }
+    } catch (error) {
+        console.warn('[MCDevTools] 读取 .mcdev.json 游戏规则失败，将按默认规则处理:', error);
     }
 
     const rules = config.game_rules ?? {};

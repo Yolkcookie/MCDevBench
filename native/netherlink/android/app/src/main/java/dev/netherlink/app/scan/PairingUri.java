@@ -16,13 +16,16 @@ public final class PairingUri {
     public final String token;
     /** 电脑名（经 adb 发来的 USB 配对请求带上，用于确认对话框）；可为 null */
     public final String pcName;
+    /** 桌面 IDE 经已授权 ADB 通道发起的免交互静默自动配对标记 */
+    public final boolean silent;
 
-    private PairingUri(int version, String publicKey, List<String> endpoints, String token, String pcName) {
+    private PairingUri(int version, String publicKey, List<String> endpoints, String token, String pcName, boolean silent) {
         this.version = version;
         this.publicKey = publicKey;
         this.endpoints = endpoints;
         this.token = token;
         this.pcName = pcName;
+        this.silent = silent;
     }
 
     /** 不是 NetherLink 配对 URI 时返回 null。 */
@@ -31,7 +34,7 @@ public final class PairingUri {
             return null;
         }
         String trimmed = text.trim();
-        String prefix = "netherlink://pair?";
+        String prefix = "netherlink-mcdk://pair?";
         if (!trimmed.regionMatches(true, 0, prefix, 0, prefix.length())) {
             return null;
         }
@@ -39,6 +42,7 @@ public final class PairingUri {
         String publicKey = null;
         String token = null;
         String pcName = null;
+        boolean silent = false;
         List<String> endpoints = new ArrayList<>();
         for (String pair : trimmed.substring(prefix.length()).split("&")) {
             int equals = pair.indexOf('=');
@@ -64,6 +68,9 @@ public final class PairingUri {
                 case "pc":
                     pcName = value;
                     break;
+                case "silent":
+                    silent = "1".equals(value) || "true".equalsIgnoreCase(value);
+                    break;
                 case "ep":
                     if (value.startsWith("nl tcp://")) {
                         value = "nl+tcp://" + value.substring("nl tcp://".length()); // 被其他工具按表单编码过
@@ -77,7 +84,7 @@ public final class PairingUri {
         if (version != 1 || endpoints.isEmpty() || token == null || token.isEmpty()) {
             return null;
         }
-        return new PairingUri(version, publicKey, endpoints, token, pcName);
+        return new PairingUri(version, publicKey, endpoints, token, pcName, silent);
     }
 
     /** 只解码 %XX，不把 '+' 当作空格。 */

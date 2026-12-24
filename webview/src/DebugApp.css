@@ -4581,3 +4581,321 @@ body.vscode-high-contrast .ui-runtime-vector input {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* ─── Performance Limiter Workbench ──────────────────────────────────────── */
+
+.debug-tool-page-content--perf-limiter {
+  height: 100%;
+  overflow-y: auto;
+  padding: 16px 18px 24px;
+}
+
+.perf-limiter-workbench {
+  max-width: 960px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.perf-card {
+  border: 1px solid var(--panel-border);
+  border-radius: var(--panel-radius);
+  background-color: var(--panel-surface);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.perf-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--vscode-foreground);
+}
+
+.perf-refresh-btn {
+  width: 24px !important;
+  height: 24px !important;
+}
+
+.perf-exe-label {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--vscode-descriptionForeground);
+  font-family: var(--vscode-editor-font-family, monospace);
+}
+
+.perf-empty-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 14px 12px;
+  border-radius: 5px;
+  border: 1px dashed var(--panel-border);
+  color: var(--vscode-descriptionForeground);
+  font-size: 12px;
+}
+
+.perf-proc-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 8px;
+}
+
+.perf-proc-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 6px;
+  border: 1px solid var(--panel-border);
+  background-color: var(--vscode-editor-background);
+  color: var(--vscode-foreground);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.perf-proc-item:hover {
+  border-color: var(--vscode-focusBorder);
+}
+
+.perf-proc-item.is-selected {
+  border-color: var(--vscode-button-background);
+  background-color: color-mix(in srgb, var(--vscode-button-background) 14%, var(--vscode-editor-background));
+}
+
+.perf-proc-icon {
+  font-size: 16px;
+  color: var(--vscode-textLink-foreground, #4fc1ff);
+  flex: 0 0 auto;
+}
+
+.perf-proc-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.perf-proc-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.perf-proc-title-row strong {
+  font-size: 12px;
+}
+
+.perf-proc-title-row code {
+  font-size: 10px;
+  color: var(--vscode-descriptionForeground);
+}
+
+.perf-proc-meta small {
+  font-size: 10.5px;
+  color: var(--vscode-descriptionForeground);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.perf-proc-badges {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.perf-badge {
+  font-size: 9.5px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  white-space: nowrap;
+}
+
+.perf-badge.is-cpu {
+  background-color: rgba(79, 193, 255, 0.18);
+  color: #4fc1ff;
+}
+
+.perf-badge.is-gpu {
+  background-color: rgba(204, 167, 0, 0.2);
+  color: #e2b93d;
+}
+
+.perf-badge.is-mem {
+  background-color: rgba(180, 128, 255, 0.2);
+  color: #c59bff;
+}
+
+.perf-badge.is-io {
+  background-color: rgba(244, 135, 113, 0.2);
+  color: #f48771;
+}
+
+.perf-bars-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.perf-bar-row {
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr) 56px;
+  align-items: center;
+  gap: 10px;
+}
+
+.perf-bar-name {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--vscode-descriptionForeground);
+}
+
+.perf-bar-track {
+  height: 8px;
+  border-radius: 4px;
+  background-color: var(--vscode-editor-background);
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--panel-border) 70%, transparent);
+}
+
+.perf-bar-fill {
+  height: 100%;
+  border-radius: 4px;
+  transition: width 240ms ease;
+}
+
+.perf-bar-fill.is-cpu {
+  background-color: #4fc1ff;
+}
+
+.perf-bar-fill.is-gpu {
+  background-color: #73c991;
+}
+
+.perf-bar-val {
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.perf-stats-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.perf-stat-cell {
+  padding: 7px 10px;
+  border-radius: 5px;
+  background-color: var(--vscode-editor-background);
+  border: 1px solid color-mix(in srgb, var(--panel-border) 75%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.perf-stat-cell span {
+  font-size: 10.5px;
+  color: var(--vscode-descriptionForeground);
+}
+
+.perf-stat-cell strong {
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.perf-preset-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 7px;
+}
+
+.perf-preset-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 7px;
+  padding: 7px 10px;
+  font-size: 11.5px;
+}
+
+.perf-preset-btn.is-reset {
+  color: var(--vscode-errorForeground, #f48771);
+}
+
+.perf-controls-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.perf-control-item {
+  padding: 9px 11px;
+  border-radius: 6px;
+  background-color: var(--vscode-editor-background);
+  border: 1px solid color-mix(in srgb, var(--panel-border) 80%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.perf-control-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.perf-check-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.perf-slider-group {
+  flex: 1 1 240px;
+  max-width: 440px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.perf-slider-group input[type="range"] {
+  flex: 1 1 auto;
+  cursor: pointer;
+}
+
+.perf-slider-group input[type="range"]:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.perf-slider-val {
+  min-width: 64px;
+  text-align: right;
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.perf-control-hint {
+  font-size: 11px;
+  color: var(--vscode-descriptionForeground);
+  line-height: 1.4;
+}
+

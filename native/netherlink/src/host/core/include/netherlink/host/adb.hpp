@@ -63,7 +63,7 @@ class ReverseKeeper {
 public:
     struct Options {
         std::filesystem::path                  adb;
-        std::uint16_t                          port = 47100;
+        std::uint16_t                          port = 47120;
         std::chrono::milliseconds              interval{3'000};
         std::function<void(const std::string&)> log;
     };

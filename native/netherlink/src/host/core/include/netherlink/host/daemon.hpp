@@ -24,8 +24,8 @@ namespace nl::host {
 // - 已配对设备的长期凭据保存在 <home>/trusted.json；daemon 的端口与令牌写在 <home>/daemon.json；
 // - 有已配对设备时不因空闲退出；没有已配对设备、也没有设备在线、且 idleExit 内没有调用时退出。
 struct DaemonOptions {
-    std::filesystem::path     home;            // 状态目录，例如 %LOCALAPPDATA%\NetherLink
-    link::Endpoint            listen;          // 设备拨入的端点，默认 nl+tcp://0.0.0.0:47100
+    std::filesystem::path     home;            // 状态目录，默认 %LOCALAPPDATA%\MCDK\NetherLink
+    link::Endpoint            listen;          // 设备拨入的端点，默认 nl+tcp://0.0.0.0:47120
     std::uint16_t             controlPort = 0; // 0 由系统分配
     std::string               version;
     std::chrono::milliseconds idleExit{30 * 60 * 1000};

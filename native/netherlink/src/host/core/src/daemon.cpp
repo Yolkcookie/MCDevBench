@@ -1545,7 +1545,7 @@ private:
             hosts.push_back(endpoint_.host);
         }
         hosts.push_back("10.0.2.2"); // Android Studio 模拟器访问宿主机的地址
-        std::string uri = "netherlink://pair?v=1";
+        std::string uri = "netherlink-mcdk://pair?v=1";
         if (usb) {
             uri += "&ep=nl%2Btcp://127.0.0.1:" + port; // USB 路线（adb reverse）在前
         }
@@ -1600,9 +1600,9 @@ private:
                         results.push_back(std::move(item));
                         continue;
                     }
-                    // 显式组件 + VIEW：只送到 NetherLink 自己；URI 用单引号，免得设备上的 sh 解释 & 与 ?
+                    // 显式组件 + VIEW：只送到 MCDK 独立包名版 NetherLink；URI 用单引号，免得设备上的 sh 解释 & 与 ?
                     auto sent = keeper.runAdb({"-s", device.serial, "shell",
-                                               "am start -a android.intent.action.VIEW -n dev.netherlink/.app.LauncherActivity -d "
+                                               "am start -a android.intent.action.VIEW -n dev.netherlink.mcdk/dev.netherlink.app.LauncherActivity -d "
                                                    + adb::shellQuote(uri)},
                                               std::chrono::seconds(15));
                     if (!sent) {
@@ -1827,19 +1827,19 @@ fs::path defaultHome(const std::function<std::optional<std::string>(std::string_
         }
 #ifdef _WIN32
         if (const auto local = env("LOCALAPPDATA"); local && !local->empty()) {
-            return pathFromUtf8(*local) / "NetherLink";
+            return pathFromUtf8(*local) / "MCDK" / "NetherLink";
         }
 #elif defined(__APPLE__)
         if (const auto home = env("HOME"); home && !home->empty()) {
-            return pathFromUtf8(*home) / "Library" / "Application Support" / "NetherLink";
+            return pathFromUtf8(*home) / "Library" / "Application Support" / "MCDK" / "NetherLink";
         }
 #else
         if (const auto home = env("HOME"); home && !home->empty()) {
-            return pathFromUtf8(*home) / ".local" / "share" / "netherlink";
+            return pathFromUtf8(*home) / ".local" / "share" / "mcdk-netherlink";
         }
 #endif
     }
-    return fs::temp_directory_path() / "NetherLink";
+    return fs::temp_directory_path() / "MCDK-NetherLink";
 }
 
 std::optional<DaemonInfo> readDaemonInfo(const fs::path& home) {

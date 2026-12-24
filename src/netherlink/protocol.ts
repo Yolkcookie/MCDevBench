@@ -231,3 +231,42 @@ export function formatNlkExecOutput(result: NlkExecResult): string {
     }
     return sections.join('\n');
 }
+
+/** 插件随附定制版 NetherLink MCDK 的独立 Android 包名（与官方原版 dev.netherlink 隔离并存） */
+export const NETHERLINK_ANDROID_PACKAGE = 'dev.netherlink.mcdk';
+
+/** USB 自动配对唤醒的显式 Activity 组件名 */
+export const NETHERLINK_LAUNCHER_COMPONENT = 'dev.netherlink.mcdk/dev.netherlink.app.LauncherActivity';
+
+/** 定制版独立配对 URI 协议前缀 */
+export const NETHERLINK_PAIR_URI_PREFIX = 'netherlink-mcdk://pair?v=1';
+
+/** 定制版桌面守护进程独立默认监听端口（与官方原版 47100 隔离） */
+export const NETHERLINK_DEFAULT_PORT = 47120;
+
+/** 插件随附定制版 APK 文件名 */
+export const BUNDLED_NETHERLINK_APK_NAME = 'NetherLink-MCDK-0.2.4.apk';
+
+/** 插件随附增强版 NetherLink MCDK APK 的 Android versionCode（0.2.4 -> 9） */
+export const BUNDLED_NETHERLINK_VERSION_CODE = 9;
+
+/**
+ * 检测 adb install 输出是否为签名不一致或版本降级冲突（如设备已装官方原版签名 dev.netherlink）。
+ */
+export function isApkSignatureConflictError(adbOutput: string): boolean {
+    return /INSTALL_FAILED_UPDATE_INCOMPATIBLE|INSTALL_PARSE_FAILED_INCONSISTENT_CERTIFICATES|INSTALL_FAILED_VERSION_DOWNGRADE|signatures do not match/i.test(
+        adbOutput
+    );
+}
+
+/**
+ * 从 `adb shell dumpsys package dev.netherlink` 输出中解析已安装的 versionCode。
+ */
+export function parseDumpsysPackageVersionCode(dumpsysOutput: string): number | null {
+    const match = /\bversionCode=(\d+)\b/.exec(dumpsysOutput);
+    if (!match) {
+        return null;
+    }
+    const parsed = Number(match[1]);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}

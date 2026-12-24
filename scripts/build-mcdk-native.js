@@ -79,7 +79,7 @@ function main() {
     const py3 = resolvePython3();
     const { installerDir, vcvars, cmakeDir, ninjaDir } = resolveVisualStudioEnv();
 
-    const targets = ['mcdk', 'mcdk-api'];
+    const targets = ['mcdk', 'mcdk-api', 'gpu_hook'];
     if (runTests) {
         targets.push('session_file_test', 'lane_layout_test', 'log_filter_test');
     }
@@ -106,10 +106,12 @@ function main() {
 
     const mcdkBuildOut = path.join(BUILD_DIR, 'tools', 'mcdk');
     const apiBuildOut = path.join(BUILD_DIR, 'tools', 'mcdk_api');
+    const gpuHookBuildOut = path.join(BUILD_DIR, 'tools', 'gpu_hook');
     copyIfExists(path.join(mcdkBuildOut, 'mcdk.exe'), path.join(BIN_OUT_DIR, 'mcdk.exe'));
     copyIfExists(path.join(mcdkBuildOut, 'mcdev-lane-shim.dll'), path.join(BIN_OUT_DIR, 'mcdev-lane-shim.dll'));
     copyIfExists(path.join(mcdkBuildOut, 'mcdev-tracy-bridge.dll'), path.join(BIN_OUT_DIR, 'mcdev-tracy-bridge.dll'));
     copyIfExists(path.join(apiBuildOut, 'mcdk-api.dll'), path.join(BIN_OUT_DIR, 'mcdk-api.dll'));
+    copyIfExists(path.join(gpuHookBuildOut, 'gpu_hook.dll'), path.join(BIN_OUT_DIR, 'gpu_hook.dll'));
 
     const mcdkLicenseDir = path.join(BIN_OUT_DIR, 'licenses', 'mcdk');
     copyIfExists(path.join(MCDEVTOOL_DIR, 'LICENSE'), path.join(mcdkLicenseDir, 'LICENSE-MCDevTool.txt'));

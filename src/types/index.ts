@@ -71,6 +71,7 @@ export interface McdevGameRules {
 
 /** .mcdev.json 配置结构 */
 export interface McdevConfig {
+    version_fingerprint?: string;
     game_executable_path?: string;
     included_mod_dirs?: (string | ModDirConfig)[];
     log_protocol?: 0 | 1;

@@ -25,6 +25,7 @@ import {
     generateDebugConfiguration,
     getDebugConfigFromSettings
 } from './index';
+import { getMcdevSetting } from '../../config';
 import { saveSession, getLastSession, clearSession } from './storage';
 import { isModpcRunning } from './processDetector';
 
@@ -35,7 +36,7 @@ export function setPtvsdProcessManager(manager: McdkProcessManager | undefined):
 }
 
 function isEmbedViewportByDefault(): boolean {
-    return vscode.workspace.getConfiguration('mcdev-tools').get<boolean>('viewport.embedByDefault', true);
+    return getMcdevSetting<boolean>('viewport.embedByDefault', true);
 }
 
 /**
@@ -217,9 +218,8 @@ export async function launchPtvsdDebugSession(
     const ptvsdConfig = getDebugConfigFromSettings(launchConfig);
 
     // 获取配置
-    const globalConfig = vscode.workspace.getConfiguration('mcdev-tools');
-    const timeout = launchConfig.timeout ?? globalConfig.get<number>('timeout', 60000);
-    const mcdkPathConfig = launchConfig.mcdkPath ?? globalConfig.get<string>('mcdkPath', '');
+    const timeout = launchConfig.timeout ?? getMcdevSetting<number>('timeout', 60000);
+    const mcdkPathConfig = launchConfig.mcdkPath ?? getMcdevSetting<string>('mcdkPath', '');
     const mcdkPath = getMcdkPath(workspaceFolder, mcdkPathConfig, extensionPath);
 
     // 检查是否有活动会话可以重新附加
@@ -264,10 +264,22 @@ export async function launchPtvsdDebugSession(
         env['MCDEV_IS_SUBPROCESS_MODE'] = '1';
     }
 
-    const [postLaunchGameRulesSync, mcdkArgs] = await Promise.all([
-        prepareWorldGameRulesForLaunch(workspaceFolder.uri.fsPath, workspaceFolder.name),
-        resolveMcdkLaunchArgs(workspaceFolder.uri.fsPath, mcRunning, workspaceFolder.name, extensionPath)
-    ]);
+    let postLaunchGameRulesSync: (() => void) | undefined;
+    let mcdkArgs: string[];
+    try {
+        [postLaunchGameRulesSync, mcdkArgs] = await Promise.all([
+            prepareWorldGameRulesForLaunch(workspaceFolder.uri.fsPath, workspaceFolder.name),
+            resolveMcdkLaunchArgs(workspaceFolder.uri.fsPath, mcRunning, workspaceFolder.name, extensionPath, mcdkPath)
+        ]);
+    } catch (error) {
+        if (bridgeLaunch) {
+            hostBridgeManager.releaseLaunch(bridgeLaunch.registrationId);
+        }
+        removeSession(session.debugPort);
+        const msg = error instanceof Error ? error.message : String(error);
+        vscode.window.showErrorMessage(`启动调试失败: ${msg}`);
+        return undefined;
+    }
 
     // 优先通过插件后台进程托管器启动（不弹出 VS Code 底部终端，日志直接流向侧边栏并自动内嵌游戏视口）
     let stopLaunchedProcess: () => void;
@@ -385,9 +397,8 @@ export async function launchNewInstance(
     const ptvsdConfig = getDebugConfigFromSettings();
 
     // 获取配置
-    const globalConfig = vscode.workspace.getConfiguration('mcdev-tools');
-    const timeout = globalConfig.get<number>('timeout', 60000);
-    const mcdkPathConfig = globalConfig.get<string>('mcdkPath', '');
+    const timeout = getMcdevSetting<number>('timeout', 60000);
+    const mcdkPathConfig = getMcdevSetting<string>('mcdkPath', '');
     const mcdkPath = getMcdkPath(workspaceFolder, mcdkPathConfig, extensionPath);
 
     // 检查是否已有 Minecraft 进程在运行（sub 模式）
@@ -431,10 +442,22 @@ export async function launchNewInstance(
         ? `Sub 调试 (:${session.debugPort})`
         : `调试 (:${session.debugPort})`;
 
-    const [postLaunchGameRulesSync, mcdkArgs] = await Promise.all([
-        prepareWorldGameRulesForLaunch(workspaceFolder.uri.fsPath, workspaceFolder.name),
-        resolveMcdkLaunchArgs(workspaceFolder.uri.fsPath, mcRunning, workspaceFolder.name, extensionPath)
-    ]);
+    let postLaunchGameRulesSync: (() => void) | undefined;
+    let mcdkArgs: string[];
+    try {
+        [postLaunchGameRulesSync, mcdkArgs] = await Promise.all([
+            prepareWorldGameRulesForLaunch(workspaceFolder.uri.fsPath, workspaceFolder.name),
+            resolveMcdkLaunchArgs(workspaceFolder.uri.fsPath, mcRunning, workspaceFolder.name, extensionPath, mcdkPath)
+        ]);
+    } catch (error) {
+        if (bridgeLaunch) {
+            hostBridgeManager.releaseLaunch(bridgeLaunch.registrationId);
+        }
+        removeSession(session.debugPort);
+        const msg = error instanceof Error ? error.message : String(error);
+        vscode.window.showErrorMessage(`启动调试失败: ${msg}`);
+        return undefined;
+    }
 
     let stopLaunchedProcess: () => void;
     try {

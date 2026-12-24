@@ -1,4 +1,9 @@
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { isDeepStrictEqual } from 'util';
 import * as vscode from 'vscode';
+import * as jsonc from 'jsonc-parser';
 import {
     DEFAULT_GLOBAL_DEBUG_KEYBINDINGS,
     LogFilterRule,
@@ -10,10 +15,19 @@ import {
     normalizeLogFilterRules,
     upgradeAndMergeBuiltinLogFilterRules
 } from './logFilterRules';
+import {
+    VERSION_FINGERPRINT_KEY,
+    evaluateVersionFingerprint,
+    generateVersionFingerprint,
+    reconcileGlobalSettingsOnDisk
+} from './versionFingerprint';
 
-const CONFIG_SECTION = 'mcdev-tools';
+export const MCDEV_ROOT_SETTING_KEY = 'mcdev-tools';
 const LOG_FILTER_PREFIX = 'logFilter';
 const DEBUG_KEYBINDINGS_PREFIX = 'debugKeybindings';
+
+let boundGlobalSettingsFilePath: string | undefined;
+let selfUpdatingGlobalSettings = false;
 
 const DEBUG_KEYBINDING_SETTING_MAP: Readonly<Record<keyof McdevGlobalDebugKeybindings, string>> = Object.freeze({
     reload_key: `${DEBUG_KEYBINDINGS_PREFIX}.reloadScripts`,
@@ -24,12 +38,152 @@ const DEBUG_KEYBINDING_SETTING_MAP: Readonly<Record<keyof McdevGlobalDebugKeybin
     reload_key_global: `${DEBUG_KEYBINDINGS_PREFIX}.globalScope`,
 });
 
-function inspectGlobalValue<T>(
-    config: vscode.WorkspaceConfiguration,
-    key: string
-): T | undefined {
-    const inspected = config.inspect<T>(key);
-    return inspected?.globalValue;
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * 解析当前 VS Code 实例正在使用的用户全局 settings.json 绝对路径。
+ */
+export function resolveUserGlobalSettingsPath(context: vscode.ExtensionContext): string {
+    if (context?.globalStorageUri?.fsPath) {
+        // <UserDataDir>/User/globalStorage/<publisher>.<name> -> <UserDataDir>/User/settings.json
+        const candidate = path.resolve(context.globalStorageUri.fsPath, '..', '..', 'settings.json');
+        const parentDir = path.dirname(candidate);
+        if (fs.existsSync(candidate) || fs.existsSync(parentDir)) {
+            return candidate;
+        }
+    }
+    if (process.platform === 'win32' && process.env.APPDATA) {
+        return path.join(process.env.APPDATA, 'Code', 'User', 'settings.json');
+    }
+    if (process.platform === 'darwin') {
+        return path.join(os.homedir(), 'Library', 'Application Support', 'Code', 'User', 'settings.json');
+    }
+    return path.join(os.homedir(), '.config', 'Code', 'User', 'settings.json');
+}
+
+/**
+ * 启动激活或配置变更时校验 VS Code 用户全局 settings.json 中的版本指纹：
+ * 指纹缺失或异常时自动将旧设置重命名归档至 "mcdev-tools_old" 并重置。
+ */
+export async function verifyAndReconcileGlobalSettingsFingerprint(
+    context?: vscode.ExtensionContext
+): Promise<boolean> {
+    if (selfUpdatingGlobalSettings) {
+        return false;
+    }
+    if (context) {
+        boundGlobalSettingsFilePath = resolveUserGlobalSettingsPath(context);
+    }
+    if (!boundGlobalSettingsFilePath) {
+        return false;
+    }
+
+    selfUpdatingGlobalSettings = true;
+    try {
+        const result = await reconcileGlobalSettingsOnDisk(boundGlobalSettingsFilePath);
+        if (result.action === 'archived') {
+            void vscode.window.showWarningMessage(
+                '[MC Dev Tools] 检测到旧版或版本指纹异常的全局设置，已将其归档为 "mcdev-tools_old" 并重置为当前版本默认设置。'
+            );
+            return true;
+        }
+        return result.action === 'upgraded' || result.action === 'initialized';
+    } catch (err) {
+        console.warn('[MCDevTools] 校验全局 settings.json 版本指纹失败:', err);
+        return false;
+    } finally {
+        setTimeout(() => {
+            selfUpdatingGlobalSettings = false;
+        }, 400).unref?.();
+    }
+}
+
+/**
+ * 读取统一收纳在 "mcdev-tools" 顶层对象内的合法全局配置字典（若指纹异常则自动作废忽略并返回空字典）。
+ */
+export function getValidatedMcdevSettingsMap(): Record<string, unknown> {
+    // 优先直接从已绑定的全局 settings.json 磁盘镜像或 VS Code Configuration 读取，避免文件刚归档后内存缓存滞后
+    const rootConfig = vscode.workspace.getConfiguration();
+    const inspected = rootConfig.inspect<Record<string, unknown>>(MCDEV_ROOT_SETTING_KEY);
+    const candidate = inspected?.workspaceValue ?? inspected?.globalValue;
+
+    if (isPlainObject(candidate)) {
+        const evalRes = evaluateVersionFingerprint(candidate[VERSION_FINGERPRINT_KEY]);
+        if (evalRes.status !== 'anomaly') {
+            return candidate;
+        }
+    }
+
+    if (boundGlobalSettingsFilePath && fs.existsSync(boundGlobalSettingsFilePath)) {
+        try {
+            const raw = jsonc.parse(fs.readFileSync(boundGlobalSettingsFilePath, 'utf8'), [], {
+                allowTrailingComma: true,
+            }) as Record<string, unknown>;
+            const diskObj = raw?.[MCDEV_ROOT_SETTING_KEY];
+            if (isPlainObject(diskObj)) {
+                const evalRes = evaluateVersionFingerprint(diskObj[VERSION_FINGERPRINT_KEY]);
+                if (evalRes.status !== 'anomaly') {
+                    return diskObj;
+                }
+            }
+        } catch {
+            // ignore
+        }
+    }
+
+    return {};
+}
+
+/**
+ * 从统一 "mcdev-tools" 对象中读取指定子键（如 "mcdkPath"、"debugKeybindings.reloadScripts"），未配置时返回 defaultValue。
+ */
+export function getMcdevSetting<T>(subKey: string, defaultValue: T): T {
+    const map = getValidatedMcdevSettingsMap();
+    if (Object.prototype.hasOwnProperty.call(map, subKey) && map[subKey] !== undefined) {
+        return map[subKey] as T;
+    }
+    return defaultValue;
+}
+
+/**
+ * 更新统一 "mcdev-tools" 对象内的指定子键，并始终确保顶层带有当前版本的合法 version_fingerprint。
+ * 当 value 为 undefined 或与 defaultValue 相同时自动移除该子键，保持 settings.json 精简。
+ */
+export async function updateMcdevSetting(
+    subKey: string,
+    value: unknown,
+    defaultValue?: unknown
+): Promise<void> {
+    const currentMap = getValidatedMcdevSettingsMap();
+    const nextMap: Record<string, unknown> = {
+        [VERSION_FINGERPRINT_KEY]: generateVersionFingerprint(),
+    };
+
+    for (const [k, v] of Object.entries(currentMap)) {
+        if (k !== VERSION_FINGERPRINT_KEY && k !== subKey && v !== undefined) {
+            nextMap[k] = v;
+        }
+    }
+
+    const shouldOmit =
+        value === undefined ||
+        (defaultValue !== undefined && isDeepStrictEqual(value, defaultValue));
+    if (!shouldOmit) {
+        nextMap[subKey] = value;
+    }
+
+    selfUpdatingGlobalSettings = true;
+    try {
+        await vscode.workspace
+            .getConfiguration()
+            .update(MCDEV_ROOT_SETTING_KEY, nextMap, vscode.ConfigurationTarget.Global);
+    } finally {
+        setTimeout(() => {
+            selfUpdatingGlobalSettings = false;
+        }, 400).unref?.();
+    }
 }
 
 export function isDebugKeybindingField(field: unknown): field is keyof McdevGlobalDebugKeybindings {
@@ -37,30 +191,27 @@ export function isDebugKeybindingField(field: unknown): field is keyof McdevGlob
 }
 
 /**
- * 读取保存在 VS Code 用户全局设置中的 MCDK 全局配置
+ * 读取保存在 VS Code 用户全局 "mcdev-tools" 对象中的 MCDK 全局日志过滤与调试按键配置
  */
 export function getGlobalSettings(): McdevGlobalSettings {
-    const config = vscode.workspace.getConfiguration(CONFIG_SECTION);
+    const map = getValidatedMcdevSettingsMap();
     const raw = {
-        enabled: inspectGlobalValue<boolean>(config, `${LOG_FILTER_PREFIX}.enabled`)
-            ?? config.get<boolean>(`${LOG_FILTER_PREFIX}.enabled`),
-        mode: inspectGlobalValue<string>(config, `${LOG_FILTER_PREFIX}.mode`)
-            ?? config.get<string>(`${LOG_FILTER_PREFIX}.mode`),
-        keepError: inspectGlobalValue<boolean>(config, `${LOG_FILTER_PREFIX}.keepError`)
-            ?? config.get<boolean>(`${LOG_FILTER_PREFIX}.keepError`),
-        ignoreCase: inspectGlobalValue<boolean>(config, `${LOG_FILTER_PREFIX}.ignoreCase`)
-            ?? config.get<boolean>(`${LOG_FILTER_PREFIX}.ignoreCase`),
-        rules: inspectGlobalValue<LogFilterRule[]>(config, `${LOG_FILTER_PREFIX}.rules`)
-            ?? config.get<LogFilterRule[]>(`${LOG_FILTER_PREFIX}.rules`)
+        enabled: map[`${LOG_FILTER_PREFIX}.enabled`] as boolean | undefined,
+        mode: map[`${LOG_FILTER_PREFIX}.mode`] as string | undefined,
+        keepError: map[`${LOG_FILTER_PREFIX}.keepError`] as boolean | undefined,
+        ignoreCase: map[`${LOG_FILTER_PREFIX}.ignoreCase`] as boolean | undefined,
+        rules: map[`${LOG_FILTER_PREFIX}.rules`] as LogFilterRule[] | undefined,
     };
 
-    const hideSystemLogs = inspectGlobalValue<boolean>(config, `${LOG_FILTER_PREFIX}.hideSystemLogs`)
-        ?? config.get<boolean>(`${LOG_FILTER_PREFIX}.hideSystemLogs`, true);
+    const hideSystemLogs = typeof map[`${LOG_FILTER_PREFIX}.hideSystemLogs`] === 'boolean'
+        ? (map[`${LOG_FILTER_PREFIX}.hideSystemLogs`] as boolean)
+        : true;
 
     const rawKeybindings: Partial<Record<keyof McdevGlobalDebugKeybindings, unknown>> = {};
     for (const [field, settingKey] of Object.entries(DEBUG_KEYBINDING_SETTING_MAP) as [keyof McdevGlobalDebugKeybindings, string][]) {
-        const globalVal = inspectGlobalValue<unknown>(config, settingKey);
-        rawKeybindings[field] = globalVal !== undefined ? globalVal : config.get<unknown>(settingKey);
+        if (map[settingKey] !== undefined) {
+            rawKeybindings[field] = map[settingKey];
+        }
     }
 
     return {
@@ -71,53 +222,34 @@ export function getGlobalSettings(): McdevGlobalSettings {
 }
 
 export async function setGlobalHideSystemLogs(hide: boolean): Promise<void> {
-    const config = vscode.workspace.getConfiguration(CONFIG_SECTION);
-    await config.update(
-        `${LOG_FILTER_PREFIX}.hideSystemLogs`,
-        hide === true ? undefined : false,
-        vscode.ConfigurationTarget.Global
-    );
+    await updateMcdevSetting(`${LOG_FILTER_PREFIX}.hideSystemLogs`, hide, true);
 }
 
 export async function setGlobalLogFilterEnabled(enabled: boolean): Promise<void> {
-    const config = vscode.workspace.getConfiguration(CONFIG_SECTION);
-    await config.update(
-        `${LOG_FILTER_PREFIX}.enabled`,
-        enabled === true ? undefined : false,
-        vscode.ConfigurationTarget.Global
-    );
+    await updateMcdevSetting(`${LOG_FILTER_PREFIX}.enabled`, enabled, true);
 }
 
 /**
- * 将单个调试重载按键或全局生效开关自动持久化到 VS Code 用户全局设置（与默认值一致时自动清理保持 settings.json 精简）
+ * 将单个调试重载按键或全局生效开关自动持久化到统一 "mcdev-tools" 全局对象
  */
 export async function setGlobalDebugKeybinding(
     field: keyof McdevGlobalDebugKeybindings,
     value: unknown
 ): Promise<void> {
-    const config = vscode.workspace.getConfiguration(CONFIG_SECTION);
     const settingKey = DEBUG_KEYBINDING_SETTING_MAP[field];
     if (field === 'reload_key_global') {
         const boolVal = value === true;
-        await config.update(
-            settingKey,
-            boolVal === DEFAULT_GLOBAL_DEBUG_KEYBINDINGS.reload_key_global ? undefined : boolVal,
-            vscode.ConfigurationTarget.Global
-        );
+        await updateMcdevSetting(settingKey, boolVal, DEFAULT_GLOBAL_DEBUG_KEYBINDINGS.reload_key_global);
         return;
     }
 
     const normalized = normalizeDebugKeyCode(value, '');
     const defaultVal = DEFAULT_GLOBAL_DEBUG_KEYBINDINGS[field];
-    await config.update(
-        settingKey,
-        normalized === defaultVal ? undefined : normalized,
-        vscode.ConfigurationTarget.Global
-    );
+    await updateMcdevSetting(settingKey, normalized, defaultVal);
 }
 
 /**
- * 若旧项目 .mcdev.json 中曾保存过非空重载按键，且全局设置尚未显式配置该项，则一次性静默迁移到全局设置
+ * 若项目 .mcdev.json 中曾保存过非空重载按键，且全局设置尚未显式配置该项，则一次性静默迁移到全局设置
  */
 export async function migrateLegacyProjectDebugKeybindings(
     projectDebugOptions: unknown
@@ -126,11 +258,11 @@ export async function migrateLegacyProjectDebugKeybindings(
         return false;
     }
     const record = projectDebugOptions as Record<string, unknown>;
-    const config = vscode.workspace.getConfiguration(CONFIG_SECTION);
+    const map = getValidatedMcdevSettingsMap();
     let migrated = false;
 
     for (const [field, settingKey] of Object.entries(DEBUG_KEYBINDING_SETTING_MAP) as [keyof McdevGlobalDebugKeybindings, string][]) {
-        if (inspectGlobalValue<unknown>(config, settingKey) !== undefined) {
+        if (map[settingKey] !== undefined) {
             continue;
         }
         if (field === 'reload_key_global') {
@@ -150,36 +282,23 @@ export async function migrateLegacyProjectDebugKeybindings(
 }
 
 /**
- * 自动迁移或清理 VS Code 用户全局 settings.json 中残留的旧版内置日志过滤规则快照：
- * - 若全局 rules 仅包含历史/当前内置规则（无任何用户自定义规则），自动重置为 undefined 以干净跟随插件最新默认规则；
- * - 若同时包含用户自定义规则与旧版内置规则，则原地升级旧版内置项并补齐新增默认项，完整保留用户自定义规则。
+ * 自动迁移或清理全局 "mcdev-tools" 对象内残留的旧版内置日志过滤规则快照
  */
 export async function migrateLegacyGlobalLogFilterRules(): Promise<boolean> {
-    const config = vscode.workspace.getConfiguration(CONFIG_SECTION);
-    const globalRules = inspectGlobalValue<unknown>(config, `${LOG_FILTER_PREFIX}.rules`);
+    const map = getValidatedMcdevSettingsMap();
+    const rulesKey = `${LOG_FILTER_PREFIX}.rules`;
+    const globalRules = map[rulesKey];
     if (!Array.isArray(globalRules) || globalRules.length === 0) {
         return false;
     }
-    const mode = inspectGlobalValue<string>(config, `${LOG_FILTER_PREFIX}.mode`)
-        ?? config.get<string>(`${LOG_FILTER_PREFIX}.mode`);
-    if (mode === 'include') {
-        return false;
-    }
-    const normalized = normalizeLogFilterRules(globalRules, false);
-    if (normalized.length === 0) {
-        return false;
-    }
-    const result = upgradeAndMergeBuiltinLogFilterRules(normalized);
-    if (result.matchedBuiltinCount === 0) {
-        return false;
-    }
-    if (!result.hasCustomRules) {
-        await config.update(`${LOG_FILTER_PREFIX}.rules`, undefined, vscode.ConfigurationTarget.Global);
+
+    const normalizedExisting = normalizeLogFilterRules(globalRules, false);
+    const upgrade = upgradeAndMergeBuiltinLogFilterRules(normalizedExisting);
+
+    if (upgrade.matchedBuiltinCount > 0 && upgrade.changed) {
+        await updateMcdevSetting(rulesKey, upgrade.rules);
         return true;
     }
-    if (result.changed) {
-        await config.update(`${LOG_FILTER_PREFIX}.rules`, result.rules, vscode.ConfigurationTarget.Global);
-        return true;
-    }
+
     return false;
 }

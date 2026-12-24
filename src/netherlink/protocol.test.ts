@@ -1,11 +1,18 @@
 import * as assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+    BUNDLED_NETHERLINK_APK_NAME,
+    BUNDLED_NETHERLINK_VERSION_CODE,
+    NETHERLINK_ANDROID_PACKAGE,
+    NETHERLINK_DEFAULT_PORT,
+    NETHERLINK_PAIR_URI_PREFIX,
     clampRelativeCoord,
     convertNlkLogRecord,
     extractPairingOffer,
     formatNlkExecOutput,
+    isApkSignatureConflictError,
     isNlkGamePhaseLive,
+    parseDumpsysPackageVersionCode,
     parseNlkJsonOutput,
     pickTargetDevice,
     summarizeSyncResult,
@@ -128,5 +135,24 @@ describe('NetherLink protocol helpers', () => {
             exception: null,
         });
         assert.equal(formatted, "hello from server\n=> ['player1']");
+    });
+
+    it('detects Android APK signature conflicts and parses dumpsys versionCode', () => {
+        assert.equal(
+            isApkSignatureConflictError(
+                'adb: failed to install NetherLink-0.2.3.apk: Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: Existing package dev.netherlink signatures do not match newer version]'
+            ),
+            true
+        );
+        assert.equal(isApkSignatureConflictError('Success'), false);
+        assert.equal(
+            parseDumpsysPackageVersionCode('    versionCode=5 minSdk=28 targetSdk=28\n    versionName=0.1.2'),
+            5
+        );
+        assert.equal(NETHERLINK_ANDROID_PACKAGE, 'dev.netherlink.mcdk');
+        assert.equal(NETHERLINK_DEFAULT_PORT, 47120);
+        assert.equal(NETHERLINK_PAIR_URI_PREFIX, 'netherlink-mcdk://pair?v=1');
+        assert.equal(BUNDLED_NETHERLINK_APK_NAME, 'NetherLink-MCDK-0.2.4.apk');
+        assert.equal(BUNDLED_NETHERLINK_VERSION_CODE, 9);
     });
 });

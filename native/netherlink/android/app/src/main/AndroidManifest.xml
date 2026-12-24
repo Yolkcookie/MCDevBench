@@ -49,7 +49,7 @@
         <meta-data android:name="android.notch_support" android:value="true" />
 
         <activity
-            android:name=".app.LauncherActivity"
+            android:name="dev.netherlink.app.LauncherActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation"
             android:exported="true"
             android:launchMode="singleTop"
@@ -59,28 +59,34 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="netherlink-mcdk" android:host="pair" />
+            </intent-filter>
         </activity>
         <activity
-            android:name=".app.OnboardingActivity"
+            android:name="dev.netherlink.app.OnboardingActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation"
             android:exported="false"
             android:screenOrientation="portrait"
             android:theme="@style/NlTheme"
             android:windowSoftInputMode="adjustResize" />
         <activity
-            android:name=".app.scan.ScannerActivity"
+            android:name="dev.netherlink.app.scan.ScannerActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation"
             android:exported="false"
             android:screenOrientation="portrait"
             android:theme="@style/NlTheme" />
         <activity
-            android:name=".app.SettingsActivity"
+            android:name="dev.netherlink.app.SettingsActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation"
             android:exported="false"
             android:screenOrientation="portrait"
             android:theme="@style/NlTheme" />
         <activity
-            android:name=".app.DiagnosticsActivity"
+            android:name="dev.netherlink.app.DiagnosticsActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation"
             android:exported="false"
             android:screenOrientation="portrait"

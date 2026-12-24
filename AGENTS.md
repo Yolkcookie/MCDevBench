@@ -7,7 +7,7 @@
 - `native/mcdevtool/`：底层 C++ 核心与 `mcdk.exe` / `mcdk-api.dll` / `mcdev-lane-shim.dll` 源码（含共用的 `components/MCDevLink`）。
 - `native/netherlink/`：安卓真机与模拟器联机调试桥 `nlk.exe`（C++20）及手机端 `NetherLink`（Android / JNI）源码。
 - `native/tracy-bridge/`：Tracy 原生性能采样桥接组件源码。
-- `bin/`：随 VSIX 打包分发的编译后产物（`bin/native/windows/x64/mcdk.exe`、`mcdk-api.dll`、`nlk.exe` 及 `bin/android/NetherLink-0.2.3.apk` 等）。
+- `bin/`：随 VSIX 打包分发的编译后产物（`bin/native/windows/x64/mcdk.exe`、`mcdk-api.dll`、`gpu_hook.dll`、`nlk.exe` 及 `bin/android/NetherLink-MCDK-0.2.4.apk` 等）。
 
 ## 修改后自动编译与安装（强制）
 

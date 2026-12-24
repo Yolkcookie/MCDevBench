@@ -31,7 +31,7 @@ import java.util.concurrent.atomic.AtomicReference;
  * 回调都在主线程。
  */
 public final class PcFinder {
-    public static final int DEFAULT_PORT = 47100;
+    public static final int DEFAULT_PORT = 47120;
     private static final int PRIORITY_TIMEOUT_MS = 800;
     private static final int SCAN_TIMEOUT_MS = 400;
     private static final int THREADS = 48;

@@ -8,8 +8,12 @@ import * as jsonc from 'jsonc-parser';
 import { McdevConfig } from '../types';
 import {
     getGlobalSettings,
+    inspectMcdevJsonCompatibility,
+    probeMcdkCliCapabilities,
+    reconcileProjectMcdevJsonOnDisk,
     resolveEffectiveDebugOptions,
     resolveEffectiveLogFilterConfig,
+    sanitizeConfigForNativeMcdk,
     stripLegacyLogFilterPlugin
 } from '../config';
 import { getGameExecutablePaths, isGameExecutableDiscoverySupported } from '../native/gameDiscovery';
@@ -216,10 +220,11 @@ function quoteCmdArg(arg: string): string {
  * 将精简的 .mcdev.json 与插件默认值合成为传给 mcdk.exe run 的运行时配置，使默认参数无需写入用户 .mcdev.json
  */
 export function buildEffectiveRuntimeConfig(
-    userConfig: McdevConfig,
+    rawUserConfig: McdevConfig,
     fallbackWorkspaceName: string,
     isSubprocessMode: boolean
 ): Record<string, unknown> {
+    const userConfig = sanitizeConfigForNativeMcdk(rawUserConfig);
     const defaultWorldName = sanitizeWorldFolderName(fallbackWorkspaceName);
     const rawWorldName = typeof userConfig.world_name === 'string' ? userConfig.world_name.trim() : '';
     const rawWorldFolder = typeof userConfig.world_folder_name === 'string' ? userConfig.world_folder_name.trim() : '';
@@ -256,7 +261,8 @@ export function buildEffectiveRuntimeConfig(
         delete runtimeConfig.game_executable_path;
     }
 
-    // 移除仅插件自身消费的扩展字段，只向 mcdk.exe 传递纯净的引擎配置
+    // 移除仅插件自身消费的扩展字段与版本指纹，只向 mcdk.exe 传递纯净的引擎配置
+    delete runtimeConfig.version_fingerprint;
     delete runtimeConfig.game_rules;
     delete runtimeConfig.mcdev_tools;
 
@@ -297,6 +303,8 @@ async function pruneExpiredRuntimeConfigs(runtimeDir: string, maxAgeMs = 24 * 60
     }
 }
 
+const notifiedLegacyMcdkPaths = new Set<string>();
+
 /**
  * 生成运行时配置并返回启动 mcdk.exe 的命令行参数：
  * 临时运行时配置文件统一写入 %LOCALAPPDATA%\mcdk\runtime 并自动清理过期缓存，
@@ -306,22 +314,47 @@ export async function resolveMcdkLaunchArgs(
     workspacePath: string,
     isSubprocessMode: boolean,
     fallbackWorkspaceName?: string,
-    extensionPath?: string
+    extensionPath?: string,
+    targetMcdkPath?: string
 ): Promise<string[]> {
     let config: McdevConfig = {};
     try {
-        const raw = await fs.promises.readFile(path.join(workspacePath, '.mcdev.json'), 'utf8');
-        const parsed: unknown = jsonc.parse(raw);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            config = parsed as McdevConfig;
+        const reconciled = await reconcileProjectMcdevJsonOnDisk(workspacePath);
+        if (reconciled.configExists && reconciled.rawText) {
+            const report = inspectMcdevJsonCompatibility(reconciled.rawText, workspacePath);
+            if (!report.hasSyntaxError) {
+                config = report.config;
+            }
         }
     } catch {
-        // 配置文件不存在或解析失败时按默认配置启动
+        // 配置文件不存在或已归档为 .mcdev_old.json 时按默认配置启动
     }
 
     const folderLabel = fallbackWorkspaceName || path.basename(workspacePath);
     const runtimeConfig = buildEffectiveRuntimeConfig(config, folderLabel, isSubprocessMode);
     const resolvedExtensionPath = extensionPath || path.resolve(__dirname, '..', '..');
+    const bundledMcdkPath = path.join(resolvedExtensionPath, 'bin', 'native', 'windows', 'x64', 'mcdk.exe');
+
+    // 若用户自定义了外部 mcdkPath，探测其是否支持新版 run --config / --lane 参数，防止旧版原生 mcdk 因未知参数崩溃
+    const cliCaps = targetMcdkPath
+        ? await probeMcdkCliCapabilities(targetMcdkPath, bundledMcdkPath)
+        : {
+              isBundled: true,
+              supportsRunSubcommand: true,
+              supportsExternalConfig: true,
+              supportsSessionLane: true,
+          };
+
+    if (!cliCaps.supportsRunSubcommand || !cliCaps.supportsExternalConfig) {
+        const normKey = path.resolve(targetMcdkPath || '').toLowerCase();
+        if (normKey && !notifiedLegacyMcdkPaths.has(normKey)) {
+            notifiedLegacyMcdkPaths.add(normKey);
+            void vscode.window.showWarningMessage(
+                `[MC Dev Tools] 当前设置的外部 mcdkPath (${targetMcdkPath}) 为旧版原生 mcdk，不支持外部运行时配置与多开通道隔离，已自动回退为旧版无参兼容模式启动。建议清空 mcdev-tools.mcdkPath 以使用扩展内置最新版引擎。`
+            );
+        }
+        return [];
+    }
 
     // “自动”模式（未填写 game_executable_path）下预先解析本机最新版本写入运行时配置，避免 mcdk.exe 打印“配置中的游戏路径无效”警告
     if (!runtimeConfig.game_executable_path && isGameExecutableDiscoverySupported) {
@@ -387,7 +420,7 @@ export async function resolveMcdkLaunchArgs(
     if (hotReloadEnabled) {
         args.push('--hot-reload');
     }
-    if (isSubprocessMode) {
+    if (isSubprocessMode && cliCaps.supportsSessionLane) {
         args.push(
             '--session',
             `sub-${Date.now().toString(36)}`,

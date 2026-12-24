@@ -6,6 +6,7 @@
 
 import * as vscode from 'vscode';
 import * as crypto from 'crypto';
+import { getMcdevSetting } from '../../config';
 import { PtvsdDebugSession, DebugClientStatus, PathMapping, PtvsdDebugConfig, PtvsdDebugOptions } from './types';
 import { allocatePort, releasePort, releaseAllPorts } from './portAllocator';
 
@@ -215,25 +216,23 @@ export function generateDebugConfiguration(
 export function getDebugConfigFromSettings(
     launchConfig?: vscode.DebugConfiguration
 ): PtvsdDebugConfig {
-    const globalConfig = vscode.workspace.getConfiguration('mcdev-tools');
-    
     // 获取 debugOptions
     const debugOptions = {
         showPrivateMembers: launchConfig?.dapConfig?.debugOptions?.showPrivateMembers 
-            ?? globalConfig.get<boolean>('ptvsd.debugOptions.showPrivateMembers', false),
+            ?? getMcdevSetting<boolean>('ptvsd.debugOptions.showPrivateMembers', false),
         showSpecialMembers: launchConfig?.dapConfig?.debugOptions?.showSpecialMembers 
-            ?? globalConfig.get<boolean>('ptvsd.debugOptions.showSpecialMembers', false),
+            ?? getMcdevSetting<boolean>('ptvsd.debugOptions.showSpecialMembers', false),
         showFunctionMembers: launchConfig?.dapConfig?.debugOptions?.showFunctionMembers 
-            ?? globalConfig.get<boolean>('ptvsd.debugOptions.showFunctionMembers', false),
+            ?? getMcdevSetting<boolean>('ptvsd.debugOptions.showFunctionMembers', false),
         showBuiltinMembers: launchConfig?.dapConfig?.debugOptions?.showBuiltinMembers 
-            ?? globalConfig.get<boolean>('ptvsd.debugOptions.showBuiltinMembers', false),
+            ?? getMcdevSetting<boolean>('ptvsd.debugOptions.showBuiltinMembers', false),
     };
     
     return {
-        enabled: launchConfig?.ptvsd?.enabled ?? globalConfig.get<boolean>('ptvsd.enabled', true),
-        ip: launchConfig?.ptvsd?.ip ?? globalConfig.get<string>('ptvsd.ip', 'localhost'),
-        preferredPort: launchConfig?.ptvsd?.port ?? globalConfig.get<number>('ptvsd.port', 56788),
-        justMyCode: launchConfig?.dapConfig?.justMyCode ?? globalConfig.get<boolean>('ptvsd.justMyCode', false),
+        enabled: launchConfig?.ptvsd?.enabled ?? getMcdevSetting<boolean>('ptvsd.enabled', true),
+        ip: launchConfig?.ptvsd?.ip ?? getMcdevSetting<string>('ptvsd.ip', 'localhost'),
+        preferredPort: launchConfig?.ptvsd?.port ?? getMcdevSetting<number>('ptvsd.port', 56788),
+        justMyCode: launchConfig?.dapConfig?.justMyCode ?? getMcdevSetting<boolean>('ptvsd.justMyCode', false),
         additionalPathMappings: launchConfig?.dapConfig?.pathMappings,
         debugOptions
     };

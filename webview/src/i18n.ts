@@ -451,6 +451,8 @@ export interface I18nText {
   netherlinkPairBtn: string;
   netherlinkPairAddDeviceBtn: string;
   netherlinkPairCancelAddBtn: string;
+  netherlinkAddEmulatorBtn: string;
+  netherlinkCancelAddEmulatorBtn: string;
   netherlinkPairRemoveDeviceTooltip: string;
   netherlinkPairScanQrHint: string;
   netherlinkApkBtn: string;
@@ -470,11 +472,76 @@ export interface I18nText {
   netherlinkUsbToggle: string;
   netherlinkPairCodeLabel: string;
   netherlinkPairUsbActionBtn: string;
+  netherlinkPairUsbCancelBtn: string;
   netherlinkPairUsbSentHint: string;
+  netherlinkRefreshQrTooltip: string;
   netherlinkPairCloseTooltip: string;
   netherlinkEmulatorAddrHint: string;
   netherlinkNoDeviceHint: string;
   netherlinkMissingBinaryHint: string;
+  builtinEmuTitle: string;
+  builtinEmuSubtitle: string;
+  builtinEmuStateNotInstalled: string;
+  builtinEmuStateChecking: string;
+  builtinEmuStateProvisioning: string;
+  builtinEmuStateStopped: string;
+  builtinEmuStateStarting: string;
+  builtinEmuStateRunning: string;
+  builtinEmuStateStopping: string;
+  builtinEmuStateError: string;
+  builtinEmuAccelReady: string;
+  builtinEmuAccelReadyTooltip: string;
+  builtinEmuAccelSetupBtn: string;
+  builtinEmuDirLabel: string;
+  builtinEmuChangeDirBtn: string;
+  builtinEmuChangeDirTooltip: string;
+  builtinEmuDeployBtn: string;
+  builtinEmuCancelDeployBtn: string;
+  builtinEmuStartBtn: string;
+  builtinEmuStopBtn: string;
+  builtinEmuShowWindowBtn: string;
+  builtinEmuHideWindowBtn: string;
+  builtinEmuInstallApkBtn: string;
+  builtinEmuInstallApkTooltip: string;
+  builtinEmuInstallConnectorBtn: string;
+  builtinEmuInstallConnectorTooltip: string;
+  builtinEmuConnectBtn: string;
+  builtinEmuPerfBtn: string;
+  builtinEmuPresetLabel: string;
+  builtinEmuPresetLockedTooltip: string;
+  builtinEmuPresetLow: string;
+  builtinEmuPresetMid: string;
+  builtinEmuPresetHigh: string;
+  builtinEmuMcReadyBadge: string;
+  builtinEmuMcMissingBadge: string;
+  perfLimiterTab: string;
+  perfLimiterOpenBtn: string;
+  perfLimiterOpenTooltip: string;
+  perfLimiterProcessListTitle: string;
+  perfLimiterEmptyHint: string;
+  perfLimiterKindPc: string;
+  perfLimiterKindEmulator: string;
+  perfLimiterLiveMetricsTitle: string;
+  perfLimiterMemUsage: string;
+  perfLimiterIoRead: string;
+  perfLimiterIoWrite: string;
+  perfLimiterPresetsTitle: string;
+  perfLimiterPresetExtremeLow: string;
+  perfLimiterPresetMobile2G: string;
+  perfLimiterPresetMobileMid: string;
+  perfLimiterPresetReset: string;
+  perfLimiterControlsTitle: string;
+  perfLimiterCpuLabel: string;
+  perfLimiterCpuHint: string;
+  perfLimiterGpuLabel: string;
+  perfLimiterGpuHint: string;
+  perfLimiterGpuInWorldWarning: string;
+  perfLimiterGpuEmulatorNote: string;
+  perfLimiterGpuMissingDll: string;
+  perfLimiterMemLabel: string;
+  perfLimiterMemHint: string;
+  perfLimiterIoLabel: string;
+  perfLimiterIoHint: string;
 }
 
 export const i18n: Record<string, I18nText> = {
@@ -930,10 +997,12 @@ export const i18n: Record<string, I18nText> = {
     netherlinkSyncBtn: 'Sync & Hot-Reload',
     netherlinkPairBtn: 'Pairing Manager',
     netherlinkPairAddDeviceBtn: 'Add Device',
-    netherlinkPairCancelAddBtn: 'Cancel Pairing',
-    netherlinkPairRemoveDeviceTooltip: 'Remove this paired device',
-    netherlinkPairScanQrHint: 'Scan QR with NetherLink on phone',
-    netherlinkApkBtn: 'Mobile APK',
+    netherlinkPairCancelAddBtn: 'Close',
+    netherlinkPairRemoveDeviceTooltip: 'Remove this device and uninstall connector',
+    netherlinkPairScanQrHint: 'Open connector NetherLink MCDK on phone to scan QR',
+    netherlinkApkBtn: 'Export Connector APK',
+    netherlinkAddEmulatorBtn: 'Add Emulator',
+    netherlinkCancelAddEmulatorBtn: 'Close',
     netherlinkAutoRefreshLabel: 'Screen Refresh',
     netherlinkRefreshAuto: 'Auto Refresh',
     netherlinkRefresh05: '0.5s',
@@ -950,11 +1019,76 @@ export const i18n: Record<string, I18nText> = {
     netherlinkUsbToggle: 'USB High-Speed Tunnel (auto on/off)',
     netherlinkPairCodeLabel: '6-Digit Pairing Code',
     netherlinkPairUsbActionBtn: 'Pair over USB Cable',
-    netherlinkPairUsbSentHint: 'USB pairing prompt sent to phone',
+    netherlinkPairUsbCancelBtn: 'Cancel USB Cable Pairing',
+    netherlinkPairUsbSentHint: 'USB pairing enabled — confirm connection on your phone',
+    netherlinkRefreshQrTooltip: 'Refresh QR code & pairing code',
     netherlinkPairCloseTooltip: 'Close pairing panel',
-    netherlinkEmulatorAddrHint: 'Emulator host: 10.0.2.2:47100',
+    netherlinkEmulatorAddrHint: 'Emulator host: 10.0.2.2:47120',
     netherlinkNoDeviceHint: 'No paired device yet',
     netherlinkMissingBinaryHint: 'nlk.exe not found in bin/native/windows/x64.',
+    builtinEmuTitle: 'Built-in Android Emulator',
+    builtinEmuSubtitle: 'Android 15 · ARM64 · Headless Ready',
+    builtinEmuStateNotInstalled: 'Not Installed',
+    builtinEmuStateChecking: 'Checking...',
+    builtinEmuStateProvisioning: 'Deploying...',
+    builtinEmuStateStopped: 'Ready · Stopped',
+    builtinEmuStateStarting: 'Booting...',
+    builtinEmuStateRunning: 'Running',
+    builtinEmuStateStopping: 'Stopping...',
+    builtinEmuStateError: 'Error',
+    builtinEmuAccelReady: 'Accel',
+    builtinEmuAccelReadyTooltip: 'Hardware virtualization acceleration is active',
+    builtinEmuAccelSetupBtn: 'Enable Accel',
+    builtinEmuDirLabel: 'Runtime Dir',
+    builtinEmuChangeDirBtn: 'Change Dir',
+    builtinEmuChangeDirTooltip: 'Change runtime storage folder or reuse an existing Android SDK directory',
+    builtinEmuDeployBtn: 'One-Click Deploy Android Emulator (~1.9 GB)',
+    builtinEmuCancelDeployBtn: 'Cancel Download',
+    builtinEmuStartBtn: 'Start Emulator',
+    builtinEmuStopBtn: 'Stop Emulator',
+    builtinEmuShowWindowBtn: 'Show Screen',
+    builtinEmuHideWindowBtn: 'Hide in Background',
+    builtinEmuInstallApkBtn: 'Install Game',
+    builtinEmuInstallApkTooltip: 'Install Minecraft Dev APK (com.netease.mctest) or other APKs into built-in emulator',
+    builtinEmuInstallConnectorBtn: 'Install Connector',
+    builtinEmuInstallConnectorTooltip: 'Install or update bundled connector (NetherLink MCDK) into built-in emulator',
+    builtinEmuConnectBtn: 'Pair Bridge',
+    builtinEmuPerfBtn: 'Perf Limit',
+    builtinEmuPresetLabel: 'Device Spec',
+    builtinEmuPresetLockedTooltip: 'Stop the emulator before changing hardware preset',
+    builtinEmuPresetLow: 'Low-End (2C / 3GB)',
+    builtinEmuPresetMid: 'Standard (4C / 4GB)',
+    builtinEmuPresetHigh: 'High-End (6C / 6GB)',
+    builtinEmuMcReadyBadge: 'Game Installed',
+    builtinEmuMcMissingBadge: 'Game Not Installed',
+    perfLimiterTab: 'Perf Limiter',
+    perfLimiterOpenBtn: 'Performance Limiter (Low-End Device Simulation)',
+    perfLimiterOpenTooltip: 'Throttle CPU cores, GPU compute, memory limit and disk IO to simulate low-end mobile devices',
+    perfLimiterProcessListTitle: 'Target Processes (PC Game & Android Emulator)',
+    perfLimiterEmptyHint: 'No running Minecraft.Windows.exe or built-in Android Emulator processes detected.',
+    perfLimiterKindPc: 'PC Game',
+    perfLimiterKindEmulator: 'Android Emulator',
+    perfLimiterLiveMetricsTitle: 'Real-Time Resource Usage',
+    perfLimiterMemUsage: 'Private Memory',
+    perfLimiterIoRead: 'Disk Read',
+    perfLimiterIoWrite: 'Disk Write',
+    perfLimiterPresetsTitle: 'Low-End Device Simulation Presets',
+    perfLimiterPresetExtremeLow: 'Ultra Low-End (25% CPU/GPU · 1.5GB)',
+    perfLimiterPresetMobile2G: 'Low-End / iOS 2GB (35% CPU · 40% GPU)',
+    perfLimiterPresetMobileMid: 'Mid-Range Mobile (50% CPU · 65% GPU · 3GB)',
+    perfLimiterPresetReset: 'Remove All Limits',
+    perfLimiterControlsTitle: 'Fine-Grained Resource Throttling',
+    perfLimiterCpuLabel: 'CPU Compute Ratio',
+    perfLimiterCpuHint: 'Restricts available CPU core affinity mask cleanly without watchdog freezes.',
+    perfLimiterGpuLabel: 'GPU Compute Ratio',
+    perfLimiterGpuHint: 'Simulates mobile GPU frame render cost via OpenGL SwapBuffers QPC spin-wait.',
+    perfLimiterGpuInWorldWarning: 'Enable GPU throttling after entering a world to avoid startup integrity checks.',
+    perfLimiterGpuEmulatorNote: 'For Android Emulator, combine CPU/Memory limits with the Low-End hardware preset.',
+    perfLimiterGpuMissingDll: 'gpu_hook.dll not found in bin/native/windows/x64.',
+    perfLimiterMemLabel: 'Memory Hard Cap',
+    perfLimiterMemHint: 'Caps process committed memory via Win32 Job Object to simulate low-RAM devices.',
+    perfLimiterIoLabel: 'Low-Speed Storage IO',
+    perfLimiterIoHint: 'Lowers process disk IO priority to VeryLow to simulate slow flash storage.',
   },
   zh: {
     runGame: '运行游戏 (PC)',
@@ -1408,10 +1542,12 @@ export const i18n: Record<string, I18nText> = {
     netherlinkSyncBtn: '同步并热重载',
     netherlinkPairBtn: '配对管理',
     netherlinkPairAddDeviceBtn: '添加设备',
-    netherlinkPairCancelAddBtn: '取消添加',
-    netherlinkPairRemoveDeviceTooltip: '删除此已配对设备',
-    netherlinkPairScanQrHint: '手机打开 NetherLink 扫码连接',
-    netherlinkApkBtn: '手机端 APK',
+    netherlinkPairCancelAddBtn: '关闭',
+    netherlinkAddEmulatorBtn: '添加模拟器',
+    netherlinkCancelAddEmulatorBtn: '关闭',
+    netherlinkPairRemoveDeviceTooltip: '删除此设备并自动卸载连接器',
+    netherlinkPairScanQrHint: '手机打开连接器 NetherLink MCDK 扫码连接',
+    netherlinkApkBtn: '导出连接器 APK 文件',
     netherlinkAutoRefreshLabel: '画面刷新',
     netherlinkRefreshAuto: '自动刷新',
     netherlinkRefresh05: '0.5s',
@@ -1428,10 +1564,75 @@ export const i18n: Record<string, I18nText> = {
     netherlinkUsbToggle: 'USB 高速隧道（启用时自动开启，不用时自动关闭）',
     netherlinkPairCodeLabel: '6 位配对码',
     netherlinkPairUsbActionBtn: '通过 USB 数据线配对',
-    netherlinkPairUsbSentHint: '已通过 USB 发送配对请求，请在手机上确认',
+    netherlinkPairUsbCancelBtn: '取消 USB 数据线配对',
+    netherlinkPairUsbSentHint: '已开启 USB 配对模式，请连接数据线并在手机端确认连接',
+    netherlinkRefreshQrTooltip: '点击刷新二维码与配对码',
     netherlinkPairCloseTooltip: '收起配对卡片',
-    netherlinkEmulatorAddrHint: '电脑模拟器地址: 10.0.2.2:47100',
+    netherlinkEmulatorAddrHint: '电脑模拟器地址: 10.0.2.2:47120',
     netherlinkNoDeviceHint: '尚未配对手机或模拟器',
     netherlinkMissingBinaryHint: '未找到内置 nlk.exe。',
+    builtinEmuTitle: '内置安卓模拟器',
+    builtinEmuSubtitle: 'Android 15 · ARM64 转译 · 无壳后台驻留',
+    builtinEmuStateNotInstalled: '未部署',
+    builtinEmuStateChecking: '正在检测...',
+    builtinEmuStateProvisioning: '部署中...',
+    builtinEmuStateStopped: '已就绪 · 未运行',
+    builtinEmuStateStarting: '正在开机...',
+    builtinEmuStateRunning: '运行中',
+    builtinEmuStateStopping: '正在停止...',
+    builtinEmuStateError: '异常',
+    builtinEmuAccelReady: '硬件加速',
+    builtinEmuAccelReadyTooltip: '硬件虚拟化加速已就绪，模拟器将以接近原生的速度运行',
+    builtinEmuAccelSetupBtn: '开启加速',
+    builtinEmuDirLabel: '存储目录',
+    builtinEmuChangeDirBtn: '更改目录',
+    builtinEmuChangeDirTooltip: '切换模拟器与镜像存放目录（建议 D/E 盘），或直接选择本机已有 Android SDK 目录零下载复用',
+    builtinEmuDeployBtn: '一键部署安卓模拟器（约 1.9 GB）',
+    builtinEmuCancelDeployBtn: '取消下载',
+    builtinEmuStartBtn: '启动模拟器',
+    builtinEmuStopBtn: '停止模拟器',
+    builtinEmuShowWindowBtn: '显示屏幕',
+    builtinEmuHideWindowBtn: '后台隐藏',
+    builtinEmuInstallApkBtn: '安装游戏',
+    builtinEmuInstallApkTooltip: '选择本地网易《我的世界测试版》(com.netease.mctest) 或其他 APK 一键安装到内置模拟器',
+    builtinEmuInstallConnectorBtn: '安装连接器',
+    builtinEmuInstallConnectorTooltip: '将内置连接器 NetherLink MCDK 一键安装或更新到内置模拟器',
+    builtinEmuConnectBtn: '连入调试桥',
+    builtinEmuPerfBtn: '性能限制',
+    builtinEmuPresetLabel: '机型档位',
+    builtinEmuPresetLockedTooltip: '请先停止模拟器后再修改机型档位',
+    builtinEmuPresetLow: '低配机 (2核 / 3GB)',
+    builtinEmuPresetMid: '标准机 (4核 / 4GB)',
+    builtinEmuPresetHigh: '高配机 (6核 / 6GB)',
+    builtinEmuMcReadyBadge: '已安装游戏',
+    builtinEmuMcMissingBadge: '待安装游戏',
+    perfLimiterTab: '性能限制',
+    perfLimiterOpenBtn: '性能限制器（低配设备模拟）',
+    perfLimiterOpenTooltip: '实时限制游戏或模拟器的 CPU 核心、GPU 算力、内存上限与磁盘 IO，模拟低端手机与 iOS 低内存环境',
+    perfLimiterProcessListTitle: '目标运行进程（PC 游戏与内置安卓模拟器）',
+    perfLimiterEmptyHint: '暂未检测到运行中的 Minecraft.Windows.exe 或内置安卓模拟器进程。',
+    perfLimiterKindPc: 'PC 游戏',
+    perfLimiterKindEmulator: '安卓模拟器',
+    perfLimiterLiveMetricsTitle: '实时硬件资源占用',
+    perfLimiterMemUsage: '独占内存',
+    perfLimiterIoRead: '磁盘读取',
+    perfLimiterIoWrite: '磁盘写入',
+    perfLimiterPresetsTitle: '一键模拟低配移动设备预设',
+    perfLimiterPresetExtremeLow: '极低端移动设备 (CPU/GPU 25% · 1.5GB)',
+    perfLimiterPresetMobile2G: '低端机 / iOS 2GB (CPU 35% · GPU 40%)',
+    perfLimiterPresetMobileMid: '中端移动设备 (CPU 50% · GPU 65% · 3GB)',
+    perfLimiterPresetReset: '解除全部限制',
+    perfLimiterControlsTitle: '分项精细限流控制',
+    perfLimiterCpuLabel: 'CPU 可用算力比例',
+    perfLimiterCpuHint: '通过限制进程 CPU 核心亲和性掩码生效，安全降频且不会触发看门狗卡死。',
+    perfLimiterGpuLabel: 'GPU 渲染算力比例',
+    perfLimiterGpuHint: '通过 OpenGL SwapBuffers 帧末 QPC 精确自旋模拟移动端低算力 GPU 着色器负载。',
+    perfLimiterGpuInWorldWarning: '请确保 PC 游戏已正常进入世界后再开启 GPU 限制，避免触发启动完整性校验。',
+    perfLimiterGpuEmulatorNote: '安卓模拟器进程建议通过 CPU/内存限制配合“低配机 (2核/3GB)”硬件档位进行低配模拟。',
+    perfLimiterGpuMissingDll: '未找到 gpu_hook.dll，GPU 算力限制暂不可用。',
+    perfLimiterMemLabel: '物理内存上限',
+    perfLimiterMemHint: '通过 Win32 Job Object 限制进程提交内存上限，模拟 iOS / 低配安卓内存受限场景。',
+    perfLimiterIoLabel: '低速闪存 IO 模拟',
+    perfLimiterIoHint: '将进程磁盘 IO 优先级降为最低（VeryLow），测试区块加载与存档读写在慢速存储下的表现。',
   },
 };

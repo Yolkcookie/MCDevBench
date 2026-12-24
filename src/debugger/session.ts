@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import * as cp from 'child_process';
 import * as path from 'path';
+import { getMcdevSetting } from '../config';
 import { DebugSessionInfo, MinecraftProcess, McdbgListResult } from '../types';
 import { findAvailablePort, waitForPort } from '../utils';
 
@@ -180,10 +181,9 @@ export async function startDebugSessionAndGetConfig(
     }
 
     // 从 launch.json 配置或全局设置获取参数
-    const globalConfig = vscode.workspace.getConfiguration('mcdev-tools');
-    const preferredPort = launchConfig.port ?? globalConfig.get<number>('port', 5678);
-    const timeout = launchConfig.timeout ?? globalConfig.get<number>('timeout', 30000);
-    const mcdbgPathConfig = launchConfig.mcdbgPath ?? globalConfig.get<string>('mcdbgPath', '');
+    const preferredPort = launchConfig.port ?? getMcdevSetting<number>('port', 5678);
+    const timeout = launchConfig.timeout ?? getMcdevSetting<number>('timeout', 30000);
+    const mcdbgPathConfig = launchConfig.mcdbgPath ?? getMcdevSetting<string>('mcdbgPath', '');
 
     // 获取 mcdbg.exe 路径
     const mcdbgPath = getMcdbgPath(workspaceFolder, mcdbgPathConfig, extensionPath);

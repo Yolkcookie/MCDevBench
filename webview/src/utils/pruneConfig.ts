@@ -223,5 +223,8 @@ export function pruneDefaultConfig(raw: McdevData, defaultWorldName = 'MC_DEV_WO
     delete result.mcdev_tools;
   }
 
+  // 12. 剥离由宿主层自动注入与校验的 version_fingerprint，使前端脏状态对比仅针对业务配置字段
+  delete result.version_fingerprint;
+
   return result as McdevData;
 }

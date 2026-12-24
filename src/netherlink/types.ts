@@ -1,3 +1,5 @@
+import type { BuiltinEmulatorSnapshot } from '../emulator/types';
+
 export interface NlkErrorPayload {
     readonly code: string;
     readonly message: string;
@@ -177,6 +179,7 @@ export interface NetherLinkStateSnapshot {
     readonly lastSyncSummary?: string;
     readonly lastMessage?: string;
     readonly lastError?: string;
+    readonly builtinEmulator?: BuiltinEmulatorSnapshot;
 }
 
 export interface NetherLinkSimulatorFrame {

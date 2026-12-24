@@ -3,6 +3,8 @@ project(MCDK_API LANGUAGES CXX C)
 add_library(mcdk-api SHARED
     src/mcdk_api.cpp
     src/viewport_dock.cpp
+    src/perf_limiter.cpp
+    src/emulator_window.cpp
 )
 target_compile_features(mcdk-api PRIVATE cxx_std_23)
 target_compile_definitions(mcdk-api PRIVATE MCDK_API_BUILD)
@@ -12,7 +14,7 @@ target_include_directories(mcdk-api PUBLIC
 )
 target_link_libraries(mcdk-api PRIVATE mcdevtool_game_discovery)
 if(WIN32)
-    target_link_libraries(mcdk-api PRIVATE user32 dwmapi ole32 oleaut32 uiautomationcore)
+    target_link_libraries(mcdk-api PRIVATE user32 dwmapi ole32 oleaut32 uiautomationcore pdh psapi)
 endif()
 
 install(TARGETS mcdk-api

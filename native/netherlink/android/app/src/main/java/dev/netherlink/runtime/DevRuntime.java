@@ -40,6 +40,7 @@ public final class DevRuntime {
      * SharedPreferences 在多进程间会缓存旧值。内容："<versionCode>\n<signerSha256>"。
      */
     private static final String CONFIRMATION_FILE = "runtime-confirmation.txt";
+    private static final String AUTO_CONFIRM_FILE = "runtime-auto-confirm.flag";
 
     public static final class Info {
         public String packageName;
@@ -120,18 +121,44 @@ public final class DevRuntime {
         return false;
     }
 
-    /** 版本与签名都和上次确认一致才算已确认；任何一项变化都需要用户重新确认。 */
+    /** 版本与签名都和上次确认一致才算已确认；经 ADB 静默配对开启自动确认后，只要引擎库完整即自动登记确认。 */
     public static boolean isConfirmed(Context context, Info info) {
-        File file = new File(context.getFilesDir(), CONFIRMATION_FILE);
-        if (info.signerSha256 == null || !file.isFile()) {
+        if (info.signerSha256 == null) {
             return false;
         }
+        File file = new File(context.getFilesDir(), CONFIRMATION_FILE);
+        if (file.isFile()) {
+            try {
+                String[] lines = new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8).split("\n");
+                if (lines.length >= 2 && lines[0].trim().equals(Long.toString(info.versionCode))
+                        && lines[1].trim().equals(info.signerSha256)) {
+                    return true;
+                }
+            } catch (IOException ignored) {
+                // 继续检查自动确认标记
+            }
+        }
+        if (info.engineLibraryPresent && isAutoConfirmEnabled(context)) {
+            try {
+                confirm(context, info);
+                return true;
+            } catch (RuntimeException ignored) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static boolean isAutoConfirmEnabled(Context context) {
+        return new File(context.getFilesDir(), AUTO_CONFIRM_FILE).isFile();
+    }
+
+    public static void enableAutoConfirm(Context context) {
         try {
-            String[] lines = new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8).split("\n");
-            return lines.length >= 2 && lines[0].trim().equals(Long.toString(info.versionCode))
-                    && lines[1].trim().equals(info.signerSha256);
-        } catch (IOException e) {
-            return false;
+            //noinspection ResultOfMethodCallIgnored
+            new File(context.getFilesDir(), AUTO_CONFIRM_FILE).createNewFile();
+        } catch (IOException ignored) {
+            // 忽略写入异常
         }
     }
 

@@ -10,10 +10,18 @@ import { McDevToolsSidebarProvider } from './sidebar';
 import { dynamicLibraryManager } from './native/dynamicLibraryManager';
 import { GameDebuggerPanel, HostBridgeManager, PreparedHostBridgeLaunch } from './hostBridge';
 import { shutdownAllNativeProfilerCaptures } from './hostBridge/nativeProfilerCapture';
-import { McdevConfigStore, migrateLegacyGlobalLogFilterRules } from './config';
+import {
+    MCDEV_ROOT_SETTING_KEY,
+    McdevConfigStore,
+    getMcdevSetting,
+    migrateLegacyGlobalLogFilterRules,
+    verifyAndReconcileGlobalSettingsFingerprint
+} from './config';
 import { McdkProcessManager } from './runtime';
 import { GameViewportPanel } from './viewport/gameViewportPanel';
 import { NetherLinkManager } from './netherlink';
+import { BuiltinEmulatorManager } from './emulator';
+import { shutdownNativePerfLimiter } from './perfLimiter';
 import { 
     McDevToolsDebugConfigurationProvider,
     McdbgDebugConfigurationProvider,
@@ -27,18 +35,29 @@ let gameDebuggerPanel: GameDebuggerPanel | undefined;
 let mcdkProcessManager: McdkProcessManager | undefined;
 let gameViewportPanel: GameViewportPanel | undefined;
 let netherLinkManager: NetherLinkManager | undefined;
+let builtinEmulatorManager: BuiltinEmulatorManager | undefined;
 let activeSidebarProvider: McDevToolsSidebarProvider | undefined;
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
     console.log('Minecraft ModPC Debug 插件已激活');
     extensionContext = context;
+
+    // 1. 优先校验 VS Code 用户全局 settings.json 中的 "mcdev-tools" 版本指纹（异常时归档为 mcdev-tools_old）
+    await verifyAndReconcileGlobalSettingsFingerprint(context);
+
     void migrateLegacyGlobalLogFilterRules().catch((err) => {
         console.warn('迁移旧版全局日志过滤规则失败:', err);
     });
 
     mcdevConfigStore = new McdevConfigStore();
+    // 2. 启动时立即校验当前已打开工作区的 .mcdev.json 版本指纹（异常时归档为 .mcdev_old.json）
+    for (const folder of vscode.workspace.workspaceFolders ?? []) {
+        void mcdevConfigStore.getSnapshot(folder.uri.fsPath).catch(() => undefined);
+    }
     mcdkProcessManager = new McdkProcessManager(context.extensionPath);
+    builtinEmulatorManager = new BuiltinEmulatorManager(context);
     netherLinkManager = new NetherLinkManager(context, mcdkProcessManager);
+    netherLinkManager.attachBuiltinEmulator(builtinEmulatorManager);
     gameViewportPanel = new GameViewportPanel(
         context.extensionUri,
         mcdkProcessManager,
@@ -50,6 +69,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     context.subscriptions.push(
         mcdevConfigStore,
         mcdkProcessManager,
+        builtinEmulatorManager,
         netherLinkManager,
         gameViewportPanel
     );
@@ -60,7 +80,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         mcdevConfigStore,
         mcdkProcessManager,
         gameViewportPanel,
-        netherLinkManager
+        netherLinkManager,
+        undefined,
+        builtinEmulatorManager
     );
     activeSidebarProvider = sidebarProvider;
     const sidebarDisp = vscode.window.registerWebviewViewProvider(
@@ -80,8 +102,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     // 只要已打开工作区或用户显式启用插件，即启用快捷键等上下文（无需强制存在 .mcdev.json）
     const updateEnabledContext = (): void => {
         const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
-        const config = vscode.workspace.getConfiguration('mcdev-tools');
-        const userEnabled = config.get<boolean>('enable', false);
+        const userEnabled = getMcdevSetting<boolean>('enable', false);
         const pluginEnabled = Boolean(workspaceFolder) || userEnabled;
         void vscode.commands.executeCommand('setContext', 'mcdev-tools:enabled', pluginEnabled);
         void vscode.commands.executeCommand('setContext', 'mcdev-tools:showSidebar', true);
@@ -89,7 +110,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     updateEnabledContext();
     context.subscriptions.push(
         mcdevConfigStore.onDidChange(() => updateEnabledContext()),
-        vscode.workspace.onDidChangeWorkspaceFolders(() => updateEnabledContext())
+        vscode.workspace.onDidChangeWorkspaceFolders(evt => {
+            for (const added of evt.added) {
+                void mcdevConfigStore?.getSnapshot(added.uri.fsPath).catch(() => undefined);
+            }
+            updateEnabledContext();
+        }),
+        vscode.workspace.onDidChangeConfiguration(evt => {
+            if (evt.affectsConfiguration(MCDEV_ROOT_SETTING_KEY)) {
+                void verifyAndReconcileGlobalSettingsFingerprint(context).then(() => {
+                    updateEnabledContext();
+                });
+            }
+        })
     );
 
     hostBridgeManager = await HostBridgeManager.create(context, mcdevConfigStore);
@@ -129,6 +162,10 @@ function registerCommands(context: vscode.ExtensionContext): void {
 
     const openGameDebuggerCmd = vscode.commands.registerCommand('mcdev-tools.openGameDebugger', () => {
         gameDebuggerPanel?.show();
+    });
+
+    const openPerfLimiterCmd = vscode.commands.registerCommand('mcdev-tools.openPerfLimiter', () => {
+        gameDebuggerPanel?.show('perf-limiter');
     });
 
     const launchGameDebuggerCmd = vscode.commands.registerCommand('mcdev-tools.launchGameDebugger', async () => {
@@ -184,6 +221,7 @@ function registerCommands(context: vscode.ExtensionContext): void {
         panelCmd,
         runCmd,
         openGameDebuggerCmd,
+        openPerfLimiterCmd,
         launchGameDebuggerCmd,
         openGameViewportCmd,
         stopAllGamesCmd,
@@ -334,8 +372,7 @@ async function runMcdk(options?: { forceHostBridge?: boolean }): Promise<void> {
         return;
     }
 
-    const config = vscode.workspace.getConfiguration('mcdev-tools');
-    const mcdkPathConfig = config.get<string>('mcdkPath', '');
+    const mcdkPathConfig = getMcdevSetting<string>('mcdkPath', '');
 
     const mcdkPath = mcdkPathConfig
         ? (path.isAbsolute(mcdkPathConfig)
@@ -379,21 +416,33 @@ async function runMcdk(options?: { forceHostBridge?: boolean }): Promise<void> {
         env['MCDEV_IS_SUBPROCESS_MODE'] = '1';
     }
 
-    const [postLaunchGameRulesSync, mcdkArgs] = await Promise.all([
-        prepareWorldGameRulesForLaunch(workspaceFolder.uri.fsPath, workspaceFolder.name),
-        resolveMcdkLaunchArgs(
-            workspaceFolder.uri.fsPath,
-            mcRunning,
-            workspaceFolder.name,
-            extensionContext.extensionPath
-        )
-    ]);
+    let postLaunchGameRulesSync: (() => void) | undefined;
+    let mcdkArgs: string[];
+    try {
+        [postLaunchGameRulesSync, mcdkArgs] = await Promise.all([
+            prepareWorldGameRulesForLaunch(workspaceFolder.uri.fsPath, workspaceFolder.name),
+            resolveMcdkLaunchArgs(
+                workspaceFolder.uri.fsPath,
+                mcRunning,
+                workspaceFolder.name,
+                extensionContext.extensionPath,
+                mcdkPath
+            )
+        ]);
+    } catch (error) {
+        if (bridgeLaunch && hostBridgeManager) {
+            hostBridgeManager.releaseLaunch(bridgeLaunch.registrationId);
+        }
+        const msg = error instanceof Error ? error.message : String(error);
+        vscode.window.showErrorMessage(`启动失败: ${msg}`);
+        return;
+    }
 
     if (!mcdkProcessManager) {
         throw new Error('McdkProcessManager is not initialized');
     }
 
-    const embedByDefault = config.get<boolean>('viewport.embedByDefault', true);
+    const embedByDefault = getMcdevSetting<boolean>('viewport.embedByDefault', true);
     const sessionLabel = mcdkProcessManager.allocateIndexedLabel(workspaceFolder.name);
 
     let launchedChild;
@@ -426,6 +475,7 @@ export async function deactivate(): Promise<void> {
     const panel = gameDebuggerPanel;
     const viewport = gameViewportPanel;
     const nlManager = netherLinkManager;
+    const emuManager = builtinEmulatorManager;
     const procManager = mcdkProcessManager;
     const bridgeManager = hostBridgeManager;
     const configStore = mcdevConfigStore;
@@ -433,6 +483,7 @@ export async function deactivate(): Promise<void> {
     gameDebuggerPanel = undefined;
     gameViewportPanel = undefined;
     netherLinkManager = undefined;
+    builtinEmulatorManager = undefined;
     mcdkProcessManager = undefined;
     hostBridgeManager = undefined;
     mcdevConfigStore = undefined;
@@ -446,6 +497,11 @@ export async function deactivate(): Promise<void> {
             nlManager?.dispose();
         } catch (error) {
             console.error('Failed to dispose NetherLink manager', error);
+        }
+        try {
+            emuManager?.dispose();
+        } catch (error) {
+            console.error('Failed to dispose Built-in Emulator manager', error);
         }
         try {
             await viewport?.disposeAsync();
@@ -473,6 +529,11 @@ export async function deactivate(): Promise<void> {
             console.error('Failed to dispose the .mcdev.json configuration store', error);
         }
     } finally {
+        try {
+            await shutdownNativePerfLimiter(extensionContext.extensionPath);
+        } catch (error) {
+            console.error('Failed to shut down native perf limiter', error);
+        }
         try {
             await shutdownAllNativeProfilerCaptures(extensionContext.extensionPath);
         } finally {

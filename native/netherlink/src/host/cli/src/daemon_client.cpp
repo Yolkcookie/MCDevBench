@@ -260,7 +260,7 @@ int runDaemonForeground(const Context& context, std::ostream& out, std::ostream&
     host::DaemonOptions options;
     options.home    = homeFor(context);
     options.version = NETHERLINK_VERSION;
-    const auto listen = link::parseEndpoint(env(context, "NLK_LISTEN").value_or("nl+tcp://0.0.0.0:47100"));
+    const auto listen = link::parseEndpoint(env(context, "NLK_LISTEN").value_or("nl+tcp://0.0.0.0:47120"));
     if (!listen) {
         err << "nlk daemon: invalid NLK_LISTEN: " << listen.error().message << '\n';
         return 2;
