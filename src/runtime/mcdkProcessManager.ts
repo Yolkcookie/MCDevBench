@@ -1,0 +1,621 @@
+import * as cp from 'child_process';
+import { StringDecoder } from 'string_decoder';
+import * as vscode from 'vscode';
+import { annotateBatchWithLogFilter, getGlobalSettings } from '../config';
+import { closeNativeViewportGame } from '../native/viewportDock';
+import {
+    ParsedLogLine,
+    StreamLineSplitter,
+    computeNextIndexedSessionLabel,
+    parseRawLogLine
+} from './logParser';
+
+const MAX_LOG_LINES_PER_SESSION = 5000;
+const MIN_PROTECTED_UNFILTERED_LINES = 1500;
+const MAX_RETAINED_EXITED_SESSIONS = 4;
+const LOG_FLUSH_INTERVAL_MS = 50;
+const GRACEFUL_CLOSE_TIMEOUT_MS = 5000;
+const GAME_EXITED_LOG_LINE = '[MCDK] [Game] 已结束进程';
+
+export interface LaunchManagedMcdkOptions {
+    label: string;
+    mcdkPath: string;
+    args: readonly string[];
+    cwd: string;
+    env: NodeJS.ProcessEnv;
+    closeOnExit: boolean;
+    isDebug: boolean;
+    dockedByDefault: boolean;
+}
+
+export interface ManagedSessionSnapshot {
+    readonly id: string;
+    readonly label: string;
+    readonly mcdkPid: number;
+    readonly state: 'running' | 'exited';
+    readonly exitCode: number | null;
+    readonly startedAt: number;
+    readonly docked: boolean;
+    readonly isDebug: boolean;
+    readonly lineCount: number;
+}
+
+export interface LogAppendEvent {
+    readonly sessionId: string;
+    readonly lines: readonly ParsedLogLine[];
+}
+
+interface InternalManagedSession {
+    readonly id: string;
+    label: string;
+    readonly child?: cp.ChildProcess;
+    readonly externalStopHandler?: () => void;
+    readonly mcdkPid: number;
+    readonly startedAt: number;
+    readonly closeOnExit: boolean;
+    readonly isDebug: boolean;
+    state: 'running' | 'exited';
+    exitCode: number | null;
+    docked: boolean;
+    stoppedByUser: boolean;
+    stoppingGracefully: boolean;
+    forceKillTimer?: NodeJS.Timeout;
+    nextSeq: number;
+    logs: ParsedLogLine[];
+    pendingBatch: ParsedLogLine[];
+}
+
+export class McdkProcessManager implements vscode.Disposable {
+    private readonly sessions = new Map<string, InternalManagedSession>();
+    private readonly stateEmitter = new vscode.EventEmitter<readonly ManagedSessionSnapshot[]>();
+    private readonly logAppendEmitter = new vscode.EventEmitter<LogAppendEvent>();
+    private readonly logClearedEmitter = new vscode.EventEmitter<string>();
+    private readonly sessionCreatedEmitter = new vscode.EventEmitter<ManagedSessionSnapshot>();
+    private readonly sessionExitedEmitter = new vscode.EventEmitter<ManagedSessionSnapshot>();
+    private flushTimer?: NodeJS.Timeout;
+    private sessionCounter = 0;
+    private disposed = false;
+
+    public readonly onDidChangeSessions = this.stateEmitter.event;
+    public readonly onDidAppendLogs = this.logAppendEmitter.event;
+    public readonly onDidClearLogs = this.logClearedEmitter.event;
+    public readonly onDidCreateSession = this.sessionCreatedEmitter.event;
+    public readonly onDidExitSession = this.sessionExitedEmitter.event;
+
+    constructor(private readonly extensionPath = '') {}
+
+    public launch(options: LaunchManagedMcdkOptions): {
+        session: ManagedSessionSnapshot;
+        child: cp.ChildProcess;
+    } {
+        if (this.disposed) {
+            throw new Error('McdkProcessManager has been disposed');
+        }
+
+        const child = cp.spawn(options.mcdkPath, [...options.args], {
+            cwd: options.cwd,
+            env: options.env,
+            windowsHide: true,
+            stdio: ['ignore', 'pipe', 'pipe'],
+        });
+
+        const mcdkPid = child.pid ?? 0;
+        this.sessionCounter += 1;
+        const id = `session-${this.sessionCounter}-${Date.now().toString(36)}`;
+
+        const session: InternalManagedSession = {
+            id,
+            label: options.label,
+            child,
+            mcdkPid,
+            startedAt: Date.now(),
+            closeOnExit: options.closeOnExit,
+            isDebug: options.isDebug,
+            state: 'running',
+            exitCode: null,
+            docked: options.dockedByDefault,
+            stoppedByUser: false,
+            stoppingGracefully: false,
+            nextSeq: 1,
+            logs: [],
+            pendingBatch: [],
+        };
+
+        this.sessions.set(id, session);
+        this.pruneExitedSessions();
+
+        this.attachStream(session, child.stdout, 'stdout');
+        this.attachStream(session, child.stderr, 'stderr');
+
+        child.once('error', (err) => {
+            this.appendLine(session, `[ERROR] 启动 mcdk.exe 失败: ${err.message}`, 'stderr');
+        });
+
+        child.once('close', (code) => {
+            if (session.forceKillTimer) {
+                clearTimeout(session.forceKillTimer);
+                session.forceKillTimer = undefined;
+            }
+            session.state = 'exited';
+            session.exitCode = code;
+
+            if (
+                session.stoppedByUser &&
+                !this.disposed &&
+                !session.logs.some(line => line.text.trim() === GAME_EXITED_LOG_LINE)
+            ) {
+                this.appendLine(session, GAME_EXITED_LOG_LINE, 'stdout');
+            }
+            this.flushPendingLogs();
+
+            const exitedSnapshot = this.toSnapshot(session);
+            this.sessionExitedEmitter.fire(exitedSnapshot);
+
+            if (session.closeOnExit) {
+                this.sessions.delete(session.id);
+                this.logClearedEmitter.fire(session.id);
+            } else {
+                this.pruneExitedSessions();
+            }
+            this.emitSessionsChanged();
+        });
+
+        const snapshot = this.toSnapshot(session);
+        this.sessionCreatedEmitter.fire(snapshot);
+        this.emitSessionsChanged();
+
+        return { session: snapshot, child };
+    }
+
+    public getSessions(): ManagedSessionSnapshot[] {
+        return Array.from(this.sessions.values()).map(s => this.toSnapshot(s));
+    }
+
+    /**
+     * 为指定模组名称分配带 #序号 的标签（第一个标签固定从 #1 开始，自动复用已释放的最小正整数序号）
+     */
+    public allocateIndexedLabel(baseName: string): string {
+        const labels = Array.from(this.sessions.values(), s => s.label);
+        return computeNextIndexedSessionLabel(baseName, labels);
+    }
+
+    public getSessionLogs(sessionId: string): readonly ParsedLogLine[] {
+        return this.sessions.get(sessionId)?.logs ?? [];
+    }
+
+    public clearSessionLogs(sessionId: string): void {
+        const session = this.sessions.get(sessionId);
+        if (!session) {
+            return;
+        }
+        session.logs = [];
+        session.pendingBatch = [];
+        this.logClearedEmitter.fire(sessionId);
+        this.emitSessionsChanged();
+    }
+
+    public removeExitedSession(sessionId: string): void {
+        const session = this.sessions.get(sessionId);
+        if (!session || session.state === 'running') {
+            return;
+        }
+        this.sessions.delete(sessionId);
+        this.logClearedEmitter.fire(sessionId);
+        this.emitSessionsChanged();
+    }
+
+    public setSessionDocked(sessionId: string, docked: boolean): ManagedSessionSnapshot | undefined {
+        const session = this.sessions.get(sessionId);
+        if (!session) {
+            return undefined;
+        }
+        if (session.docked !== docked) {
+            session.docked = docked;
+            this.emitSessionsChanged();
+        }
+        return this.toSnapshot(session);
+    }
+
+    public findSessionByPid(mcdkPid: number): ManagedSessionSnapshot | undefined {
+        for (const session of this.sessions.values()) {
+            if (session.mcdkPid === mcdkPid) {
+                return this.toSnapshot(session);
+            }
+        }
+        return undefined;
+    }
+
+    public ensureExternalSession(
+        id: string,
+        label: string,
+        onStop?: () => void
+    ): ManagedSessionSnapshot {
+        if (this.disposed) {
+            throw new Error('McdkProcessManager has been disposed');
+        }
+        const existing = this.sessions.get(id);
+        if (existing) {
+            let changed = false;
+            if (existing.label !== label) {
+                existing.label = label;
+                changed = true;
+            }
+            if (existing.state !== 'running') {
+                existing.state = 'running';
+                existing.exitCode = null;
+                existing.stoppedByUser = false;
+                existing.stoppingGracefully = false;
+                changed = true;
+            }
+            if (changed) {
+                this.emitSessionsChanged();
+            }
+            return this.toSnapshot(existing);
+        }
+
+        const session: InternalManagedSession = {
+            id,
+            label,
+            externalStopHandler: onStop,
+            mcdkPid: 0,
+            startedAt: Date.now(),
+            closeOnExit: false,
+            isDebug: false,
+            state: 'running',
+            exitCode: null,
+            docked: false,
+            stoppedByUser: false,
+            stoppingGracefully: false,
+            nextSeq: 1,
+            logs: [],
+            pendingBatch: [],
+        };
+
+        this.sessions.set(id, session);
+        this.pruneExitedSessions();
+        const snapshot = this.toSnapshot(session);
+        this.sessionCreatedEmitter.fire(snapshot);
+        this.emitSessionsChanged();
+        return snapshot;
+    }
+
+    public appendExternalParsedLogs(sessionId: string, lines: readonly Omit<ParsedLogLine, 'seq'>[]): void {
+        if (this.disposed || lines.length === 0) {
+            return;
+        }
+        const session = this.sessions.get(sessionId);
+        if (!session) {
+            return;
+        }
+        const added: ParsedLogLine[] = [];
+        for (const item of lines) {
+            const entry: ParsedLogLine = {
+                seq: session.nextSeq++,
+                time: item.time,
+                level: item.level,
+                text: item.text,
+                ...(item.filtered ? { filtered: true } : {}),
+            };
+            added.push(entry);
+        }
+        session.logs.push(...added);
+        this.trimSessionLogs(session);
+        session.pendingBatch.push(...added);
+        this.scheduleFlush();
+    }
+
+    /**
+     * 当用户在设置中修改过滤规则时，对内存中所有现有会话日志即时重算 filtered 标记
+     */
+    public recomputeAllSessionFilters(): void {
+        if (this.disposed) {
+            return;
+        }
+        const logFilter = getGlobalSettings().logFilter;
+        for (const session of this.sessions.values()) {
+            if (session.logs.length > 0) {
+                session.logs = annotateBatchWithLogFilter(session.logs, logFilter);
+            }
+        }
+        this.emitSessionsChanged();
+    }
+
+    public markExternalSessionExited(sessionId: string, exitCode: number | null = 0): void {
+        const session = this.sessions.get(sessionId);
+        if (!session || session.child || session.state === 'exited') {
+            return;
+        }
+        session.state = 'exited';
+        session.exitCode = exitCode;
+        this.flushPendingLogs();
+        const snapshot = this.toSnapshot(session);
+        this.sessionExitedEmitter.fire(snapshot);
+        this.pruneExitedSessions();
+        this.emitSessionsChanged();
+    }
+
+    public stopSession(sessionId: string): void {
+        const session = this.sessions.get(sessionId);
+        if (!session || session.state !== 'running') {
+            return;
+        }
+        session.stoppedByUser = true;
+        if (!session.child) {
+            session.externalStopHandler?.();
+            return;
+        }
+        if (session.stoppingGracefully) {
+            if (session.forceKillTimer) {
+                clearTimeout(session.forceKillTimer);
+                session.forceKillTimer = undefined;
+            }
+            this.killProcessTree(session.child);
+            return;
+        }
+        this.gracefulStopOrKill(session);
+    }
+
+    public stopAllRunningSessions(): void {
+        for (const session of this.sessions.values()) {
+            if (session.state === 'running') {
+                session.stoppedByUser = true;
+                if (!session.child) {
+                    session.externalStopHandler?.();
+                    this.markExternalSessionExited(session.id, 0);
+                    continue;
+                }
+                if (this.disposed) {
+                    if (session.forceKillTimer) {
+                        clearTimeout(session.forceKillTimer);
+                        session.forceKillTimer = undefined;
+                    }
+                    this.killProcessTree(session.child);
+                } else {
+                    this.gracefulStopOrKill(session);
+                }
+            }
+        }
+    }
+
+    private gracefulStopOrKill(session: InternalManagedSession): void {
+        const child = session.child;
+        if (!child) {
+            session.externalStopHandler?.();
+            return;
+        }
+        if (!this.extensionPath || session.mcdkPid <= 0) {
+            this.killProcessTree(child);
+            return;
+        }
+        session.stoppingGracefully = true;
+        void closeNativeViewportGame(this.extensionPath, session.mcdkPid).then((closedWindow) => {
+            if (session.state !== 'running') {
+                return;
+            }
+            if (!closedWindow) {
+                this.killProcessTree(child);
+                return;
+            }
+            const timer = setTimeout(() => {
+                session.forceKillTimer = undefined;
+                if (session.state === 'running') {
+                    this.killProcessTree(child);
+                }
+            }, GRACEFUL_CLOSE_TIMEOUT_MS);
+            timer.unref?.();
+            session.forceKillTimer = timer;
+        });
+    }
+
+    public clearAllExitedLogs(): void {
+        for (const [id, session] of [...this.sessions.entries()]) {
+            if (session.state === 'exited') {
+                this.sessions.delete(id);
+                this.logClearedEmitter.fire(id);
+            }
+        }
+        this.emitSessionsChanged();
+    }
+
+    public dispose(): void {
+        if (this.disposed) {
+            return;
+        }
+        this.disposed = true;
+        if (this.flushTimer) {
+            clearTimeout(this.flushTimer);
+            this.flushTimer = undefined;
+        }
+        this.stopAllRunningSessions();
+        this.sessions.clear();
+        this.stateEmitter.dispose();
+        this.logAppendEmitter.dispose();
+        this.logClearedEmitter.dispose();
+        this.sessionCreatedEmitter.dispose();
+        this.sessionExitedEmitter.dispose();
+    }
+
+    private attachStream(
+        session: InternalManagedSession,
+        stream: NodeJS.ReadableStream | null,
+        kind: 'stdout' | 'stderr'
+    ): void {
+        if (!stream) {
+            return;
+        }
+        const decoder = new StringDecoder('utf8');
+        const splitter = new StreamLineSplitter();
+
+        stream.on('data', (chunk: Buffer | string) => {
+            const text = typeof chunk === 'string' ? chunk : decoder.write(chunk);
+            for (const line of splitter.push(text)) {
+                this.appendLine(session, line, kind);
+            }
+        });
+
+        stream.once('end', () => {
+            const rest = decoder.end();
+            if (rest) {
+                for (const line of splitter.push(rest)) {
+                    this.appendLine(session, line, kind);
+                }
+            }
+            for (const line of splitter.flush()) {
+                this.appendLine(session, line, kind);
+            }
+            this.flushPendingLogs();
+        });
+    }
+
+    private appendLine(
+        session: InternalManagedSession,
+        rawLine: string,
+        kind: 'stdout' | 'stderr'
+    ): void {
+        if (this.disposed) {
+            return;
+        }
+        if (session.stoppedByUser && kind === 'stderr' && rawLine.includes('游戏异常退出')) {
+            return;
+        }
+        const parsed = parseRawLogLine(rawLine, kind, session.nextSeq++);
+        session.pendingBatch.push(parsed);
+        this.scheduleFlush();
+    }
+
+    private scheduleFlush(): void {
+        if (this.disposed || this.flushTimer) {
+            return;
+        }
+        this.flushTimer = setTimeout(() => {
+            this.flushTimer = undefined;
+            this.flushPendingLogs();
+        }, LOG_FLUSH_INTERVAL_MS);
+        this.flushTimer.unref?.();
+    }
+
+    private flushPendingLogs(): void {
+        if (this.disposed) {
+            return;
+        }
+        const logFilter = getGlobalSettings().logFilter;
+        let anyFlushed = false;
+        for (const session of this.sessions.values()) {
+            if (session.pendingBatch.length === 0) {
+                continue;
+            }
+            const rawBatch = session.pendingBatch;
+            session.pendingBatch = [];
+
+            let batch = rawBatch;
+            if (session.child) {
+                batch = annotateBatchWithLogFilter(rawBatch, logFilter);
+                session.logs.push(...batch);
+                this.trimSessionLogs(session);
+            }
+
+            if (batch.length === 0) {
+                continue;
+            }
+            anyFlushed = true;
+            this.logAppendEmitter.fire({
+                sessionId: session.id,
+                lines: batch,
+            });
+        }
+        if (anyFlushed) {
+            this.emitSessionsChanged();
+        }
+    }
+
+    /**
+     * 裁剪超长日志缓存：优先淘汰最早的被过滤引擎噪声行，确保有效模组日志不被海量刷屏噪声挤出
+     */
+    private trimSessionLogs(session: InternalManagedSession): void {
+        if (session.logs.length <= MAX_LOG_LINES_PER_SESSION) {
+            return;
+        }
+        let excess = session.logs.length - MAX_LOG_LINES_PER_SESSION;
+        const unfilteredCount = session.logs.reduce((acc, item) => acc + (item.filtered ? 0 : 1), 0);
+        if (unfilteredCount >= MIN_PROTECTED_UNFILTERED_LINES) {
+            const kept: ParsedLogLine[] = [];
+            for (const line of session.logs) {
+                if (excess > 0 && line.filtered) {
+                    excess -= 1;
+                    continue;
+                }
+                kept.push(line);
+            }
+            if (kept.length > MAX_LOG_LINES_PER_SESSION) {
+                kept.splice(0, kept.length - MAX_LOG_LINES_PER_SESSION);
+            }
+            session.logs = kept;
+            return;
+        }
+        const kept: ParsedLogLine[] = [];
+        for (const line of session.logs) {
+            if (excess > 0 && line.filtered) {
+                excess -= 1;
+                continue;
+            }
+            kept.push(line);
+        }
+        if (kept.length > MAX_LOG_LINES_PER_SESSION) {
+            kept.splice(0, kept.length - MAX_LOG_LINES_PER_SESSION);
+        }
+        session.logs = kept;
+    }
+
+    private pruneExitedSessions(): void {
+        const exitedIds: string[] = [];
+        for (const session of this.sessions.values()) {
+            if (session.state === 'exited') {
+                exitedIds.push(session.id);
+            }
+        }
+        while (exitedIds.length > MAX_RETAINED_EXITED_SESSIONS) {
+            const oldest = exitedIds.shift();
+            if (oldest) {
+                this.sessions.delete(oldest);
+                this.logClearedEmitter.fire(oldest);
+            }
+        }
+    }
+
+    private killProcessTree(child: cp.ChildProcess): void {
+        const pid = child.pid;
+        if (process.platform === 'win32' && pid) {
+            const killer = cp.spawn('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
+                windowsHide: true,
+                stdio: 'ignore',
+            });
+            killer.unref();
+            return;
+        }
+        try {
+            child.kill();
+        } catch {
+            // 忽略已退出进程
+        }
+    }
+
+    private toSnapshot(session: InternalManagedSession): ManagedSessionSnapshot {
+        return {
+            id: session.id,
+            label: session.label,
+            mcdkPid: session.mcdkPid,
+            state: session.state,
+            exitCode: session.exitCode,
+            startedAt: session.startedAt,
+            docked: session.docked,
+            isDebug: session.isDebug,
+            lineCount: session.logs.length,
+        };
+    }
+
+    private emitSessionsChanged(): void {
+        if (!this.disposed) {
+            this.stateEmitter.fire(this.getSessions());
+        }
+    }
+}

@@ -1,0 +1,1414 @@
+import * as cp from 'child_process';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import * as vscode from 'vscode';
+import {
+    annotateBatchWithLogFilter,
+    getGlobalSettings,
+} from '../config';
+import { McdkProcessManager, ParsedLogLine } from '../runtime';
+import {
+    clampRelativeCoord,
+    convertNlkLogRecord,
+    extractPairingOffer,
+    isNlkGamePhaseLive,
+    parseNlkJsonOutput,
+    pickTargetDevice,
+    summarizeSyncResult,
+} from './protocol';
+import {
+    NetherLinkPairingOffer,
+    NetherLinkSimulatorFrame,
+    NetherLinkStateSnapshot,
+    NlkDeviceSummary,
+    NlkEnvelope,
+    NlkExecResult,
+    NlkLogsPayload,
+    NlkObservation,
+    NlkShotPayload,
+    NlkUiQueryResult,
+    NlkUsbStatus,
+} from './types';
+
+const AUTO_SYNC_KEY = 'netherlink.autoSyncOnSave.v2';
+const AUTO_REFRESH_MS_KEY = 'netherlink.autoRefreshMs';
+const DEVICE_REFRESH_MAP_KEY = 'netherlink.deviceRefreshMs';
+const USB_PAIRED_DEVICES_KEY = 'netherlink.usbPairedDeviceIds';
+const SELECTED_DEVICE_KEY = 'netherlink.selectedDeviceId';
+const STATUS_POLL_INTERVAL_MS = 2500;
+const LOG_POLL_INTERVAL_MS = 1200;
+const DEFAULT_AUTO_REFRESH_MS = -1;
+const VALID_AUTO_REFRESH_VALUES = [-1, 500, 1000, 1500] as const;
+const APK_FILENAME = 'NetherLink-0.1.2.apk';
+
+interface RunNlkOptions {
+    cwd?: string;
+    stdinText?: string;
+    timeoutMs?: number;
+    includeDeviceSelector?: boolean;
+    deviceIdOverride?: string;
+}
+
+interface RunNlkRawResult<T> {
+    exitCode: number | null;
+    stdout: string;
+    stderr: string;
+    envelope: NlkEnvelope<T> | null;
+}
+
+export class NetherLinkManager implements vscode.Disposable {
+    private readonly stateEmitter = new vscode.EventEmitter<NetherLinkStateSnapshot>();
+    private readonly manualCaptureEmitter = new vscode.EventEmitter<string | undefined>();
+    private readonly activePollSources = new Set<string>();
+    private readonly logCursors = new Map<string, number>();
+    private readonly cachedRotations = new Map<string, [number, number]>();
+    private readonly sessionLabelsByDevice = new Map<string, string>();
+    private readonly activeExternalSessions = new Set<string>();
+    private readonly saveWatcherDisposable: vscode.Disposable;
+    private readonly configWatcherDisposable: vscode.Disposable;
+
+    private statusPollTimer?: NodeJS.Timeout;
+    private logPollTimer?: NodeJS.Timeout;
+    private saveSyncDebounceTimer?: NodeJS.Timeout;
+    private waitPairProcess?: cp.ChildProcess;
+    private persistentDaemonProcess?: cp.ChildProcess;
+
+    private statusRefreshInFlight = false;
+    private logPollInFlight = false;
+    private disposed = false;
+
+    private cachedVersion?: string;
+    private daemonRunning = false;
+    private listenEndpoint?: string;
+    private devices: NlkDeviceSummary[] = [];
+    private selectedDeviceId: string;
+    private usbStatus: NlkUsbStatus | null = null;
+    private usbPairedDeviceIds: Set<string>;
+    private usbPairingActive = false;
+    private usbReconcileInFlight = false;
+    private daemonStartedAtMs = 0;
+    private autoSyncOnSave: boolean;
+    private autoRefreshMs: number;
+    private deviceRefreshMs: Record<string, number>;
+    private pairingOffer: NetherLinkPairingOffer | null = null;
+    private busyAction: string | null = null;
+    private lastSyncSummary?: string;
+    private lastMessage?: string;
+    private lastError?: string;
+
+    public readonly onDidChangeState = this.stateEmitter.event;
+    public readonly onDidRequestManualCapture = this.manualCaptureEmitter.event;
+
+    constructor(
+        private readonly context: vscode.ExtensionContext,
+        private readonly processManager?: McdkProcessManager
+    ) {
+        this.autoSyncOnSave = context.workspaceState.get<boolean>(AUTO_SYNC_KEY, true);
+        const savedUsbIds = context.workspaceState.get<string[]>(USB_PAIRED_DEVICES_KEY, []);
+        this.usbPairedDeviceIds = new Set(Array.isArray(savedUsbIds) ? savedUsbIds.filter(Boolean) : []);
+        const savedRefresh = context.workspaceState.get<number>(AUTO_REFRESH_MS_KEY, DEFAULT_AUTO_REFRESH_MS);
+        this.autoRefreshMs = (VALID_AUTO_REFRESH_VALUES as readonly number[]).includes(savedRefresh)
+            ? savedRefresh
+            : DEFAULT_AUTO_REFRESH_MS;
+        const rawMap = context.workspaceState.get<Record<string, number>>(DEVICE_REFRESH_MAP_KEY, {});
+        this.deviceRefreshMs = {};
+        if (rawMap && typeof rawMap === 'object') {
+            for (const [devId, val] of Object.entries(rawMap)) {
+                if ((VALID_AUTO_REFRESH_VALUES as readonly number[]).includes(val)) {
+                    this.deviceRefreshMs[devId] = val;
+                }
+            }
+        }
+        this.selectedDeviceId = context.workspaceState.get<string>(SELECTED_DEVICE_KEY, '');
+
+        this.saveWatcherDisposable = vscode.workspace.onDidSaveTextDocument(doc => {
+            this.handleDocumentSaved(doc);
+        });
+        this.configWatcherDisposable = vscode.workspace.onDidChangeConfiguration(evt => {
+            if (evt.affectsConfiguration('mcdev-tools.netherlinkPath')) {
+                this.cachedVersion = undefined;
+                void this.refreshStatus(true);
+            }
+        });
+    }
+
+    public get isZh(): boolean {
+        return vscode.env.language.toLowerCase().startsWith('zh');
+    }
+
+    public resolveNlkPath(): string {
+        const config = vscode.workspace.getConfiguration('mcdev-tools');
+        const configured = (config.get<string>('netherlinkPath', '') || '').trim();
+        const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
+        if (configured) {
+            return path.isAbsolute(configured) || !workspaceFolder
+                ? configured
+                : path.join(workspaceFolder.uri.fsPath, configured);
+        }
+        return path.join(this.context.extensionPath, 'bin', 'native', 'windows', 'x64', 'nlk.exe');
+    }
+
+    public resolveApkPath(): string {
+        return path.join(this.context.extensionPath, 'bin', 'android', APK_FILENAME);
+    }
+
+    public getSnapshot(): NetherLinkStateSnapshot {
+        const nlkPath = this.resolveNlkPath();
+        const apkPath = this.resolveApkPath();
+        const target = pickTargetDevice(this.devices, this.selectedDeviceId);
+        return {
+            available: fs.existsSync(nlkPath),
+            nlkPath,
+            version: this.cachedVersion,
+            apkAvailable: fs.existsSync(apkPath),
+            apkPath,
+            daemonRunning: this.daemonRunning,
+            listenEndpoint: this.listenEndpoint,
+            devices: this.devices,
+            selectedDeviceId: target?.id ?? this.selectedDeviceId,
+            usb: this.usbStatus,
+            usbAutoTunnel: this.shouldKeepUsbTunnelActive(),
+            autoSyncOnSave: this.autoSyncOnSave,
+            autoRefreshMs: (target && this.deviceRefreshMs[target.id] !== undefined)
+                ? this.deviceRefreshMs[target.id]
+                : this.autoRefreshMs,
+            deviceRefreshMs: { ...this.deviceRefreshMs },
+            pairing: this.pairingOffer,
+            busyAction: this.busyAction,
+            lastSyncSummary: this.lastSyncSummary,
+            lastMessage: this.lastMessage,
+            lastError: this.lastError,
+        };
+    }
+
+    public setPollingActive(source: string, active: boolean): void {
+        if (this.disposed) {
+            return;
+        }
+        if (active) {
+            this.activePollSources.add(source);
+            void this.refreshStatus(true);
+        } else {
+            this.activePollSources.delete(source);
+            void this.reconcileUsbAutoTunnel();
+        }
+        this.reconcileTimers();
+    }
+
+    public async selectDevice(deviceId: string): Promise<void> {
+        this.selectedDeviceId = deviceId;
+        await this.context.workspaceState.update(SELECTED_DEVICE_KEY, deviceId);
+        this.emitState();
+        void this.reconcileUsbAutoTunnel();
+    }
+
+    public async setAutoSyncOnSave(enabled: boolean): Promise<void> {
+        this.autoSyncOnSave = enabled;
+        await this.context.workspaceState.update(AUTO_SYNC_KEY, enabled);
+        this.emitState();
+    }
+
+    public async setAutoRefreshMs(intervalMs: number, deviceId?: string): Promise<void> {
+        const sanitized = (VALID_AUTO_REFRESH_VALUES as readonly number[]).includes(intervalMs)
+            ? intervalMs
+            : DEFAULT_AUTO_REFRESH_MS;
+        this.autoRefreshMs = sanitized;
+        await this.context.workspaceState.update(AUTO_REFRESH_MS_KEY, sanitized);
+        if (deviceId) {
+            this.deviceRefreshMs[deviceId] = sanitized;
+            await this.context.workspaceState.update(DEVICE_REFRESH_MAP_KEY, this.deviceRefreshMs);
+        }
+        this.emitState();
+    }
+
+    public requestManualCapture(deviceId?: string): void {
+        if (!this.disposed) {
+            this.manualCaptureEmitter.fire(deviceId);
+        }
+    }
+
+    public dismissPairing(): void {
+        if (this.waitPairProcess && !this.waitPairProcess.killed) {
+            this.waitPairProcess.kill();
+            this.waitPairProcess = undefined;
+        }
+        this.pairingOffer = null;
+        this.usbPairingActive = false;
+        this.emitState();
+        void this.runNlk(['pair', '--cancel'], { timeoutMs: 4000 })
+            .catch(() => undefined)
+            .finally(() => {
+                void this.reconcileUsbAutoTunnel();
+            });
+    }
+
+    public async removeDevice(deviceId: string): Promise<void> {
+        if (!deviceId) {
+            return;
+        }
+        await this.runExclusive('remove-device', async () => {
+            const sessionId = `netherlink-${deviceId}`;
+            if (this.activeExternalSessions.has(sessionId)) {
+                this.activeExternalSessions.delete(sessionId);
+                this.sessionLabelsByDevice.delete(deviceId);
+                this.logCursors.delete(deviceId);
+                this.cachedRotations.delete(deviceId);
+                this.processManager?.markExternalSessionExited(sessionId, 0);
+            }
+
+            let res = await this.runNlk<Record<string, unknown>>(['devices', '--remove', deviceId], {
+                timeoutMs: 10_000,
+            });
+            if (!res.envelope?.ok && (res.envelope?.error?.message || '').includes('Unknown daemon method')) {
+                await this.runNlk(['daemon', 'stop'], { timeoutMs: 5000 }).catch(() => undefined);
+                res = await this.runNlk<Record<string, unknown>>(['devices', '--remove', deviceId], {
+                    timeoutMs: 10_000,
+                });
+            }
+            if (!res.envelope?.ok) {
+                throw new Error(res.envelope?.error?.message || res.stderr.trim() || 'Failed to remove device');
+            }
+
+            if (this.selectedDeviceId === deviceId) {
+                this.selectedDeviceId = '';
+                await this.context.workspaceState.update(SELECTED_DEVICE_KEY, '');
+            }
+            if (this.deviceRefreshMs[deviceId] !== undefined) {
+                delete this.deviceRefreshMs[deviceId];
+                await this.context.workspaceState.update(DEVICE_REFRESH_MAP_KEY, this.deviceRefreshMs);
+            }
+            if (this.usbPairedDeviceIds.delete(deviceId)) {
+                await this.persistUsbPairedDeviceIds();
+            }
+            await this.refreshStatus(false);
+        });
+    }
+
+    public async refreshStatus(forceStartDaemon = false): Promise<NetherLinkStateSnapshot> {
+        if (this.disposed || this.statusRefreshInFlight) {
+            return this.getSnapshot();
+        }
+        const nlkPath = this.resolveNlkPath();
+        if (!fs.existsSync(nlkPath)) {
+            this.daemonRunning = false;
+            this.devices = [];
+            this.emitState();
+            return this.getSnapshot();
+        }
+
+        this.statusRefreshInFlight = true;
+        try {
+            if (!this.cachedVersion) {
+                const verRes = await this.runNlk<{ version?: string }>(['version'], { timeoutMs: 5000 });
+                if (verRes.envelope?.ok && verRes.envelope.data?.version) {
+                    this.cachedVersion = verRes.envelope.data.version;
+                }
+            }
+
+            const daemonRes = await this.runNlk<Record<string, unknown>>(
+                forceStartDaemon ? ['devices'] : ['daemon', 'status'],
+                { timeoutMs: 8000 }
+            );
+
+            if (forceStartDaemon && daemonRes.envelope?.ok) {
+                const statusRes = await this.runNlk<Record<string, unknown>>(['daemon', 'status'], { timeoutMs: 6000 });
+                this.applyDaemonStatusPayload(statusRes.envelope?.data);
+            } else {
+                this.applyDaemonStatusPayload(daemonRes.envelope?.data);
+            }
+
+            // 若后台常驻 daemon 早于当前磁盘上的 nlk.exe 编译时间（升级前残留的旧进程），立即静默重启为新版无弹窗 daemon
+            if (this.daemonRunning && this.isRunningDaemonOutdated(nlkPath)) {
+                await this.runNlk(['daemon', 'stop'], { timeoutMs: 5000 }).catch(() => undefined);
+                this.daemonRunning = false;
+                this.daemonStartedAtMs = 0;
+                const restartedRes = await this.runNlk<Record<string, unknown>>(['daemon', 'status'], { timeoutMs: 6000 });
+                this.applyDaemonStatusPayload(restartedRes.envelope?.data);
+            }
+
+            if (this.daemonRunning) {
+                const usbRes = await this.runNlk<NlkUsbStatus>(['usb', 'status'], { timeoutMs: 6000 });
+                if (usbRes.envelope?.ok && usbRes.envelope.data) {
+                    this.usbStatus = usbRes.envelope.data;
+                }
+            }
+
+            await this.syncObservedUsbDevices();
+            this.reconcileExternalLogSessions();
+            this.reconcileTimers();
+            void this.reconcileUsbAutoTunnel();
+        } finally {
+            this.statusRefreshInFlight = false;
+            this.emitState();
+        }
+        return this.getSnapshot();
+    }
+
+    public async startPairing(viaUsb = false): Promise<NetherLinkPairingOffer | null> {
+        return this.runExclusive('pair', async () => {
+            this.lastError = undefined;
+            this.lastMessage = undefined;
+            const nlkPath = this.resolveNlkPath();
+            if (this.daemonRunning && this.isRunningDaemonOutdated(nlkPath)) {
+                await this.runNlk(['daemon', 'stop'], { timeoutMs: 5000 }).catch(() => undefined);
+                this.daemonRunning = false;
+            }
+            this.ensurePersistentDaemonIfNeeded();
+
+            const useUsb = Boolean(viaUsb);
+            this.usbPairingActive = useUsb;
+            if (!useUsb && !this.shouldKeepUsbTunnelActive() && this.usbStatus?.enabled) {
+                await this.runNlk<NlkUsbStatus>(['usb', 'off'], { timeoutMs: 8000 }).catch(() => undefined);
+            }
+
+            const args = useUsb ? ['pair', '--no-window', '--usb'] : ['pair', '--no-window'];
+            let res = await this.runNlk<Record<string, unknown>>(args, { timeoutMs: 25_000 });
+
+            let offer = extractPairingOffer(res.envelope, useUsb);
+            if ((res.envelope?.error?.message || '').includes('Unknown option')) {
+                await this.runNlk(['daemon', 'stop'], { timeoutMs: 5000 }).catch(() => undefined);
+                this.ensurePersistentDaemonIfNeeded();
+                res = await this.runNlk<Record<string, unknown>>(args, { timeoutMs: 25_000 });
+                offer = extractPairingOffer(res.envelope, useUsb);
+            }
+
+            if (useUsb && !res.envelope?.ok && res.envelope?.error?.code !== 'needs_user_action' && res.envelope?.error?.code !== 'daemon_unavailable') {
+                this.usbPairingActive = false;
+                throw new Error(res.envelope?.error?.message || res.stderr.trim() || 'USB 配对请求失败');
+            }
+
+            if (res.envelope?.error?.code === 'daemon_unavailable') {
+                this.spawnBackgroundWaitPair(useUsb);
+                await new Promise(resolve => setTimeout(resolve, 800));
+                await this.refreshStatus(false);
+                return this.pairingOffer;
+            }
+
+            if (offer) {
+                this.pairingOffer = offer;
+                return offer;
+            }
+
+            if (!res.envelope?.ok) {
+                this.usbPairingActive = false;
+                throw new Error(res.envelope?.error?.message || res.stderr.trim() || 'Failed to start pairing');
+            }
+            await this.refreshStatus(false);
+            return this.pairingOffer;
+        });
+    }
+
+    public async setUsbRoute(enabled: boolean): Promise<void> {
+        this.usbPairingActive = enabled;
+        await this.runExclusive('usb', async () => {
+            this.lastError = undefined;
+            if (enabled) {
+                this.ensurePersistentDaemonIfNeeded();
+            }
+            const res = await this.runNlk<NlkUsbStatus>(['usb', enabled ? 'on' : 'off'], { timeoutMs: 25_000 });
+            if (!res.envelope?.ok) {
+                const steps = res.envelope?.error?.user_steps?.join('\n') ?? '';
+                const msg = res.envelope?.error?.message || 'Failed to switch USB route';
+                throw new Error(steps ? `${msg}\n${steps}` : msg);
+            }
+            this.usbStatus = res.envelope.data ?? null;
+            await this.refreshStatus(false);
+        });
+    }
+
+    public async launchGame(options?: { fresh?: boolean }): Promise<void> {
+        await this.runExclusive('launch', async () => {
+            this.lastError = undefined;
+            const workspacePath = this.requireWorkspacePath();
+            const args = ['launch'];
+            if (options?.fresh) {
+                args.push('--fresh');
+            } else {
+                args.push('--reuse');
+            }
+            const res = await this.runNlk<Record<string, unknown>>(args, {
+                cwd: workspacePath,
+                timeoutMs: 110_000,
+                includeDeviceSelector: true,
+            });
+            if (res.exitCode === 10) {
+                const offer = extractPairingOffer(res.envelope, false);
+                if (offer) {
+                    this.pairingOffer = offer;
+                }
+                const steps = res.envelope?.error?.user_steps?.join('；') || res.envelope?.error?.message || '';
+                throw new Error(steps || (this.isZh ? '需要手机端确认操作' : 'Phone confirmation required'));
+            }
+            if (!res.envelope?.ok) {
+                throw new Error(res.envelope?.error?.message || res.stderr.trim() || 'Failed to launch Android game');
+            }
+            const worldId = typeof res.envelope.data?.world_id === 'string' ? res.envelope.data.world_id : '';
+            await this.refreshStatus(false);
+            this.appendNoticeToLog(
+                this.isZh
+                    ? `测试世界已就绪${worldId ? ` (${worldId})` : ''}`
+                    : `Test world is ready${worldId ? ` (${worldId})` : ''}`,
+                'system',
+                undefined,
+                '[MCDK] [Game]'
+            );
+            await this.pollActiveDeviceLogs();
+        });
+    }
+
+    public async stopGame(deviceIdOverride?: string): Promise<void> {
+        await this.runExclusive('stop', async () => {
+            this.lastError = undefined;
+            const args = ['stop'];
+            if (deviceIdOverride) {
+                args.push('-d', deviceIdOverride);
+            }
+            const res = await this.runNlk<Record<string, unknown>>(args, {
+                timeoutMs: 35_000,
+                includeDeviceSelector: !deviceIdOverride,
+            });
+            if (!res.envelope?.ok) {
+                throw new Error(res.envelope?.error?.message || res.stderr.trim() || 'Failed to stop Android game');
+            }
+            this.appendNoticeToLog(
+                this.isZh ? '已结束进程' : 'Process terminated',
+                'system',
+                deviceIdOverride,
+                '[MCDK] [Game]'
+            );
+            await this.refreshStatus(false);
+        });
+    }
+
+    public async syncMods(reloadMode: 'auto' | 'python' | 'addons' | 'world' | 'none' = 'auto'): Promise<string> {
+        return this.runExclusive('sync', async () => {
+            this.lastError = undefined;
+            const workspacePath = this.requireWorkspacePath();
+            const res = await this.runNlk<Record<string, unknown>>(['sync', '--reload', reloadMode], {
+                cwd: workspacePath,
+                timeoutMs: 120_000,
+                includeDeviceSelector: true,
+            });
+            if (!res.envelope?.ok) {
+                throw new Error(res.envelope?.error?.message || res.stderr.trim() || 'Failed to sync mods to Android');
+            }
+            const summary = summarizeSyncResult(res.envelope.data, this.isZh);
+            this.lastSyncSummary = summary;
+            await this.refreshStatus(false);
+            this.appendNoticeToLog(summary, 'system', undefined, '[HotReload]');
+            if (res.exitCode === 6) {
+                this.appendNoticeToLog(
+                    this.isZh
+                        ? '部分 Python 模块热重载出现异常，请检查上方报错堆栈'
+                        : 'Some Python modules failed during hot-reload',
+                    'error',
+                    undefined,
+                    '[HotReload]'
+                );
+            }
+            await this.pollActiveDeviceLogs();
+            return summary;
+        });
+    }
+
+    public async reloadGame(kind: 'python' | 'addons' | 'world', deviceIdOverride?: string): Promise<void> {
+        await this.runExclusive(`reload-${kind}`, async () => {
+            this.lastError = undefined;
+            const res = await this.runNlk<Record<string, unknown>>(['reload', kind], {
+                timeoutMs: 100_000,
+                includeDeviceSelector: !deviceIdOverride,
+                deviceIdOverride,
+            });
+            if (!res.envelope?.ok) {
+                throw new Error(res.envelope?.error?.message || res.stderr.trim() || `Failed to reload ${kind}`);
+            }
+            await this.refreshStatus(false);
+            const isWorld = kind === 'world';
+            const reloadText = this.isZh
+                ? (kind === 'world' ? '已重新进入存档' : kind === 'addons' ? '已重载附加包' : '已重载脚本')
+                : `Reload (${kind}) finished`;
+            this.appendNoticeToLog(
+                reloadText,
+                'system',
+                deviceIdOverride,
+                isWorld ? '[MCDK] [Game]' : '[HotReload]'
+            );
+            await this.pollActiveDeviceLogs();
+        });
+    }
+
+    public async captureScreen(maxEdge = 1280, deviceIdOverride?: string): Promise<NetherLinkSimulatorFrame> {
+        const startedAt = Date.now();
+        const shotsDir = path.join(os.tmpdir(), 'mcdk-netherlink-shots');
+        await fs.promises.mkdir(shotsDir, { recursive: true });
+        const outFile = path.join(shotsDir, `frame-${startedAt}-${Math.random().toString(36).slice(2, 8)}.jpg`);
+        try {
+            const res = await this.runNlk<NlkShotPayload>(
+                ['shot', '-o', outFile, '--format', 'jpg', '--quality', '82', '--max-edge', String(maxEdge)],
+                { timeoutMs: 20_000, includeDeviceSelector: true, deviceIdOverride }
+            );
+            if (!res.envelope?.ok || !res.envelope.data) {
+                throw new Error(res.envelope?.error?.message || res.stderr.trim() || 'Screen capture failed');
+            }
+            const bytes = await fs.promises.readFile(outFile);
+            const shot = res.envelope.data;
+            const now = Date.now();
+            return {
+                imageDataUrl: `data:image/jpeg;base64,${bytes.toString('base64')}`,
+                width: shot.width || 960,
+                height: shot.height || 540,
+                fullWidth: shot.full_width || shot.width || 1920,
+                fullHeight: shot.full_height || shot.height || 1080,
+                capturedAt: now,
+                captureElapsedMs: Math.max(1, now - startedAt),
+            };
+        } finally {
+            await fs.promises.unlink(outFile).catch(() => undefined);
+        }
+    }
+
+    public async observeGame(deviceIdOverride?: string): Promise<NlkObservation> {
+        const res = await this.runNlk<NlkObservation>(['observe'], {
+            timeoutMs: 12_000,
+            includeDeviceSelector: true,
+            deviceIdOverride,
+        });
+        if (!res.envelope?.ok || !res.envelope.data) {
+            throw new Error(res.envelope?.error?.message || 'Failed to observe game state');
+        }
+        const rot = res.envelope.data.player?.rotation;
+        const resolvedId = this.resolveEffectiveDeviceId(deviceIdOverride);
+        if (resolvedId && Array.isArray(rot) && rot.length >= 2) {
+            this.cachedRotations.set(resolvedId, [Number(rot[0]) || 0, Number(rot[1]) || 0]);
+        }
+        return res.envelope.data;
+    }
+
+    public async queryUiTree(options?: {
+        text?: string;
+        all?: boolean;
+        screen?: string;
+        limit?: number;
+        deviceId?: string;
+    }): Promise<NlkUiQueryResult> {
+        const op = options?.text && options.text.trim() ? 'find' : 'tree';
+        const args = ['ui', op, '--limit', String(options?.limit ?? 60)];
+        if (op === 'find' && options?.text) {
+            args.push('--text', options.text.trim());
+        } else if (options?.all) {
+            args.push('--all');
+        }
+        if (options?.screen && options.screen.trim()) {
+            args.push('--screen', options.screen.trim());
+        }
+        const res = await this.runNlk<NlkUiQueryResult>(args, {
+            timeoutMs: 12_000,
+            includeDeviceSelector: true,
+            deviceIdOverride: options?.deviceId,
+        });
+        if (!res.envelope?.ok || !res.envelope.data) {
+            throw new Error(res.envelope?.error?.message || 'Failed to query Android UI controls');
+        }
+        return res.envelope.data;
+    }
+
+    public async clickUiControl(options: {
+        path?: string;
+        text?: string;
+        screen?: string;
+        deviceId?: string;
+    }): Promise<void> {
+        const args = ['ui', 'click'];
+        if (options.path) {
+            args.push('--path', options.path);
+        } else if (options.text) {
+            args.push('--text', options.text);
+        } else {
+            throw new Error('Control path or text is required');
+        }
+        if (options.screen) {
+            args.push('--screen', options.screen);
+        }
+        const res = await this.runNlk<Record<string, unknown>>(args, {
+            timeoutMs: 15_000,
+            includeDeviceSelector: true,
+            deviceIdOverride: options.deviceId,
+        });
+        if (!res.envelope?.ok) {
+            throw new Error(res.envelope?.error?.message || 'Failed to click UI control');
+        }
+    }
+
+    public async sendTouchTap(relX: number, relY: number, holdMs?: number, deviceIdOverride?: string): Promise<void> {
+        const x = String(clampRelativeCoord(relX));
+        const y = String(clampRelativeCoord(relY));
+        const args = holdMs && holdMs >= 120
+            ? ['input', 'hold', x, y, '--duration', String(Math.min(5000, Math.round(holdMs)))]
+            : ['input', 'tap', x, y];
+        const res = await this.runNlk<Record<string, unknown>>(args, {
+            timeoutMs: 15_000,
+            includeDeviceSelector: true,
+            deviceIdOverride,
+        });
+        if (!res.envelope?.ok) {
+            throw new Error(res.envelope?.error?.message || 'Touch action failed');
+        }
+    }
+
+    public async sendTouchSwipe(
+        x1: number,
+        y1: number,
+        x2: number,
+        y2: number,
+        durationMs = 320,
+        deviceIdOverride?: string
+    ): Promise<void> {
+        const args = [
+            'input',
+            'swipe',
+            String(clampRelativeCoord(x1)),
+            String(clampRelativeCoord(y1)),
+            String(clampRelativeCoord(x2)),
+            String(clampRelativeCoord(y2)),
+            '--duration',
+            String(Math.min(3000, Math.max(40, Math.round(durationMs)))),
+        ];
+        const res = await this.runNlk<Record<string, unknown>>(args, {
+            timeoutMs: 15_000,
+            includeDeviceSelector: true,
+            deviceIdOverride,
+        });
+        if (!res.envelope?.ok) {
+            throw new Error(res.envelope?.error?.message || 'Swipe action failed');
+        }
+    }
+
+    public async sendGameControlAction(
+        action: 'back' | 'jump' | 'key' | 'move' | 'look',
+        extraArgs: readonly string[] = [],
+        durationMs?: number,
+        deviceIdOverride?: string
+    ): Promise<void> {
+        const args = ['input', action, ...extraArgs];
+        if (durationMs && (action === 'move' || action === 'key')) {
+            args.push('--duration', String(Math.min(5000, Math.max(30, Math.round(durationMs)))));
+        }
+        const res = await this.runNlk<Record<string, unknown>>(args, {
+            timeoutMs: 15_000,
+            includeDeviceSelector: true,
+            deviceIdOverride,
+        });
+        if (!res.envelope?.ok) {
+            throw new Error(res.envelope?.error?.message || `Action ${action} failed`);
+        }
+    }
+
+    public async rotateLookBy(dPitch: number, dYaw: number, deviceIdOverride?: string): Promise<void> {
+        const resolvedId = this.resolveEffectiveDeviceId(deviceIdOverride) || 'default';
+        let current = this.cachedRotations.get(resolvedId);
+        if (!current) {
+            const obs = await this.observeGame(deviceIdOverride).catch(() => null);
+            const rot = obs?.player?.rotation;
+            current = Array.isArray(rot) && rot.length >= 2 ? [Number(rot[0]) || 0, Number(rot[1]) || 0] : [0, 0];
+        }
+        const nextPitch = Math.max(-89, Math.min(89, current[0] + dPitch));
+        let nextYaw = current[1] + dYaw;
+        while (nextYaw > 180) {
+            nextYaw -= 360;
+        }
+        while (nextYaw < -180) {
+            nextYaw += 360;
+        }
+        const rounded: [number, number] = [
+            Math.round(nextPitch * 10) / 10,
+            Math.round(nextYaw * 10) / 10,
+        ];
+        this.cachedRotations.set(resolvedId, rounded);
+        await this.sendGameControlAction('look', [String(rounded[0]), String(rounded[1])], undefined, deviceIdOverride);
+    }
+
+    public async executePython(side: 'client' | 'server', code: string, deviceIdOverride?: string): Promise<NlkExecResult> {
+        if (!code.trim()) {
+            throw new Error(this.isZh ? '请输入要执行的 Python 代码' : 'Python code cannot be empty');
+        }
+        const res = await this.runNlk<NlkExecResult>(['exec', '--side', side, '-'], {
+            stdinText: code,
+            timeoutMs: 35_000,
+            includeDeviceSelector: true,
+            deviceIdOverride,
+        });
+        if (!res.envelope?.ok || !res.envelope.data) {
+            throw new Error(res.envelope?.error?.message || res.stderr.trim() || 'Python execution failed');
+        }
+        await this.pollActiveDeviceLogs();
+        return res.envelope.data;
+    }
+
+    public async installOrExportApk(): Promise<void> {
+        const onlineSerials = await this.listOnlineAdbSerials();
+        if (onlineSerials.length > 0) {
+            const installItem = {
+                id: 'install' as const,
+                label: this.isZh
+                    ? `$(device-mobile) 一键安装到已连接设备 (${onlineSerials.join(', ')})`
+                    : `$(device-mobile) Install directly onto (${onlineSerials.join(', ')})`,
+                description: 'ADB',
+            };
+            const exportItem = {
+                id: 'export' as const,
+                label: this.isZh ? '$(package) 导出 APK 文件到本地...' : '$(package) Export APK file locally...',
+            };
+            const picked = await vscode.window.showQuickPick([installItem, exportItem], {
+                placeHolder: this.isZh
+                    ? '检测到已连接 ADB 设备，请选择安装方式'
+                    : 'Connected ADB device detected. Choose an action:',
+            });
+            if (!picked) {
+                return;
+            }
+            if (picked.id === 'install') {
+                const installedMsg = await this.installApkViaAdb();
+                vscode.window.showInformationMessage(installedMsg);
+                return;
+            }
+        }
+        const saved = await this.exportApk();
+        if (saved) {
+            vscode.window.showInformationMessage(
+                this.isZh ? `手机端 APK 已导出至: ${saved}` : `Exported Android APK to: ${saved}`
+            );
+        }
+    }
+
+    public async exportApk(): Promise<string | undefined> {
+        const apkPath = this.resolveApkPath();
+        if (!fs.existsSync(apkPath)) {
+            throw new Error(this.isZh ? `未找到内置 APK: ${apkPath}` : `Bundled APK not found: ${apkPath}`);
+        }
+        const defaultUri = vscode.Uri.file(path.join(os.homedir(), 'Downloads', APK_FILENAME));
+        const target = await vscode.window.showSaveDialog({
+            defaultUri,
+            saveLabel: this.isZh ? '导出手机端 NetherLink APK' : 'Export NetherLink Android APK',
+            filters: { 'Android Package': ['apk'] },
+        });
+        if (!target) {
+            return undefined;
+        }
+        await fs.promises.copyFile(apkPath, target.fsPath);
+        await vscode.commands.executeCommand('revealFileInOS', target);
+        return target.fsPath;
+    }
+
+    public async installApkViaAdb(): Promise<string> {
+        return this.runExclusive('install-apk', async () => {
+            const apkPath = this.resolveApkPath();
+            if (!fs.existsSync(apkPath)) {
+                throw new Error(this.isZh ? `未找到内置 APK: ${apkPath}` : `Bundled APK not found: ${apkPath}`);
+            }
+            const adbPath = this.findAdbExecutable();
+            if (!adbPath) {
+                throw new Error(
+                    this.isZh
+                        ? '未检测到 adb.exe，请先点击“导出手机 APK”手动传到手机或拖入模拟器安装，或配置 ANDROID_HOME / NLK_ADB'
+                        : 'adb.exe not found. Use "Export APK" to install manually, or set ANDROID_HOME / NLK_ADB.'
+                );
+            }
+            const devicesOut = await this.execBinary(adbPath, ['devices'], 15_000);
+            const onlineSerials = devicesOut.stdout
+                .split(/\r?\n/)
+                .map(l => l.trim())
+                .filter(l => l && !l.startsWith('List of devices') && !l.startsWith('*'))
+                .map(l => l.split(/\s+/))
+                .filter(parts => parts.length >= 2 && parts[1] === 'device')
+                .map(parts => parts[0]);
+
+            if (onlineSerials.length === 0) {
+                throw new Error(
+                    this.isZh
+                        ? '未检测到已连接 USB 调试的安卓手机或运行中的安卓模拟器 (adb devices 为空)'
+                        : 'No authorized Android phone or running emulator found via adb devices'
+                );
+            }
+
+            for (const serial of onlineSerials) {
+                const installRes = await this.execBinary(adbPath, ['-s', serial, 'install', '-r', apkPath], 90_000);
+                if (installRes.exitCode !== 0) {
+                    throw new Error(`adb install (${serial}) failed: ${installRes.stderr || installRes.stdout}`);
+                }
+            }
+            const msg = this.isZh
+                ? `已将 ${APK_FILENAME} 安装到设备: ${onlineSerials.join(', ')}`
+                : `Installed ${APK_FILENAME} onto: ${onlineSerials.join(', ')}`;
+            this.appendNoticeToLog(msg, 'system', undefined, '[MCDK]');
+            return msg;
+        });
+    }
+
+    public dispose(): void {
+        if (this.disposed) {
+            return;
+        }
+        this.disposed = true;
+        if (this.statusPollTimer) {
+            clearInterval(this.statusPollTimer);
+            this.statusPollTimer = undefined;
+        }
+        if (this.logPollTimer) {
+            clearInterval(this.logPollTimer);
+            this.logPollTimer = undefined;
+        }
+        if (this.saveSyncDebounceTimer) {
+            clearTimeout(this.saveSyncDebounceTimer);
+            this.saveSyncDebounceTimer = undefined;
+        }
+        if (this.waitPairProcess && !this.waitPairProcess.killed) {
+            this.waitPairProcess.kill();
+            this.waitPairProcess = undefined;
+        }
+        if (this.usbStatus?.enabled) {
+            // 扩展停用退出时自动撤除 USB 隧道
+            try {
+                const nlkPath = this.resolveNlkPath();
+                if (fs.existsSync(nlkPath)) {
+                    const child = cp.spawn(nlkPath, ['usb', 'off', '--json'], {
+                        detached: true,
+                        windowsHide: true,
+                        stdio: 'ignore',
+                    });
+                    child.unref();
+                }
+            } catch {
+                // ignore
+            }
+        }
+        this.saveWatcherDisposable.dispose();
+        this.configWatcherDisposable.dispose();
+        this.manualCaptureEmitter.dispose();
+        this.stateEmitter.dispose();
+    }
+
+    private applyDaemonStatusPayload(data: Record<string, unknown> | undefined): void {
+        if (!data || data.running === false) {
+            this.daemonRunning = false;
+            this.daemonStartedAtMs = 0;
+            return;
+        }
+        this.daemonRunning = true;
+        if (typeof data.started_at === 'number') {
+            this.daemonStartedAtMs = data.started_at;
+        }
+        if (typeof data.listen === 'string') {
+            this.listenEndpoint = data.listen;
+        }
+        if (Array.isArray(data.devices)) {
+            this.devices = data.devices as NlkDeviceSummary[];
+        }
+        const hub = data.hub as Record<string, unknown> | undefined;
+        const pairing = hub?.pairing as Record<string, unknown> | undefined;
+        if (pairing && pairing.open === false && this.pairingOffer) {
+            this.pairingOffer = null;
+            this.usbPairingActive = false;
+        }
+        if (this.pairingOffer && this.devices.some(d => d.online)) {
+            this.pairingOffer = null;
+            this.usbPairingActive = false;
+        }
+    }
+
+    private isRunningDaemonOutdated(nlkPath: string): boolean {
+        if (!this.daemonRunning || this.daemonStartedAtMs <= 0) {
+            return false;
+        }
+        try {
+            const stat = fs.statSync(nlkPath);
+            return stat.mtimeMs > this.daemonStartedAtMs + 1000;
+        } catch {
+            return false;
+        }
+    }
+
+    private async persistUsbPairedDeviceIds(): Promise<void> {
+        await this.context.workspaceState.update(USB_PAIRED_DEVICES_KEY, [...this.usbPairedDeviceIds]);
+    }
+
+    private async syncObservedUsbDevices(): Promise<void> {
+        let changed = false;
+        for (const dev of this.devices) {
+            if (dev.online && dev.route === 'usb') {
+                if (!this.usbPairedDeviceIds.has(dev.id)) {
+                    this.usbPairedDeviceIds.add(dev.id);
+                    changed = true;
+                }
+            } else if (dev.online && dev.route === 'lan' && !this.usbPairingActive) {
+                // 设备已改走局域网连接且未在进行 USB 配对：释放 USB 绑定标记以便自动关闭闲置隧道
+                if (this.usbPairedDeviceIds.delete(dev.id)) {
+                    changed = true;
+                }
+            }
+        }
+        if (changed) {
+            await this.persistUsbPairedDeviceIds();
+        }
+    }
+
+    private shouldKeepUsbTunnelActive(): boolean {
+        if (this.usbPairingActive && this.pairingOffer?.open) {
+            return true;
+        }
+        const hasLiveGameOnUsb = this.devices.some(
+            d => (d.route === 'usb' || this.usbPairedDeviceIds.has(d.id)) && d.online && isNlkGamePhaseLive(d.game?.phase)
+        );
+        if (hasLiveGameOnUsb) {
+            return true;
+        }
+        if (this.activePollSources.size === 0) {
+            return false;
+        }
+        const target = pickTargetDevice(this.devices, this.selectedDeviceId);
+        return Boolean(target && (target.route === 'usb' || this.usbPairedDeviceIds.has(target.id)));
+    }
+
+    private async reconcileUsbAutoTunnel(): Promise<void> {
+        if (this.disposed || this.usbReconcileInFlight || this.busyAction) {
+            return;
+        }
+        const shouldBeActive = this.shouldKeepUsbTunnelActive();
+        const currentlyEnabled = Boolean(this.usbStatus?.enabled);
+
+        if (shouldBeActive && !currentlyEnabled) {
+            if (!this.findAdbExecutable()) {
+                return;
+            }
+            this.usbReconcileInFlight = true;
+            try {
+                this.ensurePersistentDaemonIfNeeded();
+                const res = await this.runNlk<NlkUsbStatus>(['usb', 'on'], { timeoutMs: 12_000 });
+                if (res.envelope?.ok && res.envelope.data) {
+                    this.usbStatus = res.envelope.data;
+                    this.emitState();
+                }
+            } catch {
+                // ignore
+            } finally {
+                this.usbReconcileInFlight = false;
+            }
+        } else if (!shouldBeActive && currentlyEnabled && this.daemonRunning) {
+            this.usbReconcileInFlight = true;
+            try {
+                const res = await this.runNlk<NlkUsbStatus>(['usb', 'off'], { timeoutMs: 10_000 });
+                if (res.envelope?.ok && res.envelope.data) {
+                    this.usbStatus = res.envelope.data;
+                    this.emitState();
+                }
+            } catch {
+                // ignore
+            } finally {
+                this.usbReconcileInFlight = false;
+            }
+        }
+    }
+
+    private reconcileTimers(): void {
+        const shouldPollStatus = !this.disposed && this.activePollSources.size > 0;
+        if (shouldPollStatus && !this.statusPollTimer) {
+            this.statusPollTimer = setInterval(() => {
+                void this.refreshStatus(false);
+            }, STATUS_POLL_INTERVAL_MS);
+            this.statusPollTimer.unref?.();
+        } else if (!shouldPollStatus && this.statusPollTimer) {
+            clearInterval(this.statusPollTimer);
+            this.statusPollTimer = undefined;
+        }
+
+        const hasLiveAndroidGame = !this.disposed && this.devices.some(
+            d => d.online && isNlkGamePhaseLive(d.game?.phase)
+        );
+        if (hasLiveAndroidGame && !this.logPollTimer) {
+            this.logPollTimer = setInterval(() => {
+                void this.pollActiveDeviceLogs();
+            }, LOG_POLL_INTERVAL_MS);
+            this.logPollTimer.unref?.();
+        } else if (!hasLiveAndroidGame && this.logPollTimer) {
+            clearInterval(this.logPollTimer);
+            this.logPollTimer = undefined;
+        }
+    }
+
+    private reconcileExternalLogSessions(): void {
+        if (!this.processManager) {
+            return;
+        }
+        const modBaseName = vscode.workspace.workspaceFolders?.[0]?.name || 'Minecraft';
+        const seenLiveIds = new Set<string>();
+        for (const device of this.devices) {
+            const sessionId = `netherlink-${device.id}`;
+            if (device.online && isNlkGamePhaseLive(device.game?.phase)) {
+                seenLiveIds.add(sessionId);
+                this.activeExternalSessions.add(sessionId);
+                let assignedLabel = this.sessionLabelsByDevice.get(device.id);
+                if (!assignedLabel) {
+                    assignedLabel = this.processManager.allocateIndexedLabel(modBaseName);
+                    this.sessionLabelsByDevice.set(device.id, assignedLabel);
+                }
+                this.processManager.ensureExternalSession(
+                    sessionId,
+                    assignedLabel,
+                    () => {
+                        void this.stopGame(device.id).catch(err => {
+                            vscode.window.showErrorMessage(String(err instanceof Error ? err.message : err));
+                        });
+                    }
+                );
+            } else if (this.activeExternalSessions.has(sessionId)) {
+                this.activeExternalSessions.delete(sessionId);
+                this.sessionLabelsByDevice.delete(device.id);
+                this.logCursors.delete(device.id);
+                this.cachedRotations.delete(device.id);
+                this.processManager.markExternalSessionExited(sessionId, 0);
+            }
+        }
+
+        for (const oldId of [...this.activeExternalSessions]) {
+            if (!seenLiveIds.has(oldId)) {
+                this.activeExternalSessions.delete(oldId);
+                const devId = oldId.startsWith('netherlink-') ? oldId.slice('netherlink-'.length) : '';
+                if (devId) {
+                    this.sessionLabelsByDevice.delete(devId);
+                }
+                this.processManager.markExternalSessionExited(oldId, 0);
+            }
+        }
+    }
+
+    private appendNoticeToLog(
+        message: string,
+        level: 'system' | 'warn' | 'error' = 'system',
+        deviceIdOverride?: string,
+        prefix: '[MCDK] [Game]' | '[MCDK]' | '[HotReload]' = '[MCDK] [Game]'
+    ): void {
+        if (!this.processManager || !message.trim()) {
+            return;
+        }
+        const targetId = this.resolveEffectiveDeviceId(deviceIdOverride);
+        const sessionId = targetId
+            ? `netherlink-${targetId}`
+            : [...this.activeExternalSessions][0];
+        if (!sessionId) {
+            return;
+        }
+        const now = new Date();
+        const pad = (n: number) => String(n).padStart(2, '0');
+        const time = `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+        const formattedPrefix = level === 'error'
+            ? `${prefix === '[HotReload]' ? '[HotReload]' : '[MCDK]'} [ERROR]`
+            : level === 'warn'
+                ? `${prefix === '[HotReload]' ? '[HotReload]' : '[MCDK]'} [WARN]`
+                : prefix;
+        this.processManager.appendExternalParsedLogs(sessionId, [
+            {
+                time,
+                level,
+                text: `${formattedPrefix} ${message}`,
+            },
+        ]);
+    }
+
+    private async pollActiveDeviceLogs(): Promise<void> {
+        if (this.disposed || this.logPollInFlight || !this.processManager) {
+            return;
+        }
+        const liveDevices = this.devices.filter(d => d.online && isNlkGamePhaseLive(d.game?.phase));
+        if (liveDevices.length === 0) {
+            return;
+        }
+        this.logPollInFlight = true;
+        try {
+            const logFilter = getGlobalSettings().logFilter;
+            for (const device of liveDevices) {
+                const cursor = this.logCursors.get(device.id);
+                const args = ['logs', '-d', device.id, '--mode', 'inline', '--limit', cursor !== undefined ? '300' : '150'];
+                if (cursor !== undefined) {
+                    args.push('--since', String(cursor));
+                }
+                const res = await this.runNlk<NlkLogsPayload>(args, { timeoutMs: 8000 });
+                if (!res.envelope?.ok || !res.envelope.data) {
+                    continue;
+                }
+                const payload = res.envelope.data;
+                if (typeof payload.next === 'number') {
+                    this.logCursors.set(device.id, payload.next);
+                }
+                if (Array.isArray(payload.lines) && payload.lines.length > 0) {
+                    const converted = payload.lines.map((item, idx) => convertNlkLogRecord(item, idx + 1));
+                    const annotated = annotateBatchWithLogFilter(converted, logFilter);
+                    this.processManager.appendExternalParsedLogs(`netherlink-${device.id}`, annotated);
+                }
+            }
+        } finally {
+            this.logPollInFlight = false;
+        }
+    }
+
+    private handleDocumentSaved(doc: vscode.TextDocument): void {
+        if (!this.autoSyncOnSave || this.disposed) {
+            return;
+        }
+        const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
+        if (!workspaceFolder || doc.uri.scheme !== 'file') {
+            return;
+        }
+        const rel = path.relative(workspaceFolder.uri.fsPath, doc.uri.fsPath);
+        if (rel.startsWith('..') || path.isAbsolute(rel) || rel.startsWith('.mcdev') || rel.startsWith('.git')) {
+            return;
+        }
+        const target = pickTargetDevice(this.devices, this.selectedDeviceId);
+        if (!target || !target.online) {
+            return;
+        }
+
+        if (this.saveSyncDebounceTimer) {
+            clearTimeout(this.saveSyncDebounceTimer);
+        }
+        this.saveSyncDebounceTimer = setTimeout(() => {
+            this.saveSyncDebounceTimer = undefined;
+            if (this.busyAction) {
+                return;
+            }
+            void this.syncMods('auto').catch(err => {
+                const msg = err instanceof Error ? err.message : String(err);
+                this.appendNoticeToLog(msg, 'error');
+                this.emitState();
+            });
+        }, 500);
+    }
+
+    private ensurePersistentDaemonIfNeeded(): void {
+        if (this.daemonRunning || (this.persistentDaemonProcess && !this.persistentDaemonProcess.killed)) {
+            return;
+        }
+        const nlkPath = this.resolveNlkPath();
+        if (!fs.existsSync(nlkPath)) {
+            return;
+        }
+        try {
+            const child = cp.spawn(nlkPath, ['daemon', 'run'], {
+                detached: true,
+                windowsHide: true,
+                stdio: 'ignore',
+            });
+            child.unref();
+            this.persistentDaemonProcess = child;
+        } catch {
+            // 由后续 nlk 命令本身处理
+        }
+    }
+
+    private spawnBackgroundWaitPair(viaUsb: boolean): void {
+        if (this.waitPairProcess && !this.waitPairProcess.killed) {
+            this.waitPairProcess.kill();
+        }
+        const nlkPath = this.resolveNlkPath();
+        const args = viaUsb
+            ? ['pair', '--no-window', '--usb', '--wait', '--timeout', '300']
+            : ['pair', '--no-window', '--wait', '--timeout', '300'];
+        const child = cp.spawn(nlkPath, args, {
+            windowsHide: true,
+            stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        this.waitPairProcess = child;
+        child.once('close', () => {
+            if (this.waitPairProcess === child) {
+                this.waitPairProcess = undefined;
+            }
+            void this.refreshStatus(false);
+        });
+    }
+
+    private async listOnlineAdbSerials(): Promise<string[]> {
+        const adbPath = this.findAdbExecutable();
+        if (!adbPath) {
+            return [];
+        }
+        try {
+            const devicesOut = await this.execBinary(adbPath, ['devices'], 10_000);
+            return devicesOut.stdout
+                .split(/\r?\n/)
+                .map(l => l.trim())
+                .filter(l => l && !l.startsWith('List of devices') && !l.startsWith('*'))
+                .map(l => l.split(/\s+/))
+                .filter(parts => parts.length >= 2 && parts[1] === 'device')
+                .map(parts => parts[0]);
+        } catch {
+            return [];
+        }
+    }
+
+    private resolveEffectiveDeviceId(deviceIdOverride?: string): string | undefined {
+        if (deviceIdOverride) {
+            return deviceIdOverride;
+        }
+        return pickTargetDevice(this.devices, this.selectedDeviceId)?.id;
+    }
+
+    private findAdbExecutable(): string | undefined {
+        if (this.usbStatus?.adb && fs.existsSync(this.usbStatus.adb)) {
+            return this.usbStatus.adb;
+        }
+        const exeName = process.platform === 'win32' ? 'adb.exe' : 'adb';
+        if (process.env.NLK_ADB && fs.existsSync(process.env.NLK_ADB)) {
+            return process.env.NLK_ADB;
+        }
+        for (const key of ['ANDROID_HOME', 'ANDROID_SDK_ROOT']) {
+            const sdk = process.env[key];
+            if (sdk) {
+                const candidate = path.join(sdk, 'platform-tools', exeName);
+                if (fs.existsSync(candidate)) {
+                    return candidate;
+                }
+            }
+        }
+        if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
+            const localCandidate = path.join(process.env.LOCALAPPDATA, 'Android', 'Sdk', 'platform-tools', exeName);
+            if (fs.existsSync(localCandidate)) {
+                return localCandidate;
+            }
+        }
+        const pathEnv = process.env.PATH || '';
+        for (const dir of pathEnv.split(path.delimiter)) {
+            const trimmed = dir.trim().replace(/^"|"$/g, '');
+            if (trimmed) {
+                const candidate = path.join(trimmed, exeName);
+                if (fs.existsSync(candidate)) {
+                    return candidate;
+                }
+            }
+        }
+        return undefined;
+    }
+
+    private requireWorkspacePath(): string {
+        const folder = vscode.workspace.workspaceFolders?.[0];
+        if (!folder) {
+            throw new Error(this.isZh ? '请先打开模组工作区文件夹' : 'Open a workspace folder first');
+        }
+        return folder.uri.fsPath;
+    }
+
+    private async runExclusive<T>(actionName: string, task: () => Promise<T>): Promise<T> {
+        if (this.busyAction) {
+            throw new Error(
+                this.isZh
+                    ? `正在执行任务 (${this.busyAction})，请稍候...`
+                    : `Another NetherLink task (${this.busyAction}) is currently running`
+            );
+        }
+        this.busyAction = actionName;
+        this.emitState();
+        try {
+            return await task();
+        } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            this.appendNoticeToLog(msg, 'error');
+            throw err;
+        } finally {
+            this.busyAction = null;
+            this.emitState();
+        }
+    }
+
+    private async runNlk<T = Record<string, unknown>>(
+        args: readonly string[],
+        options: RunNlkOptions = {}
+    ): Promise<RunNlkRawResult<T>> {
+        const nlkPath = this.resolveNlkPath();
+        if (!fs.existsSync(nlkPath)) {
+            throw new Error(`找不到 nlk.exe: ${nlkPath}`);
+        }
+        const finalArgs = [...args, '--json'];
+        if (options.deviceIdOverride) {
+            finalArgs.push('-d', options.deviceIdOverride);
+        } else if (options.includeDeviceSelector) {
+            const target = pickTargetDevice(this.devices, this.selectedDeviceId);
+            if (target && (this.devices.length > 1 || this.selectedDeviceId)) {
+                finalArgs.push('-d', target.id);
+            }
+        }
+        const raw = await this.execBinary(nlkPath, finalArgs, options.timeoutMs ?? 30_000, options.cwd, options.stdinText);
+        return {
+            ...raw,
+            envelope: parseNlkJsonOutput<T>(raw.stdout),
+        };
+    }
+
+    private execBinary(
+        executable: string,
+        args: readonly string[],
+        timeoutMs: number,
+        cwd?: string,
+        stdinText?: string
+    ): Promise<{ exitCode: number | null; stdout: string; stderr: string }> {
+        return new Promise((resolve, reject) => {
+            const child = cp.spawn(executable, [...args], {
+                cwd,
+                windowsHide: true,
+                env: {
+                    ...process.env,
+                    NLK_JSON: '1',
+                },
+                stdio: [stdinText !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+            });
+
+            let stdout = '';
+            let stderr = '';
+            let settled = false;
+
+            const timer = setTimeout(() => {
+                if (settled) {
+                    return;
+                }
+                settled = true;
+                child.kill();
+                reject(new Error(`Command timed out after ${Math.round(timeoutMs / 1000)}s: ${path.basename(executable)} ${args.join(' ')}`));
+            }, timeoutMs);
+            timer.unref?.();
+
+            child.stdout?.on('data', (chunk: Buffer) => {
+                stdout += chunk.toString('utf8');
+            });
+            child.stderr?.on('data', (chunk: Buffer) => {
+                if (stderr.length < 65536) {
+                    stderr += chunk.toString('utf8');
+                }
+            });
+
+            child.once('error', err => {
+                if (settled) {
+                    return;
+                }
+                settled = true;
+                clearTimeout(timer);
+                reject(err);
+            });
+
+            child.once('close', code => {
+                if (settled) {
+                    return;
+                }
+                settled = true;
+                clearTimeout(timer);
+                resolve({ exitCode: code, stdout, stderr });
+            });
+
+            if (stdinText !== undefined && child.stdin) {
+                child.stdin.end(stdinText, 'utf8');
+            }
+        });
+    }
+
+    private emitState(): void {
+        if (!this.disposed) {
+            this.stateEmitter.fire(this.getSnapshot());
+        }
+    }
+}

@@ -1,0 +1,494 @@
+export interface ModDir {
+  path: string;
+  hot_reload: boolean;
+  enabled: boolean;
+}
+
+export interface McdevGameRules {
+  bonus_chest?: boolean;
+  start_with_map?: boolean;
+  do_fire_tick?: boolean;
+  do_tile_drops?: boolean;
+  do_entity_drops?: boolean;
+  tnt_explodes?: boolean;
+  tnt_explosion_drop_decay?: boolean;
+  respawn_blocks_explode?: boolean;
+  do_mob_spawning?: boolean;
+  do_mob_loot?: boolean;
+  mob_griefing?: boolean;
+  do_insomnia?: boolean;
+  projectiles_can_break_blocks?: boolean;
+  pvp?: boolean;
+  natural_regeneration?: boolean;
+  do_immediate_respawn?: boolean;
+  fall_damage?: boolean;
+  fire_damage?: boolean;
+  drowning_damage?: boolean;
+  freeze_damage?: boolean;
+  recipes_unlock?: boolean;
+  do_limited_crafting?: boolean;
+  show_coordinates?: boolean;
+  show_days_played?: boolean;
+  show_death_messages?: boolean;
+  show_recipe_messages?: boolean;
+  show_tags?: boolean;
+  show_border_effect?: boolean;
+  locator_bar?: boolean;
+  command_blocks_enabled?: boolean;
+  command_block_output?: boolean;
+  send_command_feedback?: boolean;
+  random_tick_speed?: number;
+  spawn_radius?: number;
+  players_sleeping_percentage?: number;
+  max_command_chain_length?: number;
+  function_command_limit?: number;
+}
+
+export interface McdevData {
+  game_executable_path?: string;
+  log_protocol?: 0 | 1;
+  world_name?: string;
+  world_folder_name?: string;
+  world_seed?: number | null;
+  world_type?: number;
+  game_mode?: number;
+  reset_world?: boolean;
+  auto_join_game?: boolean;
+  include_debug_mod?: boolean;
+  enable_cheats?: boolean;
+  keep_inventory?: boolean;
+  auto_hot_reload_mods?: boolean;
+  auto_hot_reload_ui?: boolean;
+  auto_hot_reload_shaders?: boolean;
+  auto_hot_reload_materials?: boolean;
+  auto_hot_reload_particles?: boolean;
+  do_daylight_cycle?: boolean;
+  do_weather_cycle?: boolean;
+  game_rules?: McdevGameRules;
+  user_name?: string;
+  skin_info?: {
+    slim: boolean;
+    skin: string;
+  };
+  included_mod_dirs?: (string | ModDir)[];
+  window_style?: {
+    always_on_top?: boolean;
+    hide_title_bar?: boolean;
+    hide_taskbar_icon?: boolean;
+    title_bar_color?: number[] | null;
+    fixed_size?: number[] | null;
+    fixed_position?: number[] | null;
+    lock_corner?: number | null;
+    opacity?: number | null;
+  };
+  debug_options?: McdevDebugKeybindings;
+  mcp_server_config?: {
+    enabled?: boolean;
+    server_ip?: string;
+    server_port?: number;
+  };
+  mcdev_tools?: {
+    game_debugger?: {
+      enabled?: boolean;
+      close_log_on_exit?: boolean;
+      [key: string]: unknown;
+    };
+    [key: string]: unknown;
+  };
+  experiment_options?: {
+    data_driven_biomes?: boolean;
+    upcoming_creator_features?: boolean;
+    experimental_creator_cameras?: boolean;
+    gametest?: boolean;
+    deferred_technical_preview?: boolean;
+  };
+}
+
+export interface McdevDebugKeybindings {
+  reload_key?: string;
+  reload_world_key?: string;
+  reload_addon_key?: string;
+  reload_shaders_key?: string;
+  reload_cross_platform_key?: string;
+  reload_key_global?: boolean;
+}
+
+export type InlineLogLevel = 'info' | 'debug' | 'success' | 'warn' | 'error' | 'system';
+
+export interface InlineLogLine {
+  seq: number;
+  time: string;
+  level: InlineLogLevel;
+  text: string;
+  filtered?: boolean;
+}
+
+export interface ManagedRuntimeSession {
+  id: string;
+  label: string;
+  mcdkPid: number;
+  state: 'running' | 'exited';
+  exitCode: number | null;
+  startedAt: number;
+  docked: boolean;
+  isDebug: boolean;
+  lineCount: number;
+}
+
+export interface HostBridgeMethodDescriptor {
+  name: string;
+  modes: string[];
+  gameAvailability: string;
+}
+
+export interface HostBridgeSessionSummary {
+  id: string;
+  registrationId: string;
+  connected: boolean;
+  state: 'starting' | 'process_started' | 'game_ready' | 'game_unavailable' | 'exiting' | 'exited';
+  stateSequence: number;
+  connectionGeneration: number;
+  startedAt?: string;
+  mcdkPid?: number;
+  minecraftPid?: number;
+  projectRoot: string;
+  worldName?: string;
+  worldFolderName?: string;
+  gameIpcConnected: boolean;
+  debugCapabilityEnabled: boolean;
+  methods?: HostBridgeMethodDescriptor[];
+}
+
+export interface HostBridgeSnapshot {
+  status: 'idle' | 'listening' | 'error';
+  port?: number;
+  error?: string;
+  sessions: HostBridgeSessionSummary[];
+}
+
+export type PythonProfilerTarget = 'client' | 'server' | 'all';
+export type PythonProfilerClock = 'CPU' | 'WALL';
+
+export interface PythonProfilerFunction {
+  id: number;
+  target: Exclude<PythonProfilerTarget, 'all'>;
+  module: string;
+  line: number;
+  name: string;
+  calls: number;
+  actualCalls: number;
+  selfTime: number;
+  totalTime: number;
+  contextId: number;
+  contextName: string;
+}
+
+export interface PythonProfilerCall {
+  callerId: number;
+  calleeId: number;
+  calls: number;
+  selfTime: number;
+  totalTime: number;
+}
+
+export interface PythonProfilerResult {
+  clock: PythonProfilerClock;
+  elapsedSeconds: number;
+  totalFunctions: number;
+  truncated: boolean;
+  functions: PythonProfilerFunction[];
+  calls: PythonProfilerCall[];
+}
+
+export interface PythonProfilerCompletedState {
+  target: PythonProfilerTarget;
+  clock: PythonProfilerClock;
+  capturedAt: string;
+  result: PythonProfilerResult;
+  report?: {
+    markdownPath: string;
+    svgPath: string;
+  };
+  reportError?: string;
+}
+
+export interface PythonProfilerTargetState {
+  target: PythonProfilerTarget;
+  status: 'idle' | 'running' | 'collecting';
+  clock: PythonProfilerClock;
+  durationSeconds?: number;
+  startedAt?: string;
+  completed?: PythonProfilerCompletedState;
+}
+
+export interface PythonMemoryFrame {
+  file: string;
+  line: number;
+}
+
+export interface PythonMemoryAllocation {
+  id: number;
+  sizeDiff: number;
+  countDiff: number;
+  currentSize: number;
+  currentCount: number;
+  traceback: PythonMemoryFrame[];
+}
+
+export interface PythonMemoryResult {
+  elapsedSeconds: number;
+  tracebackDepth: number;
+  netSizeDiff: number;
+  netCountDiff: number;
+  currentSize: number;
+  currentCount: number;
+  totalAllocations: number;
+  truncated: boolean;
+  allocations: PythonMemoryAllocation[];
+}
+
+export interface PythonMemoryCompletedState {
+  capturedAt: string;
+  result: PythonMemoryResult;
+  report?: {
+    markdownPath: string;
+    svgPath: string;
+  };
+  reportError?: string;
+}
+
+export interface PythonMemoryState {
+  status: 'idle' | 'running' | 'collecting';
+  tracebackDepth: number;
+  startedAt?: string;
+  completed?: PythonMemoryCompletedState;
+}
+
+export interface NativeProfilerEndpoint {
+  pid: number;
+  port: number;
+}
+
+export interface NativeProfilerZoneMetrics {
+  id: number;
+  name: string;
+  sourceFile: string;
+  sourceLine: number;
+  calls: number;
+  totalNanoseconds: number;
+  selfNanoseconds: number;
+  meanNanoseconds: number;
+  maximumNanoseconds: number;
+}
+
+export interface NativeProfilerZone extends NativeProfilerZoneMetrics {
+  threadId: string;
+  threadName: string;
+}
+
+export interface NativeProfilerCallNode extends NativeProfilerZoneMetrics {
+  children: NativeProfilerCallNode[];
+}
+
+export interface NativeProfilerThread {
+  id: string;
+  name: string;
+  calls: number;
+  totalNanoseconds: number;
+  roots: NativeProfilerCallNode[];
+}
+
+export interface NativeProfilerResult {
+  capturedSeconds: number;
+  totalZones: number;
+  truncated: boolean;
+  callTreeTruncated: boolean;
+  zones: NativeProfilerZone[];
+  threads: NativeProfilerThread[];
+}
+
+export interface NativeProfilerCompletedState {
+  pid: number;
+  port: number;
+  capturedAt: string;
+  result: NativeProfilerResult;
+  report?: {
+    tracePath: string;
+    markdownPath: string;
+    svgPath: string;
+  };
+  reportError?: string;
+}
+
+export interface NativeProfilerState {
+  endpoint?: NativeProfilerEndpoint;
+  status: 'idle' | 'capturing' | 'analyzing';
+  maximumSeconds?: number;
+  startedAt?: string;
+  completed?: NativeProfilerCompletedState;
+}
+
+export type DebugFunctionTarget = 'client' | 'server';
+export type DebugFunctionParameterKind = 'value' | 'varargs' | 'kwargs';
+export type DebugFunctionArgumentMode = 'fixed' | 'optional' | 'required';
+
+export interface DebugFunctionParameter {
+  name: string;
+  kind: DebugFunctionParameterKind;
+  required: boolean;
+  defaultValue?: string;
+}
+
+export interface DebugFunctionArgumentConfig {
+  mode: DebugFunctionArgumentMode;
+  value: string;
+}
+
+export interface DiscoveredDebugFunction {
+  key: string;
+  modulePath: string;
+  functionName: string;
+  relativeFilePath: string;
+  line: number;
+  parameters: DebugFunctionParameter[];
+}
+
+export interface SavedDebugFunction extends DiscoveredDebugFunction {
+  id: string;
+  label: string;
+  target: DebugFunctionTarget;
+  argumentConfigs: Record<string, DebugFunctionArgumentConfig>;
+}
+
+export interface NlkDeviceGameSummary {
+  phase: string;
+  session?: string | null;
+  world_id?: string | null;
+  world_name?: string | null;
+  world_epoch?: number;
+}
+
+export interface NlkDeviceSummary {
+  id: string;
+  name: string;
+  online: boolean;
+  paired: boolean;
+  agent_version?: string;
+  remote?: string;
+  rtt_ms?: number | null;
+  route?: 'usb' | 'lan' | string | null;
+  game?: NlkDeviceGameSummary;
+}
+
+export interface NlkUsbDeviceItem {
+  serial: string;
+  state: string;
+  reverse: boolean;
+  error?: string;
+}
+
+export interface NlkUsbStatus {
+  enabled: boolean;
+  running: boolean;
+  adb: string | null;
+  devices: NlkUsbDeviceItem[];
+  last_error: string | null;
+}
+
+export interface NetherLinkPairingOffer {
+  open: boolean;
+  code?: string;
+  uri?: string;
+  qrRows?: string[];
+  address?: string;
+  addresses?: string[];
+  pcName?: string;
+  expiresInSec?: number;
+  viaUsb?: boolean;
+  userSteps?: string[];
+}
+
+export interface NetherLinkStateSnapshot {
+  available: boolean;
+  nlkPath: string;
+  version?: string;
+  apkAvailable: boolean;
+  apkPath: string;
+  daemonRunning: boolean;
+  listenEndpoint?: string;
+  devices: NlkDeviceSummary[];
+  selectedDeviceId: string;
+  usb: NlkUsbStatus | null;
+  usbAutoTunnel: boolean;
+  autoSyncOnSave: boolean;
+  autoRefreshMs: number;
+  deviceRefreshMs: Record<string, number>;
+  pairing: NetherLinkPairingOffer | null;
+  busyAction: string | null;
+  lastSyncSummary?: string;
+  lastMessage?: string;
+  lastError?: string;
+}
+
+export interface NetherLinkSimulatorFrame {
+  imageDataUrl: string;
+  width: number;
+  height: number;
+  fullWidth: number;
+  fullHeight: number;
+  capturedAt: number;
+  captureElapsedMs?: number;
+}
+
+export interface NlkObservation {
+  world?: string | null;
+  screen?: string | null;
+  stack?: string[];
+  canvas?: [number, number];
+  pixels?: [number, number];
+  player?: {
+    id?: string;
+    position?: [number, number, number] | null;
+    rotation?: [number, number] | null;
+    health?: number | null;
+    dimension?: number | null;
+    mode?: number | null;
+  };
+  input?: string[];
+}
+
+export interface NlkUiControl {
+  path: string;
+  type: string;
+  depth: number;
+  text?: string;
+  checked?: boolean | null;
+  box?: [number, number, number, number];
+  center?: [number, number];
+}
+
+export interface NlkUiQueryResult {
+  screen: string;
+  canvas: [number, number];
+  count: number;
+  controls: NlkUiControl[];
+  next?: number | null;
+  truncated?: boolean;
+}
+
+export interface NlkExecResult {
+  side: 'client' | 'server';
+  ok: boolean;
+  value: unknown;
+  repr: string;
+  type: string;
+  stdout: string;
+  stderr: string;
+  output_truncated?: boolean;
+  exception: {
+    type: string;
+    message: string;
+    traceback: string;
+  } | null;
+  duration_ms?: number;
+}

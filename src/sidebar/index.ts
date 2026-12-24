@@ -1,0 +1,1 @@
+export { McDevToolsSidebarProvider } from './provider';

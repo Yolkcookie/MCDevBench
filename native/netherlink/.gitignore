@@ -1,0 +1,30 @@
+/build/
+/install/
+/out/
+/.vs/
+/.vscode/
+/.cache/
+/.netherlink/
+compile_commands.json
+*.user
+# Android
+/android/**/build/
+/android/.gradle/
+/android/**/.cxx/
+/android/local.properties
+# 发布签名：密钥与密码只在维护者本机
+/android/keystore.properties
+*.jks
+*.keystore
+# 发布包
+/dist/
+# 本机专用资料：dev 版 APK、解包结果等，体积大且有版权，绝不入库
+/local/
+*.apk
+# spike 抓包输出
+/tools/spike/**/captures/
+safaia-capture-*.jsonl
+
+# Python 缓存
+__pycache__/
+*.pyc
