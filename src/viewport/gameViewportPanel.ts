@@ -67,6 +67,7 @@ export class GameViewportPanel implements vscode.Disposable {
     private readonly tabModeEmitter = new vscode.EventEmitter<boolean>();
     private readonly activeSessionEmitter = new vscode.EventEmitter<string>();
     private readonly stoppingSessionIds = new Set<string>();
+    private readonly streamingActiveDevices = new Set<string>();
     private readonly zeroWidthMarker = createZeroWidthMarker();
     private activeSessionId?: string;
     private lastMetrics?: WebviewViewportMetrics;
@@ -95,8 +96,6 @@ export class GameViewportPanel implements vscode.Disposable {
                     this.show(true);
                     void this.syncAllGameDockModes();
                     this.postSessionsState();
-                    const devId = extractNetherLinkDeviceId(session.id);
-                    void this.captureAndPostNetherLinkFrame(devId);
                     return;
                 }
                 const otherRunning = this.processManager
@@ -161,9 +160,15 @@ export class GameViewportPanel implements vscode.Disposable {
                         void this.syncAllGameDockModes();
                         this.postSessionsState();
                     }
-                    void this.captureAndPostNetherLinkFrame(
-                        deviceId ?? extractNetherLinkDeviceId(this.activeSessionId)
-                    );
+                    const targetDevId = deviceId ?? extractNetherLinkDeviceId(this.activeSessionId);
+                    if (this.isDeviceStreaming(targetDevId) && this.panel) {
+                        void this.panel.webview.postMessage({
+                            type: 'netherlinkForceKeyframe',
+                            deviceId: targetDevId,
+                        });
+                    } else {
+                        void this.captureAndPostNetherLinkFrame(targetDevId);
+                    }
                 })
             );
         }
@@ -258,7 +263,7 @@ export class GameViewportPanel implements vscode.Disposable {
         void this.syncAllGameDockModes();
         this.postSessionsState();
         const nlkDevId = extractNetherLinkDeviceId(this.activeSessionId);
-        if (nlkDevId) {
+        if (nlkDevId && !this.isDeviceStreaming(nlkDevId)) {
             void this.captureAndPostNetherLinkFrame(nlkDevId);
         }
     }
@@ -336,7 +341,7 @@ export class GameViewportPanel implements vscode.Disposable {
             void this.syncAllGameDockModes();
             this.postSessionsState();
             const nlkDevId = extractNetherLinkDeviceId(sessionId);
-            if (nlkDevId) {
+            if (nlkDevId && !this.isDeviceStreaming(nlkDevId)) {
                 void this.captureAndPostNetherLinkFrame(nlkDevId);
             }
         }
@@ -387,6 +392,7 @@ export class GameViewportPanel implements vscode.Disposable {
         const intent = this.disposeIntent;
         this.disposeIntent = 'closeGames';
         this.pendingKeyControl = undefined;
+        this.streamingActiveDevices.clear();
         this.netherLinkManager?.setPollingActive('game-viewport', false);
 
         for (const d of this.panelDisposables.splice(0)) {
@@ -450,6 +456,13 @@ export class GameViewportPanel implements vscode.Disposable {
         return extractNetherLinkDeviceId(this.activeSessionId);
     }
 
+    private isDeviceStreaming(deviceId?: string): boolean {
+        if (!deviceId) {
+            return this.streamingActiveDevices.size > 0;
+        }
+        return this.streamingActiveDevices.has(deviceId);
+    }
+
     private async handleWebviewMessage(msg: any): Promise<void> {
         if (!msg || typeof msg.type !== 'string') {
             return;
@@ -465,11 +478,38 @@ export class GameViewportPanel implements vscode.Disposable {
                         type: 'netherlinkState',
                         snapshot: this.netherLinkManager.getSnapshot(),
                     });
+                    const endpoint = await this.netherLinkManager.getStreamEndpoint().catch(() => null);
+                    if (endpoint && this.panel) {
+                        void this.panel.webview.postMessage({
+                            type: 'netherlinkStreamEndpoint',
+                            endpoint,
+                        });
+                    }
                 }
                 await this.syncAllGameDockModes();
-                const nlkDevId = extractNetherLinkDeviceId(this.activeSessionId);
-                if (nlkDevId) {
-                    await this.captureAndPostNetherLinkFrame(nlkDevId);
+                break;
+            }
+            case 'netherlinkStreamStatus': {
+                const devId = this.resolveCurrentNlkDeviceId(msg.deviceId);
+                if (devId) {
+                    if (msg.active) {
+                        this.streamingActiveDevices.add(devId);
+                    } else {
+                        this.streamingActiveDevices.delete(devId);
+                        if (msg.fallbackCapture) {
+                            await this.captureAndPostNetherLinkFrame(devId);
+                        }
+                    }
+                }
+                break;
+            }
+            case 'netherlinkInstallApk': {
+                if (this.netherLinkManager) {
+                    try {
+                        await this.netherLinkManager.installOrExportApk();
+                    } catch (err) {
+                        this.postNetherLinkError(err);
+                    }
                 }
                 break;
             }
@@ -488,7 +528,9 @@ export class GameViewportPanel implements vscode.Disposable {
                     } else if (msg.kind === 'world') {
                         await this.netherLinkManager.reloadGame('world', deviceId);
                     }
-                    await this.delayAndCapture(deviceId, 220);
+                    if (!this.isDeviceStreaming(deviceId)) {
+                        await this.delayAndCapture(deviceId, 220);
+                    }
                 } catch (err) {
                     this.postNetherLinkError(err);
                 }
@@ -529,7 +571,9 @@ export class GameViewportPanel implements vscode.Disposable {
                 const holdMs = typeof msg.holdMs === 'number' ? msg.holdMs : undefined;
                 try {
                     await this.netherLinkManager.sendTouchTap(msg.x, msg.y, holdMs, deviceId);
-                    await this.delayAndCapture(deviceId, 150);
+                    if (!this.isDeviceStreaming(deviceId)) {
+                        await this.delayAndCapture(deviceId, 150);
+                    }
                 } catch (err) {
                     this.postNetherLinkError(err);
                 }
@@ -549,7 +593,9 @@ export class GameViewportPanel implements vscode.Disposable {
                 const durationMs = typeof msg.durationMs === 'number' ? msg.durationMs : 300;
                 try {
                     await this.netherLinkManager.sendTouchSwipe(msg.x1, msg.y1, msg.x2, msg.y2, durationMs, deviceId);
-                    await this.delayAndCapture(deviceId, 160);
+                    if (!this.isDeviceStreaming(deviceId)) {
+                        await this.delayAndCapture(deviceId, 160);
+                    }
                 } catch (err) {
                     this.postNetherLinkError(err);
                 }
@@ -572,6 +618,8 @@ export class GameViewportPanel implements vscode.Disposable {
             }
             case 'netherlinkKeyRelease': {
                 this.pendingKeyControl = undefined;
+                const deviceId = this.resolveCurrentNlkDeviceId(msg.deviceId);
+                void this.netherLinkManager?.cancelActiveInput(deviceId);
                 break;
             }
             case 'netherlinkQueryUi': {
@@ -605,7 +653,9 @@ export class GameViewportPanel implements vscode.Disposable {
                         screen: typeof msg.screen === 'string' ? msg.screen : undefined,
                         deviceId,
                     });
-                    await this.delayAndCapture(deviceId, 180);
+                    if (!this.isDeviceStreaming(deviceId)) {
+                        await this.delayAndCapture(deviceId, 180);
+                    }
                     const uiResult = await this.netherLinkManager
                         .queryUiTree({ all: Boolean(msg.all), deviceId })
                         .catch(() => null);
@@ -659,7 +709,9 @@ export class GameViewportPanel implements vscode.Disposable {
                 current = undefined;
                 try {
                     await this.executeSingleKeyControl(task);
-                    void this.captureAndPostNetherLinkFrame(task.deviceId);
+                    if (!this.isDeviceStreaming(task.deviceId)) {
+                        void this.captureAndPostNetherLinkFrame(task.deviceId);
+                    }
                 } catch (err) {
                     const text = err instanceof Error ? err.message : String(err);
                     if (!isBenignKeyControlError(text)) {
@@ -886,7 +938,7 @@ export class GameViewportPanel implements vscode.Disposable {
 <html lang="${lang}">
 <head>
 <meta charset="utf-8" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}'; style-src ${webview.cspSource} 'unsafe-inline'; font-src ${webview.cspSource}; img-src ${webview.cspSource} data:;">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}'; style-src ${webview.cspSource} 'unsafe-inline'; font-src ${webview.cspSource}; img-src ${webview.cspSource} data: blob:; connect-src ws://127.0.0.1:*;">
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Minecraft 游戏视口</title>
 <link href="${codiconsUri}" rel="stylesheet" />

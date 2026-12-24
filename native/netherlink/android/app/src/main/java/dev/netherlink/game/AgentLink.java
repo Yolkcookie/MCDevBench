@@ -63,6 +63,16 @@ final class AgentLink implements ServiceConnection {
         public String gesture(String paramsJson) {
             return gestures.dispatch(activity, paramsJson);
         }
+
+        @Override
+        public String startStream(String paramsJson, android.os.ParcelFileDescriptor sink) {
+            return ScreenStreamer.start(activity, paramsJson, sink);
+        }
+
+        @Override
+        public String controlStream(String paramsJson) {
+            return ScreenStreamer.control(paramsJson);
+        }
     };
 
     private final Runnable agentLost = this::onAgentLost;
@@ -91,6 +101,7 @@ final class AgentLink implements ServiceConnection {
     }
 
     void unbind() {
+        ScreenStreamer.stopCurrent();
         gestures.cancel();
         main.removeCallbacks(agentLost);
         if (bound) {
@@ -152,6 +163,7 @@ final class AgentLink implements ServiceConnection {
 
     @Override
     public void onServiceDisconnected(ComponentName name) {
+        ScreenStreamer.stopCurrent();
         gestures.cancel();
         // agent 进程退出：绑定仍在，系统会重启它并再次回调 onServiceConnected
         agent = null;

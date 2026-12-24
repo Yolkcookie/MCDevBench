@@ -158,6 +158,53 @@
   border-color: var(--vscode-focusBorder);
 }
 
+.gv-codec-pill {
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: var(--vscode-testing-iconPassed, #73c991);
+  background: color-mix(in srgb, var(--vscode-testing-iconPassed, #73c991) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--vscode-testing-iconPassed, #73c991) 34%, transparent);
+  display: inline-flex;
+  align-items: center;
+}
+
+.gv-info-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  background-color: color-mix(in srgb, var(--vscode-textLink-foreground, #3794ff) 14%, var(--vscode-editor-background));
+  border-bottom: 1px solid color-mix(in srgb, var(--vscode-textLink-foreground, #3794ff) 32%, transparent);
+  color: var(--vscode-foreground);
+  font-size: 11.5px;
+}
+
+.gv-info-banner .gv-banner-action {
+  margin-left: auto;
+  padding: 2px 8px;
+  border-radius: 3px;
+  border: 1px solid var(--vscode-button-border, transparent);
+  background: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.gv-info-banner .gv-banner-action:hover {
+  background: var(--vscode-button-hoverBackground);
+}
+
+.gv-info-banner > button:last-child {
+  border: 0;
+  background: transparent;
+  color: var(--vscode-descriptionForeground);
+  cursor: pointer;
+}
+
 .gv-error-banner {
   display: flex;
   align-items: center;
@@ -208,11 +255,31 @@
   touch-action: none;
 }
 
-.gv-nlk-canvas img {
+.gv-nlk-canvas.is-live-stream {
+  width: 100%;
+  max-width: 100%;
+  max-height: 100%;
+}
+
+.gv-nlk-canvas img,
+.gv-stream-canvas {
   display: block;
   width: 100%;
   height: 100%;
   object-fit: contain;
+  pointer-events: none;
+}
+
+.gv-stream-connecting {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  background: rgba(13, 15, 18, 0.85);
+  color: var(--vscode-descriptionForeground);
+  font-size: 12px;
   pointer-events: none;
 }
 

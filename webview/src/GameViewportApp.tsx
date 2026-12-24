@@ -8,6 +8,10 @@ import {
   NlkUiControl,
   NlkUiQueryResult,
 } from './types';
+import {
+  NetherLinkStreamPlayer,
+  StreamRenderMetrics,
+} from './utils/netherlinkStreamPlayer';
 import { vscode } from './vscode';
 import './GameViewportApp.css';
 
@@ -73,6 +77,10 @@ export default function GameViewportApp() {
   const [nlkSnapshot, setNlkSnapshot] = useState<NetherLinkStateSnapshot | null>(null);
   const [framesByDevice, setFramesByDevice] = useState<Record<string, NetherLinkSimulatorFrame>>({});
   const [debugKeybindings, setDebugKeybindings] = useState<Record<string, unknown>>({});
+  const [streamEndpoint, setStreamEndpoint] = useState<{ wsUrl: string; token: string } | null>(null);
+  const [streamMetricsByDevice, setStreamMetricsByDevice] = useState<Record<string, StreamRenderMetrics>>({});
+  const [legacyFallbackByDevice, setLegacyFallbackByDevice] = useState<Record<string, string>>({});
+  const [dismissedApkBanner, setDismissedApkBanner] = useState(false);
 
   // 右侧可选调试抽屉（默认收起，保持和本地电脑运行视口一致的纯净全画面）
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -93,6 +101,8 @@ export default function GameViewportApp() {
 
   const anchorRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLDivElement>(null);
+  const streamCanvasRef = useRef<HTMLCanvasElement>(null);
+  const streamPlayerRef = useRef<NetherLinkStreamPlayer | null>(null);
   const rippleSeqRef = useRef(1);
   const lastKeyDispatchAtRef = useRef<Record<string, number>>({});
 
@@ -116,6 +126,9 @@ export default function GameViewportApp() {
 
   const isCrossPlatformTab = Boolean(activeNlkDeviceId);
   const activeFrame = activeNlkDeviceId ? framesByDevice[activeNlkDeviceId] ?? null : null;
+  const activeStreamMetrics = activeNlkDeviceId ? streamMetricsByDevice[activeNlkDeviceId] ?? null : null;
+  const legacyReason = activeNlkDeviceId ? legacyFallbackByDevice[activeNlkDeviceId] ?? '' : '';
+  const isLegacyStreamFallback = Boolean(legacyReason);
 
   const activeNlkDevice = useMemo(() => {
     if (!nlkSnapshot || !activeNlkDeviceId) {
@@ -137,6 +150,18 @@ export default function GameViewportApp() {
     rawRefreshMs !== undefined && [-1, 500, 1000, 1500].includes(rawRefreshMs) ? rawRefreshMs : -1;
   const lastCaptureElapsedMs = activeFrame?.captureElapsedMs ?? 300;
   const lastFrameAt = activeFrame?.capturedAt ?? 0;
+
+  const desiredStreamFps = useMemo(() => {
+    if (autoRefreshMs === 500) {
+      return 2;
+    }
+    if (autoRefreshMs === 1000 || autoRefreshMs === 1500) {
+      return 1;
+    }
+    return activeNlkDevice?.route === 'usb' ? 50 : 35;
+  }, [autoRefreshMs, activeNlkDevice?.route]);
+  const desiredStreamFpsRef = useRef(desiredStreamFps);
+  desiredStreamFpsRef.current = desiredStreamFps;
 
   const sendMetrics = useCallback(() => {
     const el = anchorRef.current;
@@ -203,6 +228,17 @@ export default function GameViewportApp() {
             setDebugKeybindings(msg.debugOptions as Record<string, unknown>);
           }
           break;
+        case 'netherlinkStreamEndpoint':
+          if (msg.endpoint && typeof msg.endpoint.wsUrl === 'string' && typeof msg.endpoint.token === 'string') {
+            setStreamEndpoint({
+              wsUrl: msg.endpoint.wsUrl,
+              token: msg.endpoint.token,
+            });
+          }
+          break;
+        case 'netherlinkForceKeyframe':
+          streamPlayerRef.current?.requestKeyframe();
+          break;
       }
     };
 
@@ -233,14 +269,77 @@ export default function GameViewportApp() {
     };
   }, [sendMetrics, drawerOpen, isCrossPlatformTab]);
 
-  // 按左侧 MCDK 面板设置的刷新档位（自动自适应 / 0.5s / 1.0s / 1.5s）更新跨端画面
+  // 建立 H.265 -> H.264 -> MJPEG 自适应实时画面流（仅在旧版 APK 不支持实时流时自动回退下方单帧轮询）
   useEffect(() => {
-    if (!isCrossPlatformTab || !inWorld) {
+    if (
+      !isCrossPlatformTab ||
+      !inWorld ||
+      !activeNlkDeviceId ||
+      !streamEndpoint ||
+      isLegacyStreamFallback
+    ) {
+      return;
+    }
+    const canvasEl = streamCanvasRef.current;
+    if (!canvasEl) {
+      return;
+    }
+
+    const devId = activeNlkDeviceId;
+    const player = new NetherLinkStreamPlayer(canvasEl, {
+      onMetrics: (metrics) => {
+        setStreamMetricsByDevice((prev) => ({ ...prev, [devId]: metrics }));
+      },
+      onLegacyFallbackRequired: (reason) => {
+        setLegacyFallbackByDevice((prev) => ({ ...prev, [devId]: reason || 'legacy' }));
+        vscode.postMessage({
+          type: 'netherlinkStreamStatus',
+          deviceId: devId,
+          active: false,
+          fallbackCapture: true,
+        });
+      },
+    });
+
+    streamPlayerRef.current = player;
+    vscode.postMessage({
+      type: 'netherlinkStreamStatus',
+      deviceId: devId,
+      active: true,
+    });
+    void player.connect({
+      wsBaseUrl: streamEndpoint.wsUrl,
+      token: streamEndpoint.token,
+      deviceId: devId,
+      fps: desiredStreamFpsRef.current,
+      maxEdge: 960,
+    });
+
+    return () => {
+      if (streamPlayerRef.current === player) {
+        streamPlayerRef.current = null;
+      }
+      player.dispose();
+      vscode.postMessage({
+        type: 'netherlinkStreamStatus',
+        deviceId: devId,
+        active: false,
+      });
+    };
+  }, [isCrossPlatformTab, inWorld, activeNlkDeviceId, streamEndpoint, isLegacyStreamFallback]);
+
+  // 左侧面板切换刷新档位时，动态热更新流帧率而不中断视频流
+  useEffect(() => {
+    streamPlayerRef.current?.updateTargetFps(desiredStreamFps);
+  }, [desiredStreamFps]);
+
+  // 旧版 APK 兼容保底：仅当实时流不可用（isLegacyStreamFallback）时启用单帧轮询
+  useEffect(() => {
+    if (!isCrossPlatformTab || !inWorld || !isLegacyStreamFallback) {
       return;
     }
 
     if (autoRefreshMs === -1) {
-      // “自动”档：根据上一帧实际抓取耗时动态衔接下一帧，同时设兜底心跳防止停滞
       const adaptiveDelay = lastFrameAt === 0
         ? 80
         : Math.max(200, Math.min(800, Math.round(lastCaptureElapsedMs * 0.55)));
@@ -269,7 +368,7 @@ export default function GameViewportApp() {
       });
     }, autoRefreshMs);
     return () => window.clearInterval(timer);
-  }, [isCrossPlatformTab, inWorld, autoRefreshMs, activeNlkDeviceId, lastFrameAt, lastCaptureElapsedMs]);
+  }, [isCrossPlatformTab, inWorld, isLegacyStreamFallback, autoRefreshMs, activeNlkDeviceId, lastFrameAt, lastCaptureElapsedMs]);
 
   // 跨端测试标签激活时：支持键盘直接控制（WASD 移动、空格跳跃、方向键转视角、E 背包、Esc/Backspace 返回）
   useEffect(() => {
@@ -327,7 +426,7 @@ export default function GameViewportApp() {
         case 'KeyS':
         case 'KeyD': {
           e.preventDefault();
-          if (e.repeat && shouldThrottle(e.code, 220)) {
+          if (e.repeat && shouldThrottle(e.code, 420)) {
             return;
           }
           const dirMap: Record<string, 'forward' | 'left' | 'back' | 'right'> = {
@@ -341,7 +440,7 @@ export default function GameViewportApp() {
             deviceId: activeNlkDeviceId,
             kind: 'move',
             direction: dirMap[e.code],
-            durationMs: 380,
+            durationMs: 1200,
           });
           break;
         }
@@ -424,7 +523,7 @@ export default function GameViewportApp() {
         e.code === 'ArrowRight'
       ) {
         delete lastKeyDispatchAtRef.current[e.code];
-        vscode.postMessage({ type: 'netherlinkKeyRelease' });
+        vscode.postMessage({ type: 'netherlinkKeyRelease', deviceId: activeNlkDeviceId });
       }
     };
 
@@ -614,6 +713,20 @@ export default function GameViewportApp() {
         <div className="gv-bar-right">
           {isCrossPlatformTab ? (
             <>
+              {!isLegacyStreamFallback && activeStreamMetrics && (
+                <span
+                  className="gv-codec-pill"
+                  title={`${activeStreamMetrics.codec.toUpperCase()}${
+                    activeStreamMetrics.encoder ? ` (${activeStreamMetrics.encoder})` : ''
+                  }${activeStreamMetrics.fps > 0 ? ` · ${activeStreamMetrics.fps} FPS` : ''}`}
+                >
+                  {activeStreamMetrics.codec === 'h265'
+                    ? 'H.265'
+                    : activeStreamMetrics.codec === 'h264'
+                      ? 'H.264'
+                      : 'MJPEG'}
+                </span>
+              )}
               <span className="gv-hint">
                 {isZh
                   ? '鼠标点击/长按/拖拽触控 · WASD 移动 · 方向键视角 · Space 跳跃 · E 背包 · Esc 返回'
@@ -633,6 +746,27 @@ export default function GameViewportApp() {
           )}
         </div>
       </div>
+
+      {isCrossPlatformTab && legacyReason === 'apk_upgrade_recommended' && !dismissedApkBanner && (
+        <div className="gv-info-banner">
+          <span className="codicon codicon-info" />
+          <span>
+            {isZh
+              ? '当前手机端 NetherLink 为旧版本，覆盖安装新版手机端 APK 即可启用 H.265 / H.264 实时流画面。'
+              : 'Update the mobile NetherLink APK to unlock H.265 / H.264 real-time streaming.'}
+          </span>
+          <button
+            type="button"
+            className="gv-banner-action"
+            onClick={() => vscode.postMessage({ type: 'netherlinkInstallApk' })}
+          >
+            {isZh ? '安装/导出新版 APK' : 'Update APK'}
+          </button>
+          <button type="button" onClick={() => setDismissedApkBanner(true)}>
+            <span className="codicon codicon-close" />
+          </button>
+        </div>
+      )}
 
       {isCrossPlatformTab && actionError && (
         <div className="gv-error-banner">
@@ -654,7 +788,58 @@ export default function GameViewportApp() {
           aria-label="MCDK_VIEWPORT_ANCHOR"
         >
           {isCrossPlatformTab ? (
-            activeFrame ? (
+            inWorld && streamEndpoint && !isLegacyStreamFallback ? (
+              <div
+                ref={canvasRef}
+                className="gv-nlk-canvas is-live-stream"
+                style={{
+                  aspectRatio: `${activeStreamMetrics?.fullWidth || activeStreamMetrics?.width || 16} / ${
+                    activeStreamMetrics?.fullHeight || activeStreamMetrics?.height || 9
+                  }`,
+                }}
+                onPointerDown={handlePointerDown}
+                onPointerMove={handlePointerMove}
+                onPointerUp={handlePointerUp}
+              >
+                <canvas ref={streamCanvasRef} className="gv-stream-canvas" />
+
+                {(!activeStreamMetrics || activeStreamMetrics.renderedFrames === 0) && (
+                  <div className="gv-stream-connecting">
+                    <span className="codicon codicon-loading codicon-modifier-spin" />
+                    <span>{isZh ? '正在建立实时画面流...' : 'Connecting real-time video stream...'}</span>
+                  </div>
+                )}
+
+                {highlightStyle && (
+                  <div className="gv-ui-highlight" style={highlightStyle}>
+                    <span>{hoveredControl?.text || hoveredControl?.path}</span>
+                  </div>
+                )}
+
+                {dragVec && (
+                  <svg className="gv-drag-overlay" viewBox="0 0 1000 1000" preserveAspectRatio="none">
+                    <line
+                      x1={dragVec.startX * 1000}
+                      y1={dragVec.startY * 1000}
+                      x2={dragVec.curX * 1000}
+                      y2={dragVec.curY * 1000}
+                      stroke="#4fc1ff"
+                      strokeWidth="6"
+                      strokeLinecap="round"
+                    />
+                    <circle cx={dragVec.curX * 1000} cy={dragVec.curY * 1000} r="14" fill="#4fc1ff" />
+                  </svg>
+                )}
+
+                {ripples.map((r) => (
+                  <span
+                    key={r.id}
+                    className={`gv-touch-ripple is-${r.kind}`}
+                    style={{ left: `${r.xPct}%`, top: `${r.yPct}%` }}
+                  />
+                ))}
+              </div>
+            ) : activeFrame ? (
               <div
                 ref={canvasRef}
                 className="gv-nlk-canvas"

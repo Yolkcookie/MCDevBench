@@ -18,6 +18,13 @@ import {
     summarizeSyncResult,
 } from './protocol';
 import {
+    DaemonControlClient,
+    NetherLinkStreamServer,
+    NlkDaemonInfo,
+    NlkStreamEndpointInfo,
+    readNlkDaemonInfo,
+} from './streamServer';
+import {
     NetherLinkPairingOffer,
     NetherLinkSimulatorFrame,
     NetherLinkStateSnapshot,
@@ -40,7 +47,7 @@ const STATUS_POLL_INTERVAL_MS = 2500;
 const LOG_POLL_INTERVAL_MS = 1200;
 const DEFAULT_AUTO_REFRESH_MS = -1;
 const VALID_AUTO_REFRESH_VALUES = [-1, 500, 1000, 1500] as const;
-const APK_FILENAME = 'NetherLink-0.1.2.apk';
+const APK_FILENAME = 'NetherLink-0.2.2.apk';
 
 interface RunNlkOptions {
     cwd?: string;
@@ -65,6 +72,9 @@ export class NetherLinkManager implements vscode.Disposable {
     private readonly cachedRotations = new Map<string, [number, number]>();
     private readonly sessionLabelsByDevice = new Map<string, string>();
     private readonly activeExternalSessions = new Set<string>();
+    private readonly daemonControl = new DaemonControlClient();
+    private readonly streamServer: NetherLinkStreamServer;
+    private readonly activeStreamCodecs: Record<string, string> = {};
     private readonly saveWatcherDisposable: vscode.Disposable;
     private readonly configWatcherDisposable: vscode.Disposable;
 
@@ -122,6 +132,22 @@ export class NetherLinkManager implements vscode.Disposable {
         }
         this.selectedDeviceId = context.workspaceState.get<string>(SELECTED_DEVICE_KEY, '');
 
+        this.streamServer = new NetherLinkStreamServer({
+            ensureStreamDaemon: () => this.ensureStreamCapableDaemon(),
+            onStreamMeta: (devId, meta) => {
+                if (devId && this.activeStreamCodecs[devId] !== meta.codec) {
+                    this.activeStreamCodecs[devId] = meta.codec;
+                    this.emitState();
+                }
+            },
+            onStreamClosed: devId => {
+                if (devId && this.activeStreamCodecs[devId] !== undefined) {
+                    delete this.activeStreamCodecs[devId];
+                    this.emitState();
+                }
+            },
+        });
+
         this.saveWatcherDisposable = vscode.workspace.onDidSaveTextDocument(doc => {
             this.handleDocumentSaved(doc);
         });
@@ -174,6 +200,7 @@ export class NetherLinkManager implements vscode.Disposable {
                 ? this.deviceRefreshMs[target.id]
                 : this.autoRefreshMs,
             deviceRefreshMs: { ...this.deviceRefreshMs },
+            streamCodecs: { ...this.activeStreamCodecs },
             pairing: this.pairingOffer,
             busyAction: this.busyAction,
             lastSyncSummary: this.lastSyncSummary,
@@ -226,6 +253,32 @@ export class NetherLinkManager implements vscode.Disposable {
         if (!this.disposed) {
             this.manualCaptureEmitter.fire(deviceId);
         }
+    }
+
+    public async getStreamEndpoint(): Promise<NlkStreamEndpointInfo> {
+        return this.streamServer.ensureStarted();
+    }
+
+    public async ensureStreamCapableDaemon(): Promise<NlkDaemonInfo | null> {
+        const nlkPath = this.resolveNlkPath();
+        if (!fs.existsSync(nlkPath)) {
+            return null;
+        }
+        const existing = readNlkDaemonInfo();
+        if (existing && existing.streamCapable && !this.isRunningDaemonOutdated(nlkPath)) {
+            return existing;
+        }
+        if (existing) {
+            await this.runNlk(['daemon', 'stop'], { timeoutMs: 5000 }).catch(() => undefined);
+            this.daemonRunning = false;
+            this.daemonStartedAtMs = 0;
+        }
+        this.ensurePersistentDaemonIfNeeded();
+        const statusRes = await this.runNlk<Record<string, unknown>>(['daemon', 'status'], { timeoutMs: 6000 }).catch(() => null);
+        if (statusRes?.envelope?.data) {
+            this.applyDaemonStatusPayload(statusRes.envelope.data);
+        }
+        return readNlkDaemonInfo();
     }
 
     public dismissPairing(): void {
@@ -318,8 +371,8 @@ export class NetherLinkManager implements vscode.Disposable {
                 this.applyDaemonStatusPayload(daemonRes.envelope?.data);
             }
 
-            // 若后台常驻 daemon 早于当前磁盘上的 nlk.exe 编译时间（升级前残留的旧进程），立即静默重启为新版无弹窗 daemon
-            if (this.daemonRunning && this.isRunningDaemonOutdated(nlkPath)) {
+            // 若后台常驻 daemon 早于当前磁盘上的 nlk.exe 编译时间或缺少实时流能力，立即静默重启升级
+            if (this.daemonRunning && (this.isRunningDaemonOutdated(nlkPath) || !readNlkDaemonInfo()?.streamCapable)) {
                 await this.runNlk(['daemon', 'stop'], { timeoutMs: 5000 }).catch(() => undefined);
                 this.daemonRunning = false;
                 this.daemonStartedAtMs = 0;
@@ -640,11 +693,86 @@ export class NetherLinkManager implements vscode.Disposable {
         }
     }
 
+    private async tryFastAutomation(
+        automationParams: Record<string, unknown>,
+        deviceIdOverride?: string,
+        timeoutMs = 8_000
+    ): Promise<boolean> {
+        const targetId = this.resolveEffectiveDeviceId(deviceIdOverride) || '';
+        try {
+            const reply = await this.daemonControl.call(
+                'device.call',
+                {
+                    device: targetId,
+                    method: 'game.automation',
+                    params: automationParams,
+                    timeout_ms: timeoutMs,
+                },
+                timeoutMs + 1_500
+            );
+            if (reply.ok) {
+                return true;
+            }
+            const errCode = reply.error?.code || '';
+            if (errCode === 'daemon_unavailable') {
+                return false;
+            }
+            throw new Error(reply.error?.message || 'Automation request failed');
+        } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (
+                msg.includes('Persistent daemon control channel is unavailable') ||
+                msg.includes('Daemon control socket closed') ||
+                msg.includes('ECONNREFUSED')
+            ) {
+                return false;
+            }
+            throw err;
+        }
+    }
+
+    public async cancelActiveInput(deviceIdOverride?: string): Promise<void> {
+        const targetId = this.resolveEffectiveDeviceId(deviceIdOverride) || '';
+        await this.cancelInputImmediate(targetId);
+    }
+
+    private async cancelInputImmediate(targetId: string): Promise<void> {
+        const client = new DaemonControlClient();
+        try {
+            await client.call(
+                'device.call',
+                {
+                    device: targetId,
+                    method: 'game.automation',
+                    params: { op: 'cancel' },
+                    timeout_ms: 2_000,
+                },
+                2_500
+            );
+        } catch {
+            // 忽略取消瞬时错误
+        } finally {
+            client.dispose();
+        }
+    }
+
     public async sendTouchTap(relX: number, relY: number, holdMs?: number, deviceIdOverride?: string): Promise<void> {
-        const x = String(clampRelativeCoord(relX));
-        const y = String(clampRelativeCoord(relY));
-        const args = holdMs && holdMs >= 120
-            ? ['input', 'hold', x, y, '--duration', String(Math.min(5000, Math.round(holdMs)))]
+        const cx = clampRelativeCoord(relX);
+        const cy = clampRelativeCoord(relY);
+        const isHold = Boolean(holdMs && holdMs >= 120);
+        const clampedHold = isHold ? Math.min(5000, Math.round(holdMs!)) : undefined;
+
+        const fastStep: Record<string, unknown> = isHold
+            ? { type: 'hold', x: cx, y: cy, unit: 'relative', duration_ms: clampedHold }
+            : { type: 'tap', x: cx, y: cy, unit: 'relative' };
+        if (await this.tryFastAutomation({ op: 'act', actions: [fastStep], observe: false }, deviceIdOverride)) {
+            return;
+        }
+
+        const x = String(cx);
+        const y = String(cy);
+        const args = isHold
+            ? ['input', 'hold', x, y, '--duration', String(clampedHold)]
             : ['input', 'tap', x, y];
         const res = await this.runNlk<Record<string, unknown>>(args, {
             timeoutMs: 15_000,
@@ -664,15 +792,33 @@ export class NetherLinkManager implements vscode.Disposable {
         durationMs = 320,
         deviceIdOverride?: string
     ): Promise<void> {
+        const cx1 = clampRelativeCoord(x1);
+        const cy1 = clampRelativeCoord(y1);
+        const cx2 = clampRelativeCoord(x2);
+        const cy2 = clampRelativeCoord(y2);
+        const clampedDur = Math.min(3000, Math.max(40, Math.round(durationMs)));
+
+        const fastStep = {
+            type: 'swipe',
+            x: cx1,
+            y: cy1,
+            to_x: cx2,
+            to_y: cy2,
+            duration_ms: clampedDur,
+        };
+        if (await this.tryFastAutomation({ op: 'act', actions: [fastStep], observe: false }, deviceIdOverride)) {
+            return;
+        }
+
         const args = [
             'input',
             'swipe',
-            String(clampRelativeCoord(x1)),
-            String(clampRelativeCoord(y1)),
-            String(clampRelativeCoord(x2)),
-            String(clampRelativeCoord(y2)),
+            String(cx1),
+            String(cy1),
+            String(cx2),
+            String(cy2),
             '--duration',
-            String(Math.min(3000, Math.max(40, Math.round(durationMs)))),
+            String(clampedDur),
         ];
         const res = await this.runNlk<Record<string, unknown>>(args, {
             timeoutMs: 15_000,
@@ -690,6 +836,22 @@ export class NetherLinkManager implements vscode.Disposable {
         durationMs?: number,
         deviceIdOverride?: string
     ): Promise<void> {
+        const fastStep: Record<string, unknown> = { type: action };
+        if (action === 'move' && extraArgs[0]) {
+            fastStep.direction = extraArgs[0];
+        } else if (action === 'key' && extraArgs[0]) {
+            fastStep.key = extraArgs[0];
+        } else if (action === 'look' && extraArgs.length >= 2) {
+            fastStep.pitch = Number(extraArgs[0]) || 0;
+            fastStep.yaw = Number(extraArgs[1]) || 0;
+        }
+        if (durationMs && (action === 'move' || action === 'key')) {
+            fastStep.duration_ms = Math.min(5000, Math.max(30, Math.round(durationMs)));
+        }
+        if (await this.tryFastAutomation({ op: 'act', actions: [fastStep], observe: false }, deviceIdOverride)) {
+            return;
+        }
+
         const args = ['input', action, ...extraArgs];
         if (durationMs && (action === 'move' || action === 'key')) {
             args.push('--duration', String(Math.min(5000, Math.max(30, Math.round(durationMs)))));
@@ -882,6 +1044,8 @@ export class NetherLinkManager implements vscode.Disposable {
                 // ignore
             }
         }
+        this.streamServer.dispose();
+        this.daemonControl.dispose();
         this.saveWatcherDisposable.dispose();
         this.configWatcherDisposable.dispose();
         this.manualCaptureEmitter.dispose();

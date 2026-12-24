@@ -8,6 +8,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
+import android.os.ParcelFileDescriptor;
 import android.os.PowerManager;
 import android.os.Process;
 import android.os.RemoteCallbackList;
@@ -644,6 +645,12 @@ final class AgentController {
                     case "game.shot":
                         result = shot(params);
                         break;
+                    case "game.stream.start":
+                        result = startStream(params);
+                        break;
+                    case "game.stream.control":
+                        result = controlStream(params);
+                        break;
                     default:
                         result = failure("invalid_argument", "未知方法 " + method);
                         break;
@@ -692,6 +699,73 @@ final class AgentController {
             return result;
         } catch (android.os.RemoteException | JSONException e) {
             return failure("game_not_running", "游戏进程没有响应截图请求：" + e.getMessage());
+        }
+    }
+
+    /**
+     * game.stream.start：建立 :agent <-> :game 的本机 SocketPair，将写端传给 :game 进程持续推流，
+     * 把读端原生 fd 移交给 libnetherlink_agent 的 asio 线程零拷贝推入 MuxSession 数据通道。
+     */
+    private JSONObject startStream(JSONObject params) {
+        IGameClient client;
+        synchronized (this) {
+            String current = currentSessionId();
+            client = current != null && current.equals(clientSession) && sessionLive() ? gameClient : null;
+        }
+        if (client == null) {
+            return failure("game_not_running", "游戏没有在运行");
+        }
+        ParcelFileDescriptor[] pair = null;
+        try {
+            pair = ParcelFileDescriptor.createSocketPair();
+            String raw = client.startStream(params.toString(), pair[1]);
+            pair[1].close();
+            pair[1] = null;
+            JSONObject result = new JSONObject(raw);
+            if (!result.optBoolean("ok")) {
+                pair[0].close();
+                pair[0] = null;
+                return result;
+            }
+            int readFd = pair[0].detachFd();
+            pair[0] = null;
+            result.put("fd", readFd);
+            return result;
+        } catch (IOException | RemoteException | JSONException e) {
+            if (pair != null) {
+                for (ParcelFileDescriptor pfd : pair) {
+                    if (pfd != null) {
+                        try {
+                            pfd.close();
+                        } catch (IOException ignored) {
+                        }
+                    }
+                }
+            }
+            return failure("game_not_running", "启动实时画面流失败：" + e.getMessage());
+        }
+    }
+
+    private JSONObject controlStream(JSONObject params) {
+        IGameClient client;
+        synchronized (this) {
+            String current = currentSessionId();
+            client = current != null && current.equals(clientSession) && sessionLive() ? gameClient : null;
+        }
+        if (client == null) {
+            if ("stop".equals(params.optString("op"))) {
+                try {
+                    return new JSONObject().put("ok", true);
+                } catch (JSONException e) {
+                    return new JSONObject();
+                }
+            }
+            return failure("game_not_running", "游戏没有在运行");
+        }
+        try {
+            return new JSONObject(client.controlStream(params.toString()));
+        } catch (RemoteException | JSONException e) {
+            return failure("game_not_running", "画面流控制失败：" + e.getMessage());
         }
     }
 

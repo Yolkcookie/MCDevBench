@@ -423,6 +423,7 @@ export interface NetherLinkStateSnapshot {
   autoSyncOnSave: boolean;
   autoRefreshMs: number;
   deviceRefreshMs: Record<string, number>;
+  streamCodecs?: Record<string, string>;
   pairing: NetherLinkPairingOffer | null;
   busyAction: string | null;
   lastSyncSummary?: string;

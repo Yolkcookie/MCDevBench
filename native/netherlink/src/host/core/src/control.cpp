@@ -31,19 +31,28 @@ std::string dumpJson(const json& value) {
     return value.dump(-1, ' ', false, json::error_handler_t::replace);
 }
 
-// 一个控制连接：读一个请求帧、交给处理器、写回复帧、关闭。
+// 一个控制连接：支持默认单次问答即关，也支持 keep_alive 常驻复用及 device.stream 二进制流升级。
 class Session : public std::enable_shared_from_this<Session> {
 public:
-    Session(tcp::socket socket, std::string token, ControlHandler handler)
-        : socket_(std::move(socket)), token_(std::move(token)), handler_(std::move(handler)) {}
+    Session(tcp::socket socket, std::string token, ControlHandler handler, ControlStreamHandler streamHandler)
+        : socket_(std::move(socket)),
+          token_(std::move(token)),
+          handler_(std::move(handler)),
+          streamHandler_(std::move(streamHandler)) {
+        asio::error_code ignored;
+        socket_.set_option(tcp::no_delay(true), ignored);
+    }
 
     void start() {
+        answered_  = false;
+        keepAlive_ = false;
         asio::async_read(socket_, asio::buffer(header_), [self = shared_from_this()](const asio::error_code& error, std::size_t) {
             if (error) {
                 return;
             }
             const auto length = readLength(self->header_);
             if (length == 0 || length > kMaxFrame) {
+                self->keepAlive_ = false;
                 self->finish(controlFail(makeError(ErrorCode::frame_too_large, "Control request is too large")));
                 return;
             }
@@ -60,16 +69,24 @@ private:
     void dispatch() {
         const json request = json::parse(body_, nullptr, false);
         if (!request.is_object() || !request.value("method", json()).is_string()) {
+            keepAlive_ = false;
             finish(controlFail(makeError(ErrorCode::protocol_error, "Malformed control request")));
             return;
         }
         if (!link::constantTimeEquals(request.value("token", ""), token_)) {
+            keepAlive_ = false;
             finish(controlFail(makeError(ErrorCode::daemon_unavailable, "The daemon rejected the control token",
                                          "Another daemon may own this state directory; run `nlk daemon status`")));
             return;
         }
+        keepAlive_        = request.value("keep_alive", false);
         const auto method = request.at("method").get<std::string>();
         const auto params = request.value("params", json::object());
+        if (method == "device.stream" && streamHandler_) {
+            answered_ = true;
+            streamHandler_(std::move(socket_), method, params);
+            return;
+        }
         handler_(method, params, [self = shared_from_this()](ControlResponse response) {
             self->finish(std::move(response));
         });
@@ -79,11 +96,16 @@ private:
         if (answered_) {
             return;
         }
-        answered_   = true;
-        reply_      = dumpJson(controlResponseToJson(response));
+        answered_    = true;
+        reply_       = dumpJson(controlResponseToJson(response));
         replyHeader_ = lengthPrefix(reply_.size());
+        const bool reuseSocket = keepAlive_;
         const std::array<asio::const_buffer, 2> buffers{asio::buffer(replyHeader_), asio::buffer(reply_)};
-        asio::async_write(socket_, buffers, [self = shared_from_this()](const asio::error_code&, std::size_t) {
+        asio::async_write(socket_, buffers, [self = shared_from_this(), reuseSocket](const asio::error_code& writeErr, std::size_t) {
+            if (!writeErr && reuseSocket && self->socket_.is_open()) {
+                self->start();
+                return;
+            }
             asio::error_code ignored;
             self->socket_.shutdown(tcp::socket::shutdown_both, ignored);
             self->socket_.close(ignored);
@@ -93,17 +115,22 @@ private:
     tcp::socket                 socket_;
     std::string                 token_;
     ControlHandler              handler_;
+    ControlStreamHandler        streamHandler_;
     std::array<std::uint8_t, 4> header_{};
     std::string                 body_;
     std::array<std::uint8_t, 4> replyHeader_{};
     std::string                 reply_;
-    bool                        answered_ = false;
+    bool                        keepAlive_ = false;
+    bool                        answered_  = false;
 };
 
 class Server final : public ControlServer, public std::enable_shared_from_this<Server> {
 public:
-    Server(asio::io_context& io, std::string token, ControlHandler handler)
-        : acceptor_(io), token_(std::move(token)), handler_(std::move(handler)) {}
+    Server(asio::io_context& io, std::string token, ControlHandler handler, ControlStreamHandler streamHandler)
+        : acceptor_(io),
+          token_(std::move(token)),
+          handler_(std::move(handler)),
+          streamHandler_(std::move(streamHandler)) {}
 
     Result<void> listen(const std::uint16_t port) {
         asio::error_code error;
@@ -140,7 +167,7 @@ private:
                 return;
             }
             if (!error) {
-                std::make_shared<Session>(std::move(socket), self->token_, self->handler_)->start();
+                std::make_shared<Session>(std::move(socket), self->token_, self->handler_, self->streamHandler_)->start();
             }
             if (self->acceptor_.is_open()) {
                 self->accept();
@@ -148,9 +175,10 @@ private:
         });
     }
 
-    tcp::acceptor  acceptor_;
-    std::string    token_;
-    ControlHandler handler_;
+    tcp::acceptor        acceptor_;
+    std::string          token_;
+    ControlHandler       handler_;
+    ControlStreamHandler streamHandler_;
 };
 
 } // namespace
@@ -220,9 +248,13 @@ ControlResponse controlResponseFromJson(const json& value) {
 }
 
 Result<std::shared_ptr<ControlServer>> ControlServer::start(
-    asio::io_context& io, const std::uint16_t port, std::string token, ControlHandler handler
+    asio::io_context& io,
+    const std::uint16_t port,
+    std::string token,
+    ControlHandler handler,
+    ControlStreamHandler streamHandler
 ) {
-    auto server = std::make_shared<Server>(io, std::move(token), std::move(handler));
+    auto server = std::make_shared<Server>(io, std::move(token), std::move(handler), std::move(streamHandler));
     if (auto listened = server->listen(port); !listened) {
         return std::move(listened).error();
     }

@@ -70,6 +70,28 @@ public:
         options.deviceId   = std::move(deviceId);
         options.deviceName = std::move(deviceName);
         options.minBackoff = 100ms;
+        options.acceptChannel = [this](std::weak_ptr<nl::link::MuxSession> mux, const std::uint32_t channel, const json& meta)
+            -> std::optional<nl::link::ChannelHandlers> {
+            if (meta.value("kind", "") != "screen.stream") {
+                return std::nullopt;
+            }
+            asio::post(io_.io(), [mux, channel] {
+                if (auto locked = mux.lock()) {
+                    const std::string hello("NLSM\x00\x00\x00\x10{\"codec\":\"h265\"}", 24);
+                    (void)locked->send(channel, std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(hello.data()), hello.size()));
+                }
+            });
+            nl::link::ChannelHandlers h;
+            h.onData = [mux, channel](nl::Bytes payload) {
+                const json cmd = json::parse(payload.begin(), payload.end(), nullptr, false);
+                if (cmd.is_object() && cmd.value("op", "") == "keyframe") {
+                    if (auto locked = mux.lock()) {
+                        locked->closeChannel(channel, {{"ok", true}, {"ack", "keyframe"}});
+                    }
+                }
+            };
+            return h;
+        };
         link_ = nl::agent::PcLink::create(io_.io(), *registry_, options, methods);
         io_.call([this] {
             link_->start();
@@ -359,6 +381,78 @@ void reopenPairingPreservesDeviceWaitAndRequireUsbSkipsWindow() {
     fs::remove_all(home, ignored);
 }
 
+void keepAliveControlAndDeviceStreamBridge() {
+    DaemonFixture fixture("nlk-daemon-test-stream");
+    FakePhone     phone(fixture.endpoint, "idle");
+    CHECK(fixture.call("device.wait", {{"state", "device"}, {"timeout_ms", 5000}}, 6s).ok);
+
+    const auto info = fixture.daemon->info();
+    asio::io_context io;
+    asio::ip::tcp::socket ctlSock(io);
+    ctlSock.connect(asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), info.port));
+
+    auto writeFrame = [](asio::ip::tcp::socket& sock, const std::string& text) {
+        const std::array<std::uint8_t, 4> hdr{
+            static_cast<std::uint8_t>(text.size() >> 24),
+            static_cast<std::uint8_t>(text.size() >> 16),
+            static_cast<std::uint8_t>(text.size() >> 8),
+            static_cast<std::uint8_t>(text.size()),
+        };
+        asio::write(sock, asio::buffer(hdr));
+        asio::write(sock, asio::buffer(text));
+    };
+    auto readFrame = [](asio::ip::tcp::socket& sock) {
+        std::array<std::uint8_t, 4> hdr{};
+        asio::read(sock, asio::buffer(hdr));
+        const std::uint32_t len = (std::uint32_t{hdr[0]} << 24) | (std::uint32_t{hdr[1]} << 16)
+                                | (std::uint32_t{hdr[2]} << 8) | std::uint32_t{hdr[3]};
+        std::string body(len, '\0');
+        asio::read(sock, asio::buffer(body));
+        return json::parse(body);
+    };
+
+    // 1. 同一条控制 TCP 连接连续两次 keep_alive 请求
+    writeFrame(ctlSock, json{{"token", info.token}, {"method", "devices"}, {"params", json::object()}, {"keep_alive", true}}.dump());
+    const auto r1 = readFrame(ctlSock);
+    CHECK(r1.value("ok", false));
+
+    writeFrame(ctlSock, json{{"token", info.token}, {"method", "daemon.status"}, {"params", json::object()}, {"keep_alive", false}}.dump());
+    const auto r2 = readFrame(ctlSock);
+    CHECK(r2.value("ok", false));
+    ctlSock.close();
+
+    // 2. device.stream 双向流桥接
+    asio::ip::tcp::socket streamSock(io);
+    streamSock.connect(asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), info.port));
+    writeFrame(
+        streamSock,
+        json{
+            {"token", info.token},
+            {"method", "device.stream"},
+            {"params", {{"codecs", json::array({"h265", "h264", "mjpeg"})}, {"fps", 30}, {"max_edge", 960}}},
+        }.dump()
+    );
+    const auto ack = readFrame(streamSock);
+    CHECK(ack.value("ok", false) && ack["result"].value("streaming", false));
+
+    std::array<char, 24> nlsmBuf{};
+    asio::read(streamSock, asio::buffer(nlsmBuf));
+    CHECK(std::string_view(nlsmBuf.data(), 4) == "NLSM");
+    CHECK(std::string_view(nlsmBuf.data() + 8, 16) == "{\"codec\":\"h265\"}");
+
+    writeFrame(streamSock, json{{"op", "keyframe"}}.dump());
+    std::array<std::uint8_t, 8> nlseHdr{};
+    asio::read(streamSock, asio::buffer(nlseHdr));
+    CHECK(nlseHdr[0] == 'N' && nlseHdr[1] == 'L' && nlseHdr[2] == 'S' && nlseHdr[3] == 'E');
+    const std::uint32_t endLen = (std::uint32_t{nlseHdr[4]} << 24) | (std::uint32_t{nlseHdr[5]} << 16)
+                               | (std::uint32_t{nlseHdr[6]} << 8) | std::uint32_t{nlseHdr[7]};
+    std::string endJsonText(endLen, '\0');
+    asio::read(streamSock, asio::buffer(endJsonText));
+    const auto endInfo = json::parse(endJsonText);
+    CHECK(endInfo.value("ok", false) && endInfo.value("ack", "") == "keyframe");
+    streamSock.close();
+}
+
 } // namespace
 
 int main() {
@@ -370,5 +464,6 @@ int main() {
     unpairedNeedsTheUser();
     pairWaitTracksEachPairingSession();
     reopenPairingPreservesDeviceWaitAndRequireUsbSkipsWindow();
+    keepAliveControlAndDeviceStreamBridge();
     return nl::test::finish("daemon_tests");
 }

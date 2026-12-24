@@ -165,6 +165,7 @@ export interface NetherLinkStateSnapshot {
     readonly autoSyncOnSave: boolean;
     readonly autoRefreshMs: number;
     readonly deviceRefreshMs: Readonly<Record<string, number>>;
+    readonly streamCodecs?: Readonly<Record<string, string>>;
     readonly pairing: NetherLinkPairingOffer | null;
     readonly busyAction: string | null;
     readonly lastSyncSummary?: string;

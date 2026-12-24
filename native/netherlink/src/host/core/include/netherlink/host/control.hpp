@@ -3,6 +3,7 @@
 #include "netherlink/common/error.hpp"
 
 #include <asio/io_context.hpp>
+#include <asio/ip/tcp.hpp>
 #include <nlohmann/json.hpp>
 
 #include <chrono>
@@ -37,6 +38,7 @@ struct ControlResponse {
 
 using ControlRespond = std::function<void(ControlResponse)>;
 using ControlHandler = std::function<void(const std::string& method, const nlohmann::json& params, ControlRespond respond)>;
+using ControlStreamHandler = std::function<void(asio::ip::tcp::socket socket, const std::string& method, const nlohmann::json& params)>;
 
 [[nodiscard]] ControlResponse controlOk(nlohmann::json result);
 [[nodiscard]] ControlResponse controlFail(Error error, nlohmann::json data = nullptr, std::string then = {},
@@ -47,9 +49,13 @@ using ControlHandler = std::function<void(const std::string& method, const nlohm
 
 class ControlServer {
 public:
-    // 在 io 上监听 127.0.0.1:port（0 由系统分配）。handler 在 io 线程上调用。
+    // 在 io 上监听 127.0.0.1:port（0 由系统分配）。handler 与 streamHandler 在 io 线程上调用。
     static Result<std::shared_ptr<ControlServer>> start(
-        asio::io_context& io, std::uint16_t port, std::string token, ControlHandler handler
+        asio::io_context& io,
+        std::uint16_t port,
+        std::string token,
+        ControlHandler handler,
+        ControlStreamHandler streamHandler = {}
     );
     virtual ~ControlServer() = default;
     [[nodiscard]] virtual std::uint16_t port() const = 0;

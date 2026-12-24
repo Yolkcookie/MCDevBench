@@ -157,6 +157,15 @@ export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, openPairSignal
                   const devRefresh = sanitizeRefreshOption(
                     snapshot?.deviceRefreshMs?.[dev.id] ?? fallbackRefresh,
                   );
+                  const activeStreamCodec = snapshot?.streamCodecs?.[dev.id];
+                  const streamCodecBadge =
+                    activeStreamCodec === 'h265'
+                      ? 'H.265'
+                      : activeStreamCodec === 'h264'
+                        ? 'H.264'
+                        : activeStreamCodec === 'mjpeg'
+                          ? 'MJPEG'
+                          : '';
                   return (
                     <div
                       key={dev.id}
@@ -187,6 +196,7 @@ export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, openPairSignal
                           {devLive
                             ? ` · ${devPhase === 'in_world' ? t.netherlinkInWorld : t.netherlinkLoadingWorld}`
                             : ''}
+                          {devLive && streamCodecBadge ? ` · ${streamCodecBadge}` : ''}
                         </small>
                       </div>
 

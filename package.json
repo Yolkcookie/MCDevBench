@@ -2,7 +2,7 @@
     "name": "mcdev-tools",
     "displayName": "MC Dev Tools",
     "description": "基于 MCDevTool、NetherLink 与 mcdev-tools 深度整合的网易我的世界 PC/PE 一体化 VS Code 开发扩展。",
-    "version": "0.2.0",
+    "version": "0.2.2",
     "license": "MIT AND BSD-3-Clause",
     "author": "Yolkcookie",
     "publisher": "Yolkcookie",
@@ -634,7 +634,7 @@
         "native:build": "cmake --build native/tracy-bridge/build/x64-msvc-release",
         "native:test": "ctest --test-dir native/tracy-bridge/build/x64-msvc-release --output-on-failure",
         "native:install": "cmake --install native/tracy-bridge/build/x64-msvc-release",
-        "test:host-bridge": "npm run compile && node --test out/hostBridge/protocol.test.js out/hostBridge/uiDebugger.test.js out/hostBridge/latestOperationQueue.test.js out/hostBridge/pythonProfiler.test.js out/hostBridge/pythonProfilerReport.test.js out/hostBridge/pythonMemoryProfiler.test.js out/hostBridge/pythonMemoryProfilerReport.test.js out/hostBridge/nativeProfilerPortDiscovery.test.js out/hostBridge/nativeProfilerCapture.test.js out/hostBridge/nativeProfilerReport.test.js out/debugger/ptvsd/buildIdentity.test.js out/debugger/ptvsd/processDetector.test.js out/utils/mcdevDirectory.test.js out/world/levelDatGameRules.test.js out/config/logFilterRules.test.js out/runtime/logParser.test.js out/netherlink/protocol.test.js",
+        "test:host-bridge": "npm run compile && node --test out/hostBridge/protocol.test.js out/hostBridge/uiDebugger.test.js out/hostBridge/latestOperationQueue.test.js out/hostBridge/pythonProfiler.test.js out/hostBridge/pythonProfilerReport.test.js out/hostBridge/pythonMemoryProfiler.test.js out/hostBridge/pythonMemoryProfilerReport.test.js out/hostBridge/nativeProfilerPortDiscovery.test.js out/hostBridge/nativeProfilerCapture.test.js out/hostBridge/nativeProfilerReport.test.js out/debugger/ptvsd/buildIdentity.test.js out/debugger/ptvsd/processDetector.test.js out/utils/mcdevDirectory.test.js out/world/levelDatGameRules.test.js out/config/logFilterRules.test.js out/runtime/logParser.test.js out/netherlink/protocol.test.js out/netherlink/streamServer.test.js",
         "lint": "eslint src --ext ts"
     },
     "dependencies": {

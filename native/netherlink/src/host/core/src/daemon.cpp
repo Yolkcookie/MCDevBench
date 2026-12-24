@@ -425,6 +425,210 @@ private:
     bool                              done_  = false;
 };
 
+// device.stream：在本地控制 TCP 连接与设备 MuxSession 的 screen.stream 数据通道之间建立双向零落盘流桥接。
+// 握手成功后先返回一条标准 u32 BE JSON 响应，随后下行直接透传设备发来的 NLSM / NLSV 二进制帧流（结束时附 NLSE 帧），
+// 上行接收本地客户端发来的 u32 BE JSON 控制指令（如请求 IDR 关键帧、动态调帧率或关闭流）。
+class StreamBridge : public std::enable_shared_from_this<StreamBridge> {
+public:
+    StreamBridge(asio::ip::tcp::socket socket, std::shared_ptr<link::MuxSession> mux, std::string deviceId)
+        : socket_(std::move(socket)), mux_(std::move(mux)), deviceId_(std::move(deviceId)) {
+        asio::error_code ignored;
+        socket_.set_option(asio::ip::tcp::no_delay(true), ignored);
+    }
+
+    static void reject(asio::ip::tcp::socket socket, ControlResponse failure) {
+        auto holder  = std::make_shared<asio::ip::tcp::socket>(std::move(socket));
+        auto payload = std::make_shared<Bytes>();
+        const auto text = controlResponseToJson(failure).dump(-1, ' ', false, json::error_handler_t::replace);
+        appendU32BE(*payload, static_cast<std::uint32_t>(text.size()));
+        payload->insert(payload->end(), text.begin(), text.end());
+        asio::async_write(*holder, asio::buffer(*payload), [holder, payload](const asio::error_code&, std::size_t) {
+            asio::error_code ignored;
+            holder->shutdown(asio::ip::tcp::socket::shutdown_both, ignored);
+            holder->close(ignored);
+        });
+    }
+
+    void start(const json& meta) {
+        link::ChannelHandlers handlers;
+        handlers.onData = [weak = weak_from_this()](Bytes payload) {
+            if (auto self = weak.lock()) {
+                self->enqueueDownstream(std::move(payload));
+            }
+        };
+        handlers.onClosed = [weak = weak_from_this()](const json& info) {
+            if (auto self = weak.lock()) {
+                self->onMuxChannelClosed(info);
+            }
+        };
+
+        auto opened = mux_->openChannel(meta, std::move(handlers));
+        if (!opened) {
+            reject(std::move(socket_), controlFail(std::move(opened).error()));
+            return;
+        }
+        channel_     = opened.value();
+        muxChannelOpen_ = true;
+
+        // 写出握手确认帧，之后同一 socket 进入 NLSM/NLSV/NLSE 连续二进制流模式
+        const auto ackText = controlResponseToJson(controlOk({{"streaming", true}, {"device", deviceId_}}))
+                                 .dump(-1, ' ', false, json::error_handler_t::replace);
+        Bytes ack;
+        ack.reserve(4 + ackText.size());
+        appendU32BE(ack, static_cast<std::uint32_t>(ackText.size()));
+        ack.insert(ack.end(), ackText.begin(), ackText.end());
+        enqueueDownstream(std::move(ack));
+        readUpstreamCommandHeader();
+    }
+
+private:
+    static constexpr std::size_t   kMaxQueuedBytes  = 8U * 1024U * 1024U;
+    static constexpr std::uint32_t kMaxUpstreamJson = 64U * 1024U;
+
+    void enqueueDownstream(Bytes chunk) {
+        if (closed_ || chunk.empty()) {
+            return;
+        }
+        if (queuedBytes_ + chunk.size() > kMaxQueuedBytes) {
+            teardown();
+            return;
+        }
+        queuedBytes_ += chunk.size();
+        outQueue_.push_back(std::move(chunk));
+        if (!writing_) {
+            pumpDownstream();
+        }
+    }
+
+    void pumpDownstream() {
+        if (closed_ || writing_) {
+            return;
+        }
+        if (outQueue_.empty()) {
+            if (closeAfterFlush_) {
+                closeSocketOnly();
+            }
+            return;
+        }
+        writing_ = true;
+        activeWrite_ = std::move(outQueue_.front());
+        outQueue_.pop_front();
+        queuedBytes_ -= activeWrite_.size();
+        asio::async_write(socket_, asio::buffer(activeWrite_), [self = shared_from_this()](const asio::error_code& ec, std::size_t) {
+            self->writing_ = false;
+            self->activeWrite_.clear();
+            if (ec) {
+                self->teardown();
+                return;
+            }
+            self->pumpDownstream();
+        });
+    }
+
+    void readUpstreamCommandHeader() {
+        if (closed_ || !socket_.is_open()) {
+            return;
+        }
+        asio::async_read(socket_, asio::buffer(cmdHeader_), [self = shared_from_this()](const asio::error_code& ec, std::size_t) {
+            if (ec || self->closed_) {
+                self->teardown();
+                return;
+            }
+            const std::uint32_t len =
+                (static_cast<std::uint32_t>(self->cmdHeader_[0]) << 24) |
+                (static_cast<std::uint32_t>(self->cmdHeader_[1]) << 16) |
+                (static_cast<std::uint32_t>(self->cmdHeader_[2]) << 8) |
+                static_cast<std::uint32_t>(self->cmdHeader_[3]);
+            if (len == 0 || len > kMaxUpstreamJson) {
+                self->teardown();
+                return;
+            }
+            self->cmdBody_.resize(len);
+            asio::async_read(self->socket_, asio::buffer(self->cmdBody_), [self](const asio::error_code& bodyEc, std::size_t) {
+                if (bodyEc || self->closed_) {
+                    self->teardown();
+                    return;
+                }
+                self->handleUpstreamCommand();
+                self->readUpstreamCommandHeader();
+            });
+        });
+    }
+
+    void handleUpstreamCommand() {
+        if (!muxChannelOpen_ || closed_) {
+            return;
+        }
+        const json cmd = json::parse(cmdBody_, nullptr, false);
+        if (!cmd.is_object()) {
+            return;
+        }
+        if (cmd.value("op", "") == "stop") {
+            teardown();
+            return;
+        }
+        (void)mux_->sendText(channel_, cmdBody_);
+    }
+
+    void onMuxChannelClosed(const json& info) {
+        if (muxChannelOpen_) {
+            muxChannelOpen_ = false;
+            mux_->closeChannel(channel_);
+        }
+        if (closed_) {
+            return;
+        }
+        const std::string text = info.dump(-1, ' ', false, json::error_handler_t::replace);
+        Bytes endPacket;
+        endPacket.reserve(8 + text.size());
+        endPacket.push_back('N');
+        endPacket.push_back('L');
+        endPacket.push_back('S');
+        endPacket.push_back('E');
+        appendU32BE(endPacket, static_cast<std::uint32_t>(text.size()));
+        endPacket.insert(endPacket.end(), text.begin(), text.end());
+        closeAfterFlush_ = true;
+        enqueueDownstream(std::move(endPacket));
+    }
+
+    void teardown() {
+        if (closed_) {
+            return;
+        }
+        closed_ = true;
+        outQueue_.clear();
+        queuedBytes_ = 0;
+        if (muxChannelOpen_) {
+            muxChannelOpen_ = false;
+            mux_->closeChannel(channel_);
+        }
+        closeSocketOnly();
+    }
+
+    void closeSocketOnly() {
+        closed_ = true;
+        if (socket_.is_open()) {
+            asio::error_code ignored;
+            socket_.shutdown(asio::ip::tcp::socket::shutdown_both, ignored);
+            socket_.close(ignored);
+        }
+    }
+
+    asio::ip::tcp::socket             socket_;
+    std::shared_ptr<link::MuxSession> mux_;
+    std::string                       deviceId_;
+    std::uint32_t                     channel_         = 0;
+    bool                              muxChannelOpen_  = false;
+    bool                              writing_         = false;
+    bool                              closeAfterFlush_ = false;
+    bool                              closed_          = false;
+    std::deque<Bytes>                 outQueue_;
+    Bytes                             activeWrite_;
+    std::size_t                       queuedBytes_ = 0;
+    std::array<std::uint8_t, 4>       cmdHeader_{};
+    std::string                       cmdBody_;
+};
+
 struct DeviceRecord {
     std::string  id;
     std::string  name;
@@ -522,11 +726,19 @@ public:
             (void)startUsb({}); // 用上次记住的 adb；找不到时记在 usb.status 里
         }
 
-        auto control = ControlServer::start(io_, options_.controlPort, token_,
-                                            [this](const std::string& method, const json& params, ControlRespond respond) {
-                                                lastCall_ = Clock::now();
-                                                dispatch(method, params, std::move(respond));
-                                            });
+        auto control = ControlServer::start(
+            io_,
+            options_.controlPort,
+            token_,
+            [this](const std::string& method, const json& params, ControlRespond respond) {
+                lastCall_ = Clock::now();
+                dispatch(method, params, std::move(respond));
+            },
+            [this](asio::ip::tcp::socket socket, const std::string& method, const json& params) {
+                lastCall_ = Clock::now();
+                openStream(std::move(socket), method, params);
+            }
+        );
         if (!control) {
             log("cannot listen for nlk: " + control.error().message);
             return std::move(control).error();
@@ -535,7 +747,8 @@ public:
         startedAt_ = unixMillis();
         lastCall_  = Clock::now();
         if (!writeJsonFile(infoPath(), {{"pid", currentProcessId()}, {"port", control_->port()}, {"token", token_},
-                                        {"version", options_.version}, {"started_at", startedAt_}})) {
+                                        {"version", options_.version}, {"started_at", startedAt_},
+                                        {"stream", true}, {"keep_alive", true}})) {
             return makeError(ErrorCode::daemon_unavailable, "Cannot write " + pathText(infoPath()));
         }
         log("listening for devices on " + link::toUri(endpoint_) + ", nlk on 127.0.0.1:" + std::to_string(control_->port()));
@@ -941,6 +1154,33 @@ private:
         const json meta{{"kind", "sync.upload"}, {"files", files.size()}, {"bytes", total}};
         std::make_shared<Uploader>(io_, std::move(mux).value(), std::move(files), codec, std::move(respond))
             ->start(meta, timeoutParam(params, 300'000));
+    }
+
+    void openStream(asio::ip::tcp::socket socket, const std::string&, const json& params) {
+        const auto device = params.value("device", "");
+        auto target       = resolveOnline(device);
+        if (!target) {
+            StreamBridge::reject(std::move(socket), unavailable(target.error()));
+            return;
+        }
+        auto mux = hub_->mux(target.value()->id);
+        if (!mux) {
+            StreamBridge::reject(std::move(socket), unavailable(mux.error()));
+            return;
+        }
+        json meta{
+            {"kind", "screen.stream"},
+            {"max_edge", std::clamp(params.value("max_edge", 1088), 256, 1920)},
+            {"fps", std::clamp(params.value("fps", 30), 1, 60)},
+            {"quality", std::clamp(params.value("quality", 76), 35, 92)},
+        };
+        if (params.contains("bitrate") && params["bitrate"].is_number_integer()) {
+            meta["bitrate"] = params["bitrate"];
+        }
+        if (params.contains("codecs") && params["codecs"].is_array()) {
+            meta["codecs"] = params["codecs"];
+        }
+        std::make_shared<StreamBridge>(std::move(socket), std::move(mux).value(), target.value()->id)->start(meta);
     }
 
     // ---- 等待状态 --------------------------------------------------------------

@@ -8,16 +8,21 @@
 #include "netherlink/agent/pc_link.hpp"
 #include "netherlink/agent/runtime_hub.hpp"
 #include "netherlink/agent/safaia_bridge.hpp"
+#include "netherlink/common/bytes.hpp"
 #include "netherlink/common/error.hpp"
 #include "netherlink/link/endpoint.hpp"
 #include "netherlink/link/transport_registry.hpp"
 
 #include <android/log.h>
 #include <asio.hpp>
+#include <asio/posix/stream_descriptor.hpp>
 #include <jni.h>
 #include <nlohmann/json.hpp>
+#include <unistd.h>
 
 #include <algorithm>
+#include <array>
+#include <optional>
 #include <vector>
 #include <chrono>
 #include <filesystem>
@@ -79,6 +84,297 @@ std::uint64_t unsignedParam(const json& params, const char* name, const std::uin
     }
     return found->get<std::uint64_t>();
 }
+
+// 实时画面推流通道（kind == "screen.stream"）：
+// 从 :game 进程的 SocketPair 读端异步读取 24 字节 NLSV 帧包，按 MuxSession 信用窗口零拷贝推送至 PC。
+// 网络拥塞信用不足时：MJPEG 仅保留最新 1 帧；H.265/H.264 自动丢弃阻塞的 P 帧并请求硬件编码器瞬发新 IDR 关键帧，彻底消除排队延迟与花屏。
+class ScreenStreamChannel : public std::enable_shared_from_this<ScreenStreamChannel> {
+public:
+    using ForwardFn = std::function<void(const std::string&, const json&, nl::link::RpcReply)>;
+
+    ScreenStreamChannel(
+        asio::io_context& io,
+        std::weak_ptr<nl::link::MuxSession> mux,
+        const std::uint32_t channel,
+        ForwardFn forward
+    )
+        : io_(io), mux_(std::move(mux)), channel_(channel), forward_(std::move(forward)) {}
+
+    ~ScreenStreamChannel() {
+        closePipeOnly();
+    }
+
+    nl::link::ChannelHandlers handlers(const json& meta) {
+        auto self = shared_from_this();
+        asio::post(io_, [self, meta] { self->start(meta); });
+
+        nl::link::ChannelHandlers h;
+        h.onWritable = [weak = weak_from_this()] {
+            if (auto s = weak.lock()) {
+                s->pump();
+            }
+        };
+        h.onData = [weak = weak_from_this()](nl::Bytes payload) {
+            if (auto s = weak.lock()) {
+                s->onControlData(payload);
+            }
+        };
+        // 由 MuxSession 通道表持有强引用直到双方半关闭完成，防止 start() 返回后对象提前析构
+        h.onClosed = [self](const json&) {
+            self->onPeerClosed();
+        };
+        return h;
+    }
+
+private:
+    static constexpr std::size_t kChunkBytes     = 64U * 1024U;
+    static constexpr std::size_t kMaxFrameBytes  = 16U * 1024U * 1024U;
+    static constexpr std::uint8_t kCodecMjpeg    = 3;
+    static constexpr std::uint8_t kFlagKeyframe  = 0x01;
+    static constexpr std::uint8_t kFlagConfig    = 0x02;
+
+    void start(const json& meta) {
+        if (closed_) {
+            return;
+        }
+        auto self = shared_from_this();
+        forward_("game.stream.start", meta, [self](nl::Result<json> result) {
+            self->onStreamStarted(std::move(result));
+        });
+    }
+
+    void onStreamStarted(nl::Result<json> result) {
+        if (!result) {
+            failAndClose(std::string(nl::toString(result.error().code)), result.error().message);
+            return;
+        }
+        json info = std::move(result).value();
+        const int fd = info.value("fd", -1);
+        info.erase("fd");
+        if (fd < 0) {
+            failAndClose("internal_error", "Invalid stream socket descriptor");
+            return;
+        }
+        if (closed_) {
+            ::close(fd);
+            sendControlOp({{"op", "stop"}});
+            return;
+        }
+
+        pipe_.emplace(io_, fd);
+
+        // 发送首包 NLSM 协商元数据，供 PC / Webview 获知实际选中的硬件编码器与画面分辨率
+        const std::string metaText = info.dump(-1, ' ', false, json::error_handler_t::replace);
+        nl::Bytes metaPacket;
+        metaPacket.reserve(8 + metaText.size());
+        metaPacket.push_back('N');
+        metaPacket.push_back('L');
+        metaPacket.push_back('S');
+        metaPacket.push_back('M');
+        nl::appendU32BE(metaPacket, static_cast<std::uint32_t>(metaText.size()));
+        metaPacket.insert(metaPacket.end(), metaText.begin(), metaText.end());
+        queuedMeta_ = std::move(metaPacket);
+        pump();
+        readNextHeader();
+    }
+
+    void readNextHeader() {
+        if (closed_ || !pipe_) {
+            return;
+        }
+        asio::async_read(*pipe_, asio::buffer(header_), [self = shared_from_this()](const asio::error_code& ec, std::size_t) {
+            if (ec || self->closed_) {
+                self->finishFromSource();
+                return;
+            }
+            if (self->header_[0] != 'N' || self->header_[1] != 'L' || self->header_[2] != 'S' || self->header_[3] != 'V') {
+                self->failAndClose("protocol_error", "Invalid NLSV frame header");
+                return;
+            }
+            const std::uint32_t payloadLen =
+                (static_cast<std::uint32_t>(self->header_[20]) << 24) |
+                (static_cast<std::uint32_t>(self->header_[21]) << 16) |
+                (static_cast<std::uint32_t>(self->header_[22]) << 8) |
+                static_cast<std::uint32_t>(self->header_[23]);
+            if (payloadLen == 0 || payloadLen > kMaxFrameBytes) {
+                self->failAndClose("frame_too_large", "Invalid NLSV payload size");
+                return;
+            }
+            self->readingPacket_.resize(24U + payloadLen);
+            std::copy(self->header_.begin(), self->header_.end(), self->readingPacket_.begin());
+            asio::async_read(
+                *self->pipe_,
+                asio::buffer(self->readingPacket_.data() + 24U, payloadLen),
+                [self](const asio::error_code& bodyEc, std::size_t) {
+                    if (bodyEc || self->closed_) {
+                        self->finishFromSource();
+                        return;
+                    }
+                    const std::uint8_t codec = self->header_[4];
+                    const std::uint8_t flags = self->header_[5];
+                    self->enqueueFrame(codec, flags, std::move(self->readingPacket_));
+                    self->readNextHeader();
+                }
+            );
+        });
+    }
+
+    void enqueueFrame(const std::uint8_t codec, const std::uint8_t flags, nl::Bytes packet) {
+        auto mux = mux_.lock();
+        if (!mux || closed_) {
+            return;
+        }
+        if ((flags & kFlagConfig) != 0) {
+            queuedConfig_ = std::move(packet);
+            pump();
+            return;
+        }
+
+        if (codec == kCodecMjpeg) {
+            // MJPEG 帧间独立：只保留最新一帧，绝不排队积压旧帧
+            queuedFrame_ = std::move(packet);
+            pump();
+            return;
+        }
+
+        // H.265 / H.264 帧间依赖状态机
+        const bool isKey = (flags & kFlagKeyframe) != 0;
+        if (waitingKeyframe_ && !isKey) {
+            return; // 丢帧后等待新 IDR 关键帧期间，跳过孤立的 P 帧防止花屏
+        }
+        if (isKey) {
+            queuedFrame_     = std::move(packet);
+            waitingKeyframe_ = false;
+            pump();
+            return;
+        }
+
+        // 普通 P 帧：仅在当前无积压且信用充足时发送；一旦网络拥塞，立即丢弃并请求硬件编码器补发 IDR
+        const bool idle = (activeOutPos_ >= activeOut_.size()) && !queuedMeta_ && !queuedConfig_ && !queuedFrame_;
+        if (idle && mux->credit(channel_) >= packet.size()) {
+            queuedFrame_ = std::move(packet);
+            pump();
+        } else {
+            queuedFrame_.reset();
+            if (!waitingKeyframe_) {
+                waitingKeyframe_ = true;
+                sendControlOp({{"op", "keyframe"}});
+            }
+        }
+    }
+
+    void pump() {
+        auto mux = mux_.lock();
+        if (!mux || closed_) {
+            return;
+        }
+        while (!closed_) {
+            if (activeOutPos_ < activeOut_.size()) {
+                const auto credit = mux->credit(channel_);
+                if (credit == 0) {
+                    return;
+                }
+                const auto take = std::min({credit, kChunkBytes, activeOut_.size() - activeOutPos_});
+                if (!mux->send(channel_, std::span<const std::uint8_t>(activeOut_.data() + activeOutPos_, take))) {
+                    onPeerClosed();
+                    return;
+                }
+                activeOutPos_ += take;
+                continue;
+            }
+            activeOut_.clear();
+            activeOutPos_ = 0;
+
+            if (queuedMeta_) {
+                activeOut_  = std::move(*queuedMeta_);
+                queuedMeta_.reset();
+                continue;
+            }
+            if (queuedConfig_) {
+                activeOut_    = std::move(*queuedConfig_);
+                queuedConfig_.reset();
+                continue;
+            }
+            if (queuedFrame_) {
+                activeOut_   = std::move(*queuedFrame_);
+                queuedFrame_.reset();
+                continue;
+            }
+            break;
+        }
+    }
+
+    void onControlData(const nl::Bytes& payload) {
+        if (closed_ || payload.empty()) {
+            return;
+        }
+        const json cmd = json::parse(payload.begin(), payload.end(), nullptr, false);
+        if (cmd.is_object() && cmd.contains("op")) {
+            sendControlOp(cmd);
+        }
+    }
+
+    void sendControlOp(const json& cmd) {
+        forward_("game.stream.control", cmd, [](nl::Result<json>) {});
+    }
+
+    void onPeerClosed() {
+        if (closed_) {
+            return;
+        }
+        closed_ = true;
+        closePipeOnly();
+        sendControlOp({{"op", "stop"}});
+        if (auto mux = mux_.lock()) {
+            mux->closeChannel(channel_);
+        }
+    }
+
+    void finishFromSource() {
+        if (closed_) {
+            return;
+        }
+        closed_ = true;
+        closePipeOnly();
+        if (auto mux = mux_.lock()) {
+            mux->closeChannel(channel_, {{"ok", true}});
+        }
+    }
+
+    void failAndClose(const std::string& code, const std::string& message) {
+        if (closed_) {
+            return;
+        }
+        closed_ = true;
+        closePipeOnly();
+        if (auto mux = mux_.lock()) {
+            mux->closeChannel(channel_, {{"ok", false}, {"code", code}, {"message", message}});
+        }
+    }
+
+    void closePipeOnly() {
+        if (pipe_) {
+            asio::error_code ignored;
+            pipe_->close(ignored);
+            pipe_.reset();
+        }
+    }
+
+    asio::io_context&                             io_;
+    std::weak_ptr<nl::link::MuxSession>           mux_;
+    std::uint32_t                                 channel_;
+    ForwardFn                                     forward_;
+    std::optional<asio::posix::stream_descriptor> pipe_;
+    std::array<std::uint8_t, 24>                  header_{};
+    nl::Bytes                                     readingPacket_;
+    nl::Bytes                                     activeOut_;
+    std::size_t                                   activeOutPos_ = 0;
+    std::optional<nl::Bytes>                      queuedMeta_;
+    std::optional<nl::Bytes>                      queuedConfig_;
+    std::optional<nl::Bytes>                      queuedFrame_;
+    bool                                          waitingKeyframe_ = false;
+    bool                                          closed_          = false;
+};
 
 class Agent {
 public:
@@ -148,6 +444,7 @@ public:
             };
         }
         // Mod 同步与存档管理（design.md §10）：方法在 io 线程执行，与 appState_ 同线程
+        nl::link::ChannelAcceptor storeAcceptor;
         if (!filesDir_.empty()) {
             nl::agent::StoreOptions store;
             store.filesDir = filesDir_;
@@ -158,10 +455,28 @@ public:
             store.gameState = [this] { return sessions_->snapshot(false); };
             // 上传进度交给 Java 显示同步提示悬浮窗（游戏里、NetherLink 界面上都能看到）
             store.onUploadProgress = [this](const json& event) { forwardEventToJava("sync.progress", event); };
-            acceptChannel_ = nl::agent::addStoreMethods(*methods, std::move(store));
+            storeAcceptor = nl::agent::addStoreMethods(*methods, std::move(store));
         } else {
             __android_log_print(ANDROID_LOG_WARN, kTag, "data dirs not set: sync and world methods are unavailable");
         }
+        acceptChannel_ = [this, storeAcceptor = std::move(storeAcceptor)](
+                             std::weak_ptr<nl::link::MuxSession> mux,
+                             const std::uint32_t channel,
+                             const json& meta
+                         ) -> std::optional<nl::link::ChannelHandlers> {
+            if (meta.value("kind", "") == "screen.stream") {
+                auto stream = std::make_shared<ScreenStreamChannel>(
+                    io_,
+                    std::move(mux),
+                    channel,
+                    [this](const std::string& method, const json& params, nl::link::RpcReply reply) {
+                        forwardToJava(method, params, std::move(reply));
+                    }
+                );
+                return stream->handlers(meta);
+            }
+            return storeAcceptor ? storeAcceptor(std::move(mux), channel, meta) : std::nullopt;
+        };
         // 日志：agent 内 Safaia 的环形缓冲（AI 路线的游戏会话期间与悬浮控制台开启时运行）
         (*methods)["logs"] = [](const json& params, const nl::link::RpcReply& reply) {
             auto&       bridge = safaia();
