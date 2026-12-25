@@ -1,24 +1,30 @@
 import { useEffect, useRef, useState } from 'react';
 
-interface NumberSelectOption {
-  value: number;
+export interface SelectOptionItem<T extends string | number = number> {
+  value: T;
   label: string;
   title?: string;
 }
 
-interface Props {
+interface Props<T extends string | number = number> {
   id: string;
-  value: number;
-  options: NumberSelectOption[];
-  onChange: (value: number) => void;
+  value: T;
+  options: SelectOptionItem<T>[];
+  onChange: (value: T) => void;
+  disabled?: boolean;
+  title?: string;
+  className?: string;
 }
 
-export const NumberSelect: React.FC<Props> = ({
+export function NumberSelect<T extends string | number = number>({
   id,
   value,
   options,
   onChange,
-}) => {
+  disabled = false,
+  title,
+  className = '',
+}: Props<T>): JSX.Element {
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
@@ -27,6 +33,12 @@ export const NumberSelect: React.FC<Props> = ({
     options.findIndex((option) => option.value === value),
   );
   const [activeIndex, setActiveIndex] = useState(selectedIndex);
+
+  useEffect(() => {
+    if (disabled && open) {
+      setOpen(false);
+    }
+  }, [disabled, open]);
 
   useEffect(() => {
     const handlePointerDown = (event: PointerEvent) => {
@@ -50,12 +62,14 @@ export const NumberSelect: React.FC<Props> = ({
   }, [id, open, selectedIndex]);
 
   const selectOption = (index: number) => {
+    if (disabled || !options[index]) return;
     onChange(options[index].value);
     setOpen(false);
     triggerRef.current?.focus();
   };
 
   const moveActive = (direction: 1 | -1) => {
+    if (disabled || options.length === 0) return;
     setActiveIndex((current) => {
       const start = open ? current : selectedIndex;
       return (start + direction + options.length) % options.length;
@@ -64,6 +78,7 @@ export const NumberSelect: React.FC<Props> = ({
   };
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (disabled) return;
     switch (event.key) {
       case 'ArrowDown':
         event.preventDefault();
@@ -102,39 +117,45 @@ export const NumberSelect: React.FC<Props> = ({
     }
   };
 
+  const currentOption = options[selectedIndex];
+  const rootCls = `number-select${open ? ' open' : ''}${disabled ? ' is-disabled' : ''}${className ? ` ${className}` : ''}`;
+
   return (
-    <div ref={rootRef} className={`number-select${open ? ' open' : ''}`}>
+    <div ref={rootRef} className={rootCls}>
       <button
         ref={triggerRef}
         type="button"
         id={id}
+        disabled={disabled}
         className="number-select-trigger"
-        title={options[selectedIndex].title}
+        title={title ?? currentOption?.title}
         role="combobox"
         aria-expanded={open}
         aria-controls={`${id}-listbox`}
         aria-haspopup="listbox"
         aria-activedescendant={open ? `${id}-option-${activeIndex}` : undefined}
-        onClick={() => {
+        onClick={(e) => {
+          e.stopPropagation();
+          if (disabled) return;
           setActiveIndex(selectedIndex);
           setOpen((current) => !current);
         }}
         onKeyDown={handleKeyDown}
       >
-        <span>{options[selectedIndex].label}</span>
+        <span>{currentOption?.label ?? ''}</span>
         <span className="codicon codicon-chevron-down" aria-hidden="true" />
       </button>
 
-      {open && (
+      {open && !disabled && (
         <div
           id={`${id}-listbox`}
           className="number-select-list"
           role="listbox"
-          aria-label={options[selectedIndex].label}
+          aria-label={currentOption?.label ?? ''}
         >
           {options.map((option, index) => (
             <div
-              key={option.value}
+              key={String(option.value)}
               id={`${id}-option-${index}`}
               className={`number-select-option${index === activeIndex ? ' active' : ''}${option.value === value ? ' selected' : ''}`}
               title={option.title}
@@ -142,7 +163,10 @@ export const NumberSelect: React.FC<Props> = ({
               aria-selected={option.value === value}
               onPointerMove={() => setActiveIndex(index)}
               onPointerDown={(event) => event.preventDefault()}
-              onClick={() => selectOption(index)}
+              onClick={(e) => {
+                e.stopPropagation();
+                selectOption(index);
+              }}
             >
               <span>{option.label}</span>
               {option.value === value && (
@@ -154,4 +178,4 @@ export const NumberSelect: React.FC<Props> = ({
       )}
     </div>
   );
-};
+}

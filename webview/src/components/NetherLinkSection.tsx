@@ -3,17 +3,22 @@ import { I18nText } from '../i18n';
 import { usePersistedBoolean } from '../hooks/usePersistedBoolean';
 import {
   BuiltinEmulatorSnapshot,
+  DeviceManagementRevealRequest,
   EmulatorDevicePreset,
+  NetherLinkPairingAddressItem,
   NetherLinkStateSnapshot,
   NetherLinkStreamCodecMode,
   NlkDeviceSummary,
+  RemotePcAgentStatus,
 } from '../types';
 import { vscode } from '../vscode';
+import { NumberSelect } from './NumberSelect';
+import { EmulatorMobileIcon } from './PlatformIcons';
 
 interface Props {
   t: I18nText;
   snapshot: NetherLinkStateSnapshot | null;
-  openPairSignal?: number;
+  revealRequest?: DeviceManagementRevealRequest | null;
 }
 
 function isLivePhase(phase?: string): boolean {
@@ -42,7 +47,7 @@ function sanitizeFpsOption(value?: number): number {
 const QrMatrixSvg: React.FC<{ rows: string[] }> = ({ rows }) => {
   const { totalSize, pathData } = useMemo(() => {
     const size = rows.length;
-    const quiet = 3;
+    const quiet = 1;
     const total = size + quiet * 2;
     const cmds: string[] = [];
     for (let y = 0; y < size; y++) {
@@ -82,6 +87,14 @@ const BuiltinEmulatorCard: React.FC<{
   t: I18nText;
   emu: BuiltinEmulatorSnapshot;
 }> = ({ t, emu }) => {
+  const [dismissedError, setDismissedError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (emu.busyAction || !emu.lastError) {
+      setDismissedError(null);
+    }
+  }, [emu.busyAction, emu.lastError]);
+
   const sendEmu = (action: string, extra: Record<string, unknown> = {}) => {
     vscode.postMessage({ type: 'emulatorAction', action, ...extra });
   };
@@ -126,7 +139,7 @@ const BuiltinEmulatorCard: React.FC<{
         <div className="nl-emu-title-group">
           <div className="nl-emu-title-line">
             <span className="nl-emu-title-main">
-              <span className="codicon codicon-vm-running nl-emu-icon" />
+              <EmulatorMobileIcon className="nl-emu-icon" />
               <strong>{t.builtinEmuTitle}</strong>
             </span>
 
@@ -219,17 +232,19 @@ const BuiltinEmulatorCard: React.FC<{
           {/* 已部署：机型硬件档位 + 右侧启动/停止模拟器按钮 */}
           <div className="nl-emu-spec-row">
             <label className="nl-emu-spec-label">{t.builtinEmuPresetLabel}</label>
-            <select
-              className="nl-device-refresh-select nl-emu-preset-select"
+            <NumberSelect<EmulatorDevicePreset>
+              id="nl-emu-preset-select"
+              className="nl-compact-select nl-emu-preset-dropdown"
               value={emu.preset}
               disabled={busy || isRunning || isTransitioning}
               title={isRunning || isTransitioning ? t.builtinEmuPresetLockedTooltip : undefined}
-              onChange={(e) => sendEmu('setPreset', { preset: e.target.value as EmulatorDevicePreset })}
-            >
-              <option value="low">{t.builtinEmuPresetLow}</option>
-              <option value="mid">{t.builtinEmuPresetMid}</option>
-              <option value="high">{t.builtinEmuPresetHigh}</option>
-            </select>
+              options={[
+                { value: 'low', label: t.builtinEmuPresetLow },
+                { value: 'mid', label: t.builtinEmuPresetMid },
+                { value: 'high', label: t.builtinEmuPresetHigh },
+              ]}
+              onChange={(nextPreset) => sendEmu('setPreset', { preset: nextPreset })}
+            />
 
             {isRunning || emu.vmState === 'stopping' ? (
               <button
@@ -263,11 +278,26 @@ const BuiltinEmulatorCard: React.FC<{
             <div className="nl-sub-actions">
               <button
                 type="button"
-                className={`nl-mini-btn${emu.windowVisible ? ' is-active' : ''}`}
+                className="nl-mini-btn"
+                title={emu.windowVisible && emu.gameRunning ? t.runtimeLogsOpenViewport : undefined}
                 onClick={() => sendEmu('setWindowVisible', { visible: !emu.windowVisible })}
               >
-                <span className={`codicon ${emu.windowVisible ? 'codicon-eye-closed' : 'codicon-window'}`} />
-                <span>{emu.windowVisible ? t.builtinEmuHideWindowBtn : t.builtinEmuShowWindowBtn}</span>
+                <span
+                  className={`codicon ${
+                    emu.windowVisible
+                      ? emu.gameRunning
+                        ? 'codicon-window'
+                        : 'codicon-eye-closed'
+                      : 'codicon-window'
+                  }`}
+                />
+                <span>
+                  {emu.windowVisible
+                    ? emu.gameRunning
+                      ? t.builtinEmuDockToTabBtn
+                      : t.builtinEmuHideWindowBtn
+                    : t.builtinEmuShowWindowBtn}
+                </span>
               </button>
 
               <button
@@ -296,17 +326,424 @@ const BuiltinEmulatorCard: React.FC<{
         </>
       )}
 
-      {emu.lastError ? (
-        <div className="nl-feedback-line is-error">{emu.lastError}</div>
+      {emu.lastError && emu.lastError !== dismissedError ? (
+        <div className="nl-feedback-line is-error is-dismissible" role="alert">
+          <span className="nl-feedback-text">{emu.lastError}</span>
+          <button
+            type="button"
+            className="nl-feedback-close"
+            title={t.dismissNotice}
+            aria-label={t.dismissNotice}
+            onClick={() => {
+              setDismissedError(emu.lastError ?? null);
+              sendEmu('clearError');
+            }}
+          >
+            <span className="codicon codicon-close" />
+          </button>
+        </div>
       ) : null}
     </div>
   );
 };
 
-export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, openPairSignal = 0 }) => {
+function extractEmbeddedPairUri(text: string): string | null {
+  const match = /(?:mcdevbench|netherlink(?:-mcdk)?):\/\/pair\?[^\s"'<>]+/i.exec(text || '');
+  return match ? match[0] : null;
+}
+
+function formatPairingAddressLabel(t: I18nText, item: NetherLinkPairingAddressItem): string {
+  switch (item.kind) {
+    case 'lan':
+      return t.netherlinkAddrKindLan;
+    case 'remote_vpn':
+      return t.netherlinkAddrKindRemoteVpn;
+    case 'public':
+      return t.netherlinkAddrKindPublic;
+    case 'emulator':
+      return t.netherlinkAddrKindEmulator;
+  }
+}
+
+function buildDisplayPairingAddressRows(
+  pairing: NetherLinkStateSnapshot['pairing'],
+): Array<NetherLinkPairingAddressItem & { rowKey: string }> {
+  const source: NetherLinkPairingAddressItem[] =
+    pairing?.addressItems && pairing.addressItems.length > 0
+      ? pairing.addressItems
+      : [
+          ...(pairing?.address
+            ? [
+                {
+                  address: pairing.address,
+                  ip: pairing.address,
+                  kind: 'lan' as const,
+                },
+              ]
+            : []),
+          {
+            address: '10.0.2.2:47120',
+            ip: '10.0.2.2',
+            kind: 'emulator' as const,
+          },
+        ];
+
+  const rows: Array<NetherLinkPairingAddressItem & { rowKey: string }> = [];
+
+  const lanList = source.filter((item) => item.kind === 'lan');
+  if (lanList.length > 0) {
+    lanList.forEach((item, idx) => rows.push({ ...item, rowKey: `lan-${idx}-${item.address}` }));
+  } else {
+    rows.push({ rowKey: 'lan-empty', address: '', ip: '', kind: 'lan' });
+  }
+
+  const remoteList = source.filter((item) => item.kind === 'remote_vpn');
+  if (remoteList.length > 0) {
+    remoteList.forEach((item, idx) =>
+      rows.push({ ...item, rowKey: `remote-${idx}-${item.address}` }),
+    );
+  } else {
+    // 异地组网未启动时保留显示该行，中间地址框留空
+    rows.push({ rowKey: 'remote-empty', address: '', ip: '', kind: 'remote_vpn' });
+  }
+
+  const publicList = source.filter((item) => item.kind === 'public');
+  publicList.forEach((item, idx) =>
+    rows.push({ ...item, rowKey: `public-${idx}-${item.address}` }),
+  );
+
+  const emuList = source.filter((item) => item.kind === 'emulator');
+  if (emuList.length > 0) {
+    emuList.forEach((item, idx) => rows.push({ ...item, rowKey: `emu-${idx}-${item.address}` }));
+  } else {
+    rows.push({
+      rowKey: 'emu-default',
+      address: '10.0.2.2:47120',
+      ip: '10.0.2.2',
+      kind: 'emulator',
+    });
+  }
+
+  return rows;
+}
+
+const RemotePcNodeCard: React.FC<{
+  t: I18nText;
+  status: RemotePcAgentStatus | null | undefined;
+  localDeviceName: string;
+  busy: boolean;
+  busyAction: string | null;
+  onSendAction: (action: string, extra?: Record<string, unknown>) => void;
+}> = ({ t, status, localDeviceName, busy, busyAction, onSendAction }) => {
+  const [hostInput, setHostInput] = useState('');
+  const [codeInput, setCodeInput] = useState('');
+  const [nameInput, setNameInput] = useState(localDeviceName);
+  const [dismissedError, setDismissedError] = useState<string | null>(null);
+  const nameFocusedRef = useRef(false);
+
+  const configured = Boolean(status?.configured);
+  const isOnline = configured && status?.linkState === 'online';
+  const embeddedUri = extractEmbeddedPairUri(hostInput);
+  const isUriInput = Boolean(embeddedUri);
+
+  useEffect(() => {
+    if (busyAction === 'pair-remote-pc' || busyAction === 'reconnect-remote-pc' || !status?.lastError) {
+      setDismissedError(null);
+    }
+  }, [busyAction, status?.lastError]);
+
+  // 未处于手动编辑焦点时，跟随全局设置中的本机名称同步显示
+  useEffect(() => {
+    if (!nameFocusedRef.current && localDeviceName) {
+      setNameInput(localDeviceName);
+    }
+  }, [localDeviceName]);
+
+  // 展开未接入卡片时，请求宿主自动检测系统剪贴板中是否有远程配对链接
+  useEffect(() => {
+    if (configured) {
+      return;
+    }
+    const onMessage = (event: MessageEvent) => {
+      const msg = event.data;
+      if (msg?.type === 'netherlinkClipboardPairUri' && typeof msg.uri === 'string' && msg.uri) {
+        setHostInput((prev) => (prev.trim().length === 0 || msg.manual ? msg.uri : prev));
+      }
+    };
+    window.addEventListener('message', onMessage);
+    onSendAction('inspectClipboardPairingUri', { manual: false });
+    return () => window.removeEventListener('message', onMessage);
+  }, [configured]);
+
+  const commitDeviceNameIfChanged = (raw: string) => {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      setNameInput(localDeviceName);
+      onSendAction('setRemoteDeviceName', { deviceName: '' });
+      return;
+    }
+    if (trimmed !== localDeviceName) {
+      onSendAction('setRemoteDeviceName', { deviceName: trimmed });
+    }
+  };
+
+  let badgeLabel = t.remotePcStateOffline;
+  let badgeTone: 'neutral' | 'ok' | 'warn' | 'err' = 'neutral';
+  if (isOnline) {
+    badgeLabel =
+      typeof status?.rttMs === 'number'
+        ? `${t.remotePcStateOnline} · ${status.rttMs}ms`
+        : t.remotePcStateOnline;
+    badgeTone = 'ok';
+  } else if (configured) {
+    badgeLabel = t.remotePcStateConnecting;
+    badgeTone = 'warn';
+  }
+
+  const canSubmit =
+    !busy &&
+    hostInput.trim().length > 0 &&
+    (isUriInput || codeInput.trim().length >= 4);
+
+  const submitPair = () => {
+    if (!canSubmit) {
+      return;
+    }
+    const finalName = nameInput.trim() || localDeviceName;
+    if (finalName && finalName !== localDeviceName) {
+      onSendAction('setRemoteDeviceName', { deviceName: finalName });
+    }
+    onSendAction('pairRemotePc', {
+      host: embeddedUri ?? hostInput.trim(),
+      code: isUriInput ? undefined : codeInput.trim(),
+      deviceName: finalName || undefined,
+    });
+  };
+
+  return (
+    <div className="nl-emu-card nl-remote-pc-card">
+      <div className="nl-emu-header">
+        <div className="nl-emu-title-group">
+          <div className="nl-emu-title-line">
+            <span className="nl-emu-title-main">
+              <span className="codicon codicon-device-desktop nl-emu-icon" />
+              <strong>{t.remotePcCardTitle}</strong>
+            </span>
+            <span className="nl-emu-badge-group">
+              <span className={`nl-emu-badge tone-${badgeTone}`}>{badgeLabel}</span>
+              {configured && isLivePhase(status?.gamePhase) && (
+                <span className="nl-emu-badge tone-ok">
+                  {status?.gamePhase === 'in_world' ? t.netherlinkInWorld : t.netherlinkLoadingWorld}
+                  {status?.worldName ? ` · ${status.worldName}` : ''}
+                </span>
+              )}
+            </span>
+          </div>
+          <small className="nl-emu-subtitle">{t.remotePcCardSubtitle}</small>
+        </div>
+      </div>
+
+      {configured ? (
+        <>
+          <div className="nl-remote-pc-grid">
+            <label className="nl-remote-pc-label" htmlFor="nl-remote-local-name">
+              {t.remotePcLocalNameLabel}
+            </label>
+            <input
+              id="nl-remote-local-name"
+              type="text"
+              className="nl-remote-pc-input"
+              placeholder={t.remotePcNamePlaceholder}
+              value={nameInput}
+              disabled={busy}
+              onFocus={() => {
+                nameFocusedRef.current = true;
+              }}
+              onChange={(e) => setNameInput(e.target.value)}
+              onBlur={(e) => {
+                nameFocusedRef.current = false;
+                commitDeviceNameIfChanged(e.target.value);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  commitDeviceNameIfChanged(nameInput);
+                  (e.target as HTMLInputElement).blur();
+                }
+              }}
+            />
+          </div>
+
+          <div className="nl-remote-pc-meta">
+            {status?.pairedPcName && (
+              <div className="nl-emu-dir-row">
+                <span className="nl-emu-dir-text">
+                  {t.remotePcPairedMasterLabel}: {status.pairedPcName}
+                  {status.endpoint ? ` (${status.endpoint.replace(/^nl\+tcp:\/\//i, '')})` : ''}
+                </span>
+              </div>
+            )}
+          </div>
+
+          <div className="nl-sub-actions">
+            {!isOnline && (
+              <button
+                type="button"
+                className="nl-mini-btn nl-emu-primary-btn"
+                disabled={busy}
+                onClick={() => onSendAction('reconnectRemotePc')}
+              >
+                <span
+                  className={`codicon ${
+                    busyAction === 'reconnect-remote-pc'
+                      ? 'codicon-loading codicon-modifier-spin'
+                      : 'codicon-refresh'
+                  }`}
+                />
+                <span>{t.remotePcReconnectBtn}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="nl-mini-btn nl-danger-btn"
+              disabled={busy}
+              onClick={() => onSendAction('disconnectRemotePc')}
+            >
+              <span className="codicon codicon-debug-disconnect" />
+              <span>{t.remotePcDisconnectBtn}</span>
+            </button>
+          </div>
+        </>
+      ) : (
+        <div className="nl-remote-pc-form">
+          <div className="nl-remote-pc-grid">
+            <label className="nl-remote-pc-label" htmlFor="nl-remote-local-name">
+              {t.remotePcLocalNameLabel}
+            </label>
+            <input
+              id="nl-remote-local-name"
+              type="text"
+              className="nl-remote-pc-input"
+              placeholder={t.remotePcNamePlaceholder}
+              value={nameInput}
+              disabled={busy}
+              onFocus={() => {
+                nameFocusedRef.current = true;
+              }}
+              onChange={(e) => setNameInput(e.target.value)}
+              onBlur={(e) => {
+                nameFocusedRef.current = false;
+                commitDeviceNameIfChanged(e.target.value);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  commitDeviceNameIfChanged(nameInput);
+                  if (canSubmit) {
+                    submitPair();
+                  } else {
+                    (e.target as HTMLInputElement).blur();
+                  }
+                }
+              }}
+            />
+
+            <label className="nl-remote-pc-label" htmlFor="nl-remote-host-input">
+              {t.remotePcHostLabel}
+            </label>
+            <input
+              id="nl-remote-host-input"
+              type="text"
+              className="nl-remote-pc-input"
+              placeholder={t.remotePcHostPlaceholder}
+              value={hostInput}
+              disabled={busy}
+              onChange={(e) => setHostInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  submitPair();
+                }
+              }}
+            />
+
+            <label className="nl-remote-pc-label" htmlFor="nl-remote-code-input">
+              {t.remotePcCodeLabel}
+            </label>
+            {isUriInput ? (
+              <div className="nl-remote-pc-uri-hint">
+                <span className="codicon codicon-check" />
+                <span>{t.remotePcAutoDetectedLinkHint}</span>
+              </div>
+            ) : (
+              <input
+                id="nl-remote-code-input"
+                type="text"
+                className="nl-remote-pc-input nl-remote-pc-code-full"
+                placeholder={t.remotePcCodePlaceholder}
+                maxLength={16}
+                value={codeInput}
+                disabled={busy}
+                onChange={(e) => setCodeInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    submitPair();
+                  }
+                }}
+              />
+            )}
+          </div>
+
+          <button
+            type="button"
+            className="nl-mini-btn nl-emu-primary-btn"
+            disabled={!canSubmit}
+            onClick={submitPair}
+          >
+            <span
+              className={`codicon ${
+                busyAction === 'pair-remote-pc'
+                  ? 'codicon-loading codicon-modifier-spin'
+                  : 'codicon-plug'
+              }`}
+            />
+            <span>{t.remotePcConnectBtn}</span>
+          </button>
+        </div>
+      )}
+
+      {status?.lastError &&
+      !isOnline &&
+      status.lastError !== dismissedError &&
+      (configured || hostInput.trim().length > 0 || codeInput.trim().length > 0) ? (
+        <div className="nl-feedback-line is-error is-dismissible" role="alert">
+          <span className="nl-feedback-text">{status.lastError}</span>
+          <button
+            type="button"
+            className="nl-feedback-close"
+            title={t.dismissNotice}
+            aria-label={t.dismissNotice}
+            onClick={() => {
+              setDismissedError(status.lastError ?? null);
+              onSendAction('clearError');
+            }}
+          >
+            <span className="codicon codicon-close" />
+          </button>
+        </div>
+      ) : null}
+    </div>
+  );
+};
+
+export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, revealRequest = null }) => {
   const [clusterOpen, setClusterOpen] = usePersistedBoolean('cluster.netherlink', false);
   const [emulatorPanelOpen, setEmulatorPanelOpen] = useState(false);
-  const lastPairSignalRef = useRef(0);
+  const [remotePcPanelOpen, setRemotePcPanelOpen] = useState(false);
+  const [copiedPairUri, setCopiedPairUri] = useState(false);
+  const [copiedAddr, setCopiedAddr] = useState<string | null>(null);
+  const lastRevealSeqRef = useRef(0);
   const detailsRef = useRef<HTMLDetailsElement>(null);
 
   const devices = snapshot?.devices ?? [];
@@ -315,39 +752,70 @@ export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, openPairSignal
   const pairingOpen = Boolean(snapshot?.pairing?.open);
   const builtinEmu = snapshot?.builtinEmulator;
   const emuSupported = Boolean(builtinEmu?.supported);
-  const fallbackCodecMode = sanitizeCodecMode(snapshot?.streamCodecMode);
-  const fallbackFps = sanitizeFpsOption(snapshot?.streamFps);
+  const remotePcStatus = snapshot?.remotePcAgent;
+  const localDeviceName = snapshot?.localDeviceName || remotePcStatus?.deviceName || 'PC';
+
+  // 三个子页面严格互斥：当宿主侧配对面板打开时，自动收起模拟器与远程设备接入面板
+  useEffect(() => {
+    if (pairingOpen) {
+      setEmulatorPanelOpen(false);
+      setRemotePcPanelOpen(false);
+    }
+  }, [pairingOpen]);
 
   const sendAction = (action: string, extra: Record<string, unknown> = {}) => {
     vscode.postMessage({ type: 'netherlinkAction', action, ...extra });
   };
 
   useEffect(() => {
-    if (openPairSignal > lastPairSignalRef.current) {
-      lastPairSignalRef.current = openPairSignal;
+    if (revealRequest && revealRequest.seq > lastRevealSeqRef.current) {
+      lastRevealSeqRef.current = revealRequest.seq;
       setClusterOpen(true);
-      setEmulatorPanelOpen(false);
-      if (!pairingOpen) {
-        sendAction('pair');
+      if (revealRequest.mode === 'emulator' && emuSupported) {
+        if (pairingOpen) {
+          sendAction('closePairing');
+        }
+        setRemotePcPanelOpen(false);
+        setEmulatorPanelOpen(true);
+      } else if (revealRequest.mode === 'pair') {
+        setEmulatorPanelOpen(false);
+        setRemotePcPanelOpen(false);
+        if (!pairingOpen) {
+          sendAction('pair');
+        }
       }
-      window.requestAnimationFrame(() => {
-        detailsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-      });
+      const scrollTarget = () => {
+        detailsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      };
+      window.requestAnimationFrame(scrollTarget);
+      const timer = window.setTimeout(scrollTarget, 240);
+      return () => window.clearTimeout(timer);
     }
-  }, [openPairSignal, pairingOpen, setClusterOpen]);
+  }, [revealRequest, emuSupported, pairingOpen, setClusterOpen]);
 
   let statusText = t.netherlinkUnpaired;
   if (pairingOpen) {
     statusText = t.netherlinkPairingBadge;
   } else if (activeDevice) {
     if (activeDevice.online) {
-      statusText = activeDevice.route === 'usb' ? t.netherlinkOnlineUsb : t.netherlinkOnlineLan;
+      statusText =
+        activeDevice.route === 'usb'
+          ? t.netherlinkOnlineUsb
+          : activeDevice.route === 'remote'
+            ? t.netherlinkOnlineRemote
+            : t.netherlinkOnlineLan;
     } else {
       statusText = t.netherlinkOffline;
     }
   }
 
-  const subtitleText = activeDevice ? `${activeDevice.name} · ${statusText}` : statusText;
+  const onlineCount = devices.filter((d) => d.online).length;
+  const extraOnlineSuffix = activeDevice && activeDevice.online && onlineCount > 1
+    ? ` (+${onlineCount - 1})`
+    : '';
+  const subtitleText = activeDevice
+    ? `${activeDevice.name}${extraOnlineSuffix} · ${statusText}`
+    : statusText;
 
   return (
     <details
@@ -357,15 +825,19 @@ export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, openPairSignal
       onToggle={(e) => {
         const nextOpen = e.currentTarget.open;
         setClusterOpen(nextOpen);
-        if (!nextOpen) {
-          if (pairingOpen) {
-            sendAction('closePairing');
-          }
-          setEmulatorPanelOpen(false);
-        }
       }}
     >
-      <summary>
+      <summary
+        onClick={() => {
+          if (clusterOpen) {
+            if (pairingOpen) {
+              sendAction('closePairing');
+            }
+            setEmulatorPanelOpen(false);
+            setRemotePcPanelOpen(false);
+          }
+        }}
+      >
         <span className="settings-cluster-leading">
           <span className="settings-cluster-icon">
             <span className="codicon codicon-device-mobile"></span>
@@ -395,13 +867,33 @@ export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, openPairSignal
                   const routeLabel = dev.online
                     ? dev.route === 'usb'
                       ? t.netherlinkOnlineUsb
-                      : t.netherlinkOnlineLan
+                      : dev.route === 'remote'
+                        ? t.netherlinkOnlineRemote
+                        : t.netherlinkOnlineLan
                     : t.netherlinkOffline;
-                  const devCodecMode = sanitizeCodecMode(
-                    snapshot?.deviceCodecModes?.[dev.id] ?? fallbackCodecMode,
+                  const rawDevCodecMode = sanitizeCodecMode(
+                    snapshot?.deviceCodecModes?.[dev.id] ?? 'auto',
                   );
+                  // 安卓模拟器与远程 Windows PC 节点均采用零延迟 MJPEG 帧流，不展示无效手机硬编选项
+                  const isMjpegOnlyDevice = Boolean(dev.isEmulator || dev.isRemotePc);
+                  const devCodecMode: NetherLinkStreamCodecMode =
+                    isMjpegOnlyDevice && (rawDevCodecMode === 'h265' || rawDevCodecMode === 'h264')
+                      ? 'mjpeg'
+                      : rawDevCodecMode;
+                  const codecOptions: Array<{ value: NetherLinkStreamCodecMode; label: string }> =
+                    isMjpegOnlyDevice
+                      ? [
+                          { value: 'auto', label: t.netherlinkCodecAuto },
+                          { value: 'mjpeg', label: 'MJPEG' },
+                        ]
+                      : [
+                          { value: 'auto', label: t.netherlinkCodecAuto },
+                          { value: 'h265', label: 'H.265' },
+                          { value: 'h264', label: 'H.264' },
+                          { value: 'mjpeg', label: 'MJPEG' },
+                        ];
                   const devFps = sanitizeFpsOption(
-                    snapshot?.deviceStreamFps?.[dev.id] ?? fallbackFps,
+                    snapshot?.deviceStreamFps?.[dev.id] ?? 0,
                   );
                   const activeStreamCodec = snapshot?.streamCodecs?.[dev.id];
                   const streamCodecBadge =
@@ -428,11 +920,17 @@ export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, openPairSignal
                       }}
                     >
                       <span className="nl-paired-radio" aria-hidden="true" />
-                      <span
-                        className={`codicon codicon-device-mobile nl-paired-icon${
-                          dev.online ? ' is-online' : ''
-                        }`}
-                      />
+                      {dev.isEmulator ? (
+                        <EmulatorMobileIcon
+                          className={`nl-paired-icon${dev.online ? ' is-online' : ''}`}
+                        />
+                      ) : (
+                        <span
+                          className={`codicon ${
+                            dev.isRemotePc ? 'codicon-device-desktop' : 'codicon-device-mobile'
+                          } nl-paired-icon${dev.online ? ' is-online' : ''}`}
+                        />
+                      )}
                       <div className="nl-paired-meta">
                         <span className="nl-paired-name" title={dev.name}>
                           {dev.name}
@@ -447,42 +945,54 @@ export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, openPairSignal
                       </div>
 
                       <div className="nl-device-stream-controls" onClick={(e) => e.stopPropagation()}>
-                        <select
-                          className="nl-device-refresh-select"
+                        {dev.agentOutdated && (
+                          <button
+                            type="button"
+                            className="nl-connector-update-pill"
+                            title={t.netherlinkConnectorUpdateTooltip}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              sendAction('updateConnector', { deviceId: dev.id });
+                            }}
+                          >
+                            <span className="codicon codicon-cloud-download" />
+                            <span>{t.netherlinkConnectorUpdateBadge}</span>
+                          </button>
+                        )}
+
+                        <NumberSelect<NetherLinkStreamCodecMode>
+                          id={`nl-codec-${dev.id}`}
+                          className="nl-compact-select nl-stream-mini-dropdown"
                           title={t.netherlinkCodecTooltip}
                           value={devCodecMode}
-                          onChange={(e) => {
-                            e.stopPropagation();
+                          options={codecOptions}
+                          onChange={(nextCodec) => {
                             sendAction('setStreamConfig', {
                               deviceId: dev.id,
-                              codecMode: e.target.value,
+                              codecMode: nextCodec,
                             });
                           }}
-                        >
-                          <option value="auto">{t.netherlinkCodecAuto}</option>
-                          <option value="h265">H.265</option>
-                          <option value="h264">H.264</option>
-                          <option value="mjpeg">MJPEG</option>
-                        </select>
+                        />
 
-                        <select
-                          className="nl-device-refresh-select"
+                        <NumberSelect<number>
+                          id={`nl-fps-${dev.id}`}
+                          className="nl-compact-select nl-stream-mini-dropdown"
                           title={t.netherlinkFpsTooltip}
-                          value={String(devFps)}
-                          onChange={(e) => {
-                            e.stopPropagation();
+                          value={devFps}
+                          options={[
+                            { value: 0, label: t.netherlinkFpsAuto },
+                            { value: 60, label: '60 FPS' },
+                            { value: 45, label: '45 FPS' },
+                            { value: 30, label: '30 FPS' },
+                            { value: 15, label: '15 FPS' },
+                          ]}
+                          onChange={(nextFps) => {
                             sendAction('setStreamConfig', {
                               deviceId: dev.id,
-                              fps: Number(e.target.value),
+                              fps: nextFps,
                             });
                           }}
-                        >
-                          <option value="0">{t.netherlinkFpsAuto}</option>
-                          <option value="60">60 FPS</option>
-                          <option value="45">45 FPS</option>
-                          <option value="30">30 FPS</option>
-                          <option value="15">15 FPS</option>
-                        </select>
+                        />
                       </div>
 
                       <button
@@ -502,18 +1012,18 @@ export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, openPairSignal
                 })}
               </div>
             ) : (
-              !pairingOpen && !emulatorPanelOpen && <div className="nl-hint-card">{t.netherlinkNoDeviceHint}</div>
+              <div className="nl-hint-card">{t.netherlinkNoDeviceHint}</div>
             )}
 
-            {/* 操作行：添加设备（或取消添加） + 添加模拟器（或取消添加） */}
-            <div className="nl-sub-actions nl-top-actions">
+            {/* 同行三选一操作栏：添加设备 / 添加模拟器 / 作为远程设备接入（同时仅展开 1 个，展开后均显示“收起”） */}
+            <div className={`nl-sub-actions nl-top-actions${emuSupported ? ' is-three' : ''}`}>
               {pairingOpen ? (
                 <button
                   type="button"
                   className="nl-mini-btn is-active"
                   onClick={() => sendAction('closePairing')}
                 >
-                  <span className="codicon codicon-close"></span>
+                  <span className="codicon codicon-chevron-up"></span>
                   <span>{t.netherlinkPairCancelAddBtn}</span>
                 </button>
               ) : (
@@ -521,8 +1031,11 @@ export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, openPairSignal
                   type="button"
                   className="nl-mini-btn"
                   disabled={busy}
+                  title={t.netherlinkPairAddDeviceBtn}
                   onClick={() => {
                     setEmulatorPanelOpen(false);
+                    setRemotePcPanelOpen(false);
+                    setCopiedPairUri(false);
                     sendAction('pair');
                   }}
                 >
@@ -538,68 +1051,173 @@ export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, openPairSignal
                     className="nl-mini-btn is-active"
                     onClick={() => setEmulatorPanelOpen(false)}
                   >
-                    <span className="codicon codicon-close"></span>
+                    <span className="codicon codicon-chevron-up"></span>
                     <span>{t.netherlinkCancelAddEmulatorBtn}</span>
                   </button>
                 ) : (
                   <button
                     type="button"
                     className="nl-mini-btn"
+                    title={t.netherlinkAddEmulatorBtn}
                     onClick={() => {
                       if (pairingOpen) {
                         sendAction('closePairing');
                       }
+                      setRemotePcPanelOpen(false);
                       setEmulatorPanelOpen(true);
                     }}
                   >
-                    <span className="codicon codicon-vm"></span>
+                    <span className="codicon codicon-add"></span>
                     <span>{t.netherlinkAddEmulatorBtn}</span>
                   </button>
                 )
               )}
+
+              {remotePcPanelOpen ? (
+                <button
+                  type="button"
+                  className="nl-mini-btn is-active"
+                  onClick={() => setRemotePcPanelOpen(false)}
+                >
+                  <span className="codicon codicon-chevron-up"></span>
+                  <span>{t.netherlinkCancelRemotePcBtn}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="nl-mini-btn"
+                  title={t.netherlinkRemotePcBtn}
+                  onClick={() => {
+                    if (pairingOpen) {
+                      sendAction('closePairing');
+                    }
+                    setEmulatorPanelOpen(false);
+                    setRemotePcPanelOpen(true);
+                  }}
+                >
+                  <span
+                    className={`codicon codicon-device-desktop${
+                      remotePcStatus?.configured && remotePcStatus.linkState === 'online'
+                        ? ' nl-btn-online-icon'
+                        : ''
+                    }`}
+                  />
+                  <span>{t.netherlinkRemotePcBtn}</span>
+                </button>
+              )}
             </div>
 
-            {/* 无弹窗内嵌二维码添加新设备面板（内含手机端 APK 导出与 USB 数据线配对切换） */}
+            {/* 1. 添加新设备配对面板（左二维码 + 右配对码与带独立复制按钮的分类 IP 栏 + 底部 APK/USB/远程配对链接） */}
             {pairingOpen && snapshot?.pairing && (
               <div className="nl-pairing-box">
                 <div className="nl-qr-panel">
-                  {snapshot.pairing.qrRows && snapshot.pairing.qrRows.length > 0 && (
-                    <>
-                      <div className="nl-qr-wrap">
-                        <QrMatrixSvg rows={snapshot.pairing.qrRows} />
-                        <button
-                          type="button"
-                          className={`nl-qr-refresh-overlay${
-                            snapshot.busyAction === 'pair' ? ' is-spinning' : ''
-                          }`}
-                          disabled={busy}
-                          title={t.netherlinkRefreshQrTooltip}
-                          aria-label={t.netherlinkRefreshQrTooltip}
-                          onClick={() => sendAction('refreshQr')}
-                        >
-                          <span
-                            className={`codicon ${
-                              snapshot.busyAction === 'pair'
-                                ? 'codicon-loading codicon-modifier-spin'
-                                : 'codicon-refresh'
+                  <div className="nl-pairing-hero">
+                    {snapshot.pairing.qrRows && snapshot.pairing.qrRows.length > 0 && (
+                      <div className="nl-pairing-qr-col">
+                        <div className="nl-qr-wrap">
+                          <QrMatrixSvg rows={snapshot.pairing.qrRows} />
+                          <button
+                            type="button"
+                            className={`nl-qr-refresh-overlay${
+                              snapshot.busyAction === 'pair' ? ' is-spinning' : ''
                             }`}
-                          />
-                        </button>
+                            disabled={busy}
+                            title={t.netherlinkRefreshQrTooltip}
+                            aria-label={t.netherlinkRefreshQrTooltip}
+                            onClick={() => sendAction('refreshQr')}
+                          >
+                            <span
+                              className={`codicon ${
+                                snapshot.busyAction === 'pair'
+                                  ? 'codicon-loading codicon-modifier-spin'
+                                  : 'codicon-refresh'
+                              }`}
+                            />
+                          </button>
+                        </div>
+                        <div className="nl-pairing-qr-caption">{t.netherlinkPairScanQrHint}</div>
                       </div>
-                      <div className="nl-pairing-label">{t.netherlinkPairScanQrHint}</div>
-                    </>
-                  )}
+                    )}
 
-                  {snapshot.pairing.code && (
-                    <div className="nl-pairing-code-row">
-                      <span className="nl-pairing-label">{t.netherlinkPairCodeLabel}:</span>
-                      <strong className="nl-pairing-code-inline">{snapshot.pairing.code}</strong>
+                    <div className="nl-pairing-info-col">
+                      <div className="nl-pairing-kv-grid">
+                        {snapshot.pairing.code && (
+                          <>
+                            <span className="nl-pairing-kv-label">
+                              {t.netherlinkPairCodeShortLabel}
+                            </span>
+                            <div className="nl-pairing-kv-box is-code">
+                              {snapshot.pairing.code}
+                            </div>
+                            <button
+                              type="button"
+                              className="nl-pairing-kv-btn"
+                              disabled={busy}
+                              title={t.netherlinkRefreshQrTooltip}
+                              aria-label={t.netherlinkRefreshQrTooltip}
+                              onClick={() => sendAction('refreshQr')}
+                            >
+                              <span
+                                className={`codicon ${
+                                  snapshot.busyAction === 'pair'
+                                    ? 'codicon-loading codicon-modifier-spin'
+                                    : 'codicon-refresh'
+                                }`}
+                              />
+                            </button>
+                          </>
+                        )}
+
+                        {buildDisplayPairingAddressRows(snapshot.pairing).map((item) => {
+                          const hasAddr = item.address.length > 0;
+                          const isCopied = hasAddr && copiedAddr === item.address;
+                          return (
+                            <React.Fragment key={item.rowKey}>
+                              <span className="nl-pairing-kv-label">
+                                {formatPairingAddressLabel(t, item)}
+                              </span>
+                              <div
+                                className={`nl-pairing-kv-box${hasAddr ? '' : ' is-empty'}`}
+                                title={hasAddr ? item.address : undefined}
+                              >
+                                {item.address}
+                              </div>
+                              <button
+                                type="button"
+                                className="nl-pairing-kv-btn"
+                                disabled={!hasAddr}
+                                title={
+                                  !hasAddr
+                                    ? undefined
+                                    : isCopied
+                                      ? t.netherlinkAddrCopiedHint
+                                      : `${t.netherlinkAddrCopyTooltip} (${item.address})`
+                                }
+                                aria-label={
+                                  hasAddr
+                                    ? `${t.netherlinkAddrCopyTooltip} ${item.address}`
+                                    : formatPairingAddressLabel(t, item)
+                                }
+                                onClick={() => {
+                                  if (!hasAddr) {
+                                    return;
+                                  }
+                                  sendAction('copyText', { text: item.address });
+                                  setCopiedAddr(item.address);
+                                  window.setTimeout(() => {
+                                    setCopiedAddr((cur) => (cur === item.address ? null : cur));
+                                  }, 1500);
+                                }}
+                              >
+                                <span
+                                  className={`codicon ${isCopied ? 'codicon-check' : 'codicon-copy'}`}
+                                />
+                              </button>
+                            </React.Fragment>
+                          );
+                        })}
+                      </div>
                     </div>
-                  )}
-
-                  <div className="nl-pairing-addrs">
-                    {snapshot.pairing.address && <span>LAN: {snapshot.pairing.address}</span>}
-                    <span>{t.netherlinkEmulatorAddrHint}</span>
                   </div>
 
                   <div className="nl-pairing-usb-row">
@@ -625,7 +1243,7 @@ export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, openPairSignal
                     {snapshot.pairing.viaUsb ? (
                       <button
                         type="button"
-                        className="nl-mini-btn is-active"
+                        className="nl-mini-btn"
                         disabled={busy}
                         onClick={() => sendAction('cancelUsbPair')}
                       >
@@ -643,16 +1261,47 @@ export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, openPairSignal
                         <span>{t.netherlinkPairUsbActionBtn}</span>
                       </button>
                     )}
+
+                    {(snapshot.pairing.shareUri || snapshot.pairing.uri) && (
+                      <button
+                        type="button"
+                        className="nl-mini-btn"
+                        disabled={busy}
+                        title={t.netherlinkCopyPairUriTooltip}
+                        onClick={() => {
+                          sendAction('copyText', {
+                            text: snapshot.pairing?.shareUri || snapshot.pairing?.uri,
+                          });
+                          setCopiedPairUri(true);
+                          window.setTimeout(() => setCopiedPairUri(false), 2000);
+                        }}
+                      >
+                        <span className={`codicon ${copiedPairUri ? 'codicon-check' : 'codicon-copy'}`} />
+                        <span>{copiedPairUri ? t.netherlinkCopyPairUriDone : t.netherlinkCopyPairUriBtn}</span>
+                      </button>
+                    )}
                   </div>
                 </div>
               </div>
             )}
 
-            {/* 点击“添加模拟器”后展开的内置安卓模拟器部署与管理面板 */}
-            {emuSupported && emulatorPanelOpen && builtinEmu && (
+            {/* 2. 安卓模拟器部署与管理面板（与另外两个面板严格互斥） */}
+            {!pairingOpen && emuSupported && emulatorPanelOpen && builtinEmu && (
               <BuiltinEmulatorCard
                 t={t}
                 emu={builtinEmu}
+              />
+            )}
+
+            {/* 3. 作为远程设备接入面板（与另外两个面板严格互斥） */}
+            {!pairingOpen && !emulatorPanelOpen && remotePcPanelOpen && (
+              <RemotePcNodeCard
+                t={t}
+                status={remotePcStatus}
+                localDeviceName={localDeviceName}
+                busy={busy}
+                busyAction={snapshot?.busyAction ?? null}
+                onSendAction={sendAction}
               />
             )}
           </>

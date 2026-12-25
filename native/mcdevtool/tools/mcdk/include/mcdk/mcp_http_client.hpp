@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include <functional>
 #include <string>
 
 #include <nlohmann/json.hpp>
@@ -14,6 +16,7 @@ namespace mcdk {
         struct Options {
             std::string host;
             int         port = 0;
+            std::string authToken;
             std::string clientName;
             std::string clientVersion;
             int         connectTimeoutSeconds    = 1;
@@ -23,8 +26,10 @@ namespace mcdk {
 
         explicit McpHttpClient(Options options);
 
-        [[nodiscard]] bool connected() const noexcept { return mConnected; }
-        void               disconnect();
+        [[nodiscard]] bool               connected() const noexcept { return mConnected; }
+        [[nodiscard]] const std::string& sessionId() const noexcept { return mSessionId; }
+        [[nodiscard]] int                lastHttpStatus() const noexcept { return mLastHttpStatus; }
+        void                             disconnect();
         // 通知服务端结束会话再断开；不调用时服务端要等闲置超时才回收。
         void               close();
         [[nodiscard]] int  nextId() noexcept { return mNextId++; }
@@ -37,12 +42,18 @@ namespace mcdk {
         bool ping();
         // 不带 id 的通知不解析响应，response 置空对象。
         bool post(const Json& request, Json& response, std::string& error);
+        // 阻塞订阅 Streamable HTTP `GET /mcp` SSE 下行通知流，直到连接关闭或 stopRequested 置位。
+        bool listenEventStream(
+            const std::function<void(const Json&)>& onNotification,
+            const std::atomic<bool>&                stopRequested
+        );
 
     private:
         Options     mOptions;
         std::string mSessionId;
-        bool        mConnected = false;
-        int         mNextId    = 1;
+        bool        mConnected      = false;
+        int         mLastHttpStatus = 0;
+        int         mNextId         = 1;
     };
 
 } // namespace mcdk

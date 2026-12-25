@@ -1,6 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { dynamicLibraryManager } from '../native/dynamicLibraryManager';
+import { dynamicLibraryManager, invokeKoffiAsync } from '../native/dynamicLibraryManager';
 
 export interface ManageEmulatorWindowsResult {
     ok: boolean;
@@ -9,12 +9,17 @@ export interface ManageEmulatorWindowsResult {
     hiddenConsoles: number;
     hiddenTools: number;
     parked: boolean;
+    stopRequested: boolean;
 }
+
+const manageEmuFnCache = new WeakMap<object, any>();
+const shutdownEmuFnCache = new WeakMap<object, any>();
 
 export async function manageEmulatorWindowsNative(
     extensionPath: string,
     runtimeRoot: string,
-    hideMainWindow: boolean
+    hideMainWindow: boolean,
+    focusWhenShown = false
 ): Promise<ManageEmulatorWindowsResult | null> {
     if (process.platform !== 'win32' || process.arch !== 'x64' || !runtimeRoot) {
         return null;
@@ -24,12 +29,18 @@ export async function manageEmulatorWindowsNative(
         return null;
     }
 
+    const modeFlag = hideMainWindow ? 1 : focusWhenShown ? -1 : 0;
+
     try {
         const rawJson = await dynamicLibraryManager.run(libPath, library => {
-            const fn = library.func(
-                'const char* mcdk_api_emu_manage_windows_json(const char* runtime_root_utf8, int hide_main_window)'
-            );
-            return fn(runtimeRoot, hideMainWindow ? 1 : 0) as string | null;
+            let fn = manageEmuFnCache.get(library);
+            if (!fn) {
+                fn = library.func(
+                    'const char* mcdk_api_emu_manage_windows_json(const char* runtime_root_utf8, int hide_main_window)'
+                );
+                manageEmuFnCache.set(library, fn);
+            }
+            return invokeKoffiAsync<string | null>(fn, runtimeRoot, modeFlag);
         });
         if (!rawJson) {
             return null;
@@ -45,8 +56,31 @@ export async function manageEmulatorWindowsNative(
             hiddenConsoles: Number(parsed.hiddenConsoles) || 0,
             hiddenTools: Number(parsed.hiddenTools) || 0,
             parked: Boolean(parsed.parked),
+            stopRequested: Boolean(parsed.stopRequested),
         };
     } catch {
         return null;
+    }
+}
+
+export async function shutdownEmulatorWindowsNative(extensionPath: string): Promise<void> {
+    if (process.platform !== 'win32' || process.arch !== 'x64') {
+        return;
+    }
+    const libPath = path.join(extensionPath, 'bin', 'native', 'windows', 'x64', 'mcdk-api.dll');
+    if (!fs.existsSync(libPath)) {
+        return;
+    }
+    try {
+        await dynamicLibraryManager.run(libPath, library => {
+            let fn = shutdownEmuFnCache.get(library);
+            if (!fn) {
+                fn = library.func('void mcdk_api_emu_shutdown(void)');
+                shutdownEmuFnCache.set(library, fn);
+            }
+            return invokeKoffiAsync<void>(fn);
+        });
+    } catch {
+        // ignore during shutdown
     }
 }

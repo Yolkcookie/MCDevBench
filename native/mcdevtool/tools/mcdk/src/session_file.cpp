@@ -69,11 +69,11 @@ namespace mcdk {
         if (length > 1) {
             std::wstring value(length - 1, L'\0');
             if (GetEnvironmentVariableW(L"LOCALAPPDATA", value.data(), length) == length - 1 && !value.empty()) {
-                return fs::path(value) / "mcdk";
+                return fs::path(value) / "MCDevBench";
             }
         }
 #endif
-        return fs::temp_directory_path() / "mcdk";
+        return fs::temp_directory_path() / "MCDevBench";
     }
 
     fs::path projectStorageDirectory(const fs::path& projectRoot) {
@@ -169,7 +169,8 @@ namespace mcdk {
 
                             if (record) {
                                 const auto defaultLane = (lanesDir / fs::u8path(record->name)).lexically_normal();
-                                if (record->lane == "addons" && fs::exists(defaultLane, error)) {
+                                const bool isTransientSubSession = record->name.rfind("sub-", 0) == 0;
+                                if (record->lane == "addons" && !isTransientSubSession && fs::exists(defaultLane, error)) {
                                     protectedLanes.insert(defaultLane);
                                     continue;
                                 }
@@ -257,6 +258,9 @@ namespace mcdk {
             {"configFingerprint", record.configFingerprint},
             {"readyCount", record.readyCount},
         };
+        if (!record.mcpAuthToken.empty()) {
+            json["mcpAuthToken"] = record.mcpAuthToken;
+        }
         if (!record.launch.empty()) {
             json["launch"] = Json::parse(record.launch, nullptr, false);
         }
@@ -305,6 +309,7 @@ namespace mcdk {
         record.worldFolderName = json.value("worldFolderName", "");
         record.mcpHost         = json.value("mcpHost", "");
         record.mcpPort         = json.value("mcpPort", 0);
+        record.mcpAuthToken    = json.value("mcpAuthToken", "");
         record.lane            = json.value("lane", "");
         record.laneRoot        = json.value("laneRoot", "");
         record.configFingerprint = json.value("configFingerprint", "");

@@ -2,19 +2,32 @@ import * as assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
     BUNDLED_NETHERLINK_APK_NAME,
+    BUNDLED_NETHERLINK_MIN_AGENT_VERSION,
     BUNDLED_NETHERLINK_VERSION_CODE,
     NETHERLINK_ANDROID_PACKAGE,
     NETHERLINK_DEFAULT_PORT,
     NETHERLINK_PAIR_URI_PREFIX,
+    buildShareablePairingUri,
     clampRelativeCoord,
+    classifyNlkDeviceRoute,
+    classifyPairingAddresses,
     convertNlkLogRecord,
+    decryptPairingUri,
+    encryptPairingUri,
     extractPairingOffer,
     formatNlkExecOutput,
     isApkSignatureConflictError,
+    isConnectorAgentOutdated,
     isNlkGamePhaseLive,
+    isRemoteWindowsPcDevice,
+    localizeRemotePcLinkError,
     parseDumpsysPackageVersionCode,
     parseNlkJsonOutput,
+    parseRemotePcAgentStatus,
+    pickLaunchTargetDevice,
+    pickSyncTargetDevices,
     pickTargetDevice,
+    resolvePairingCompletion,
     summarizeSyncResult,
 } from './protocol';
 
@@ -149,10 +162,222 @@ describe('NetherLink protocol helpers', () => {
             parseDumpsysPackageVersionCode('    versionCode=5 minSdk=28 targetSdk=28\n    versionName=0.1.2'),
             5
         );
-        assert.equal(NETHERLINK_ANDROID_PACKAGE, 'dev.netherlink.mcdk');
+        assert.equal(NETHERLINK_ANDROID_PACKAGE, 'dev.mcdevbench.app');
         assert.equal(NETHERLINK_DEFAULT_PORT, 47120);
-        assert.equal(NETHERLINK_PAIR_URI_PREFIX, 'netherlink-mcdk://pair?v=1');
-        assert.equal(BUNDLED_NETHERLINK_APK_NAME, 'NetherLink-MCDK-0.2.4.apk');
-        assert.equal(BUNDLED_NETHERLINK_VERSION_CODE, 9);
+        assert.equal(NETHERLINK_PAIR_URI_PREFIX, 'mcdevbench://pair?v=1');
+        assert.equal(BUNDLED_NETHERLINK_APK_NAME, 'MCDevBench-0.3.0.apk');
+        assert.equal(BUNDLED_NETHERLINK_VERSION_CODE, 20);
+        assert.equal(BUNDLED_NETHERLINK_MIN_AGENT_VERSION, '0.3.0');
+        assert.equal(isConnectorAgentOutdated('0.2.4'), true);
+        assert.equal(isConnectorAgentOutdated('v0.1.2'), true);
+        assert.equal(isConnectorAgentOutdated('0.3.0'), false);
+        assert.equal(isConnectorAgentOutdated('0.3.1'), false);
+        assert.equal(isConnectorAgentOutdated(''), false);
+    });
+
+    it('keeps pairing QR panel open when an existing phone is already online until a new device pairs', () => {
+        const existingPhone = { id: 'phone-1', name: 'Xiaomi 14', online: true, paired: true };
+        const baseline = new Set(['phone-1']);
+
+        // 已有实体手机在线且新设备尚未扫码时，配对二维码必须保持打开，不能被已在线设备误关闭
+        const keepOpen = resolvePairingCompletion({
+            daemonPairingOpen: true,
+            devices: [existingPhone],
+            baselineOnlineIds: baseline,
+        });
+        assert.equal(keepOpen.shouldDismiss, false);
+        assert.equal(keepOpen.newlyOnlineDevice, undefined);
+
+        // 第二台新设备配对上线后，自动收起二维码并返回新设备以便自动选中
+        const secondPhone = { id: 'phone-2', name: 'Pixel 9', online: true, paired: true };
+        const pairedSecond = resolvePairingCompletion({
+            daemonPairingOpen: true,
+            devices: [existingPhone, secondPhone],
+            baselineOnlineIds: baseline,
+        });
+        assert.equal(pairedSecond.shouldDismiss, true);
+        assert.equal(pairedSecond.newlyOnlineDevice?.id, 'phone-2');
+
+        // daemon 报告配对口关闭（超时或主动取消）时，正常收起二维码
+        const closedByDaemon = resolvePairingCompletion({
+            daemonPairingOpen: false,
+            devices: [existingPhone],
+            baselineOnlineIds: baseline,
+        });
+        assert.equal(closedByDaemon.shouldDismiss, true);
+    });
+
+    it('schedules multi-device launch and concurrent hot-reload targets', () => {
+        const phoneA = {
+            id: 'phone-a',
+            name: 'Phone A',
+            online: true,
+            paired: true,
+            game: { phase: 'in_world' },
+        };
+        const phoneB = {
+            id: 'phone-b',
+            name: 'Phone B',
+            online: true,
+            paired: true,
+            game: { phase: 'none' },
+        };
+        const offlinePhoneC = {
+            id: 'phone-c',
+            name: 'Phone C',
+            online: false,
+            paired: true,
+            game: { phase: 'none' },
+        };
+
+        // 选中的 Phone A 已在运行游戏，而 Phone B 在线且空闲：再次点击“运行游戏”自动调度启动 Phone B
+        assert.equal(
+            pickLaunchTargetDevice([phoneA, phoneB, offlinePhoneC], 'phone-a')?.id,
+            'phone-b'
+        );
+
+        // 用户显式选中空闲在线的 Phone B：直接启动 Phone B
+        assert.equal(
+            pickLaunchTargetDevice([phoneA, phoneB, offlinePhoneC], 'phone-b')?.id,
+            'phone-b'
+        );
+
+        // 用户显式选中离线的 Phone C：保留返回离线的 Phone C 以便弹出离线提示
+        assert.equal(
+            pickLaunchTargetDevice([phoneA, phoneB, offlinePhoneC], 'phone-c')?.id,
+            'phone-c'
+        );
+
+        // 多台设备同时在线运行游戏时，全局同步自动覆盖全部运行中的在线设备
+        const phoneBLive = { ...phoneB, game: { phase: 'in_world' } };
+        const syncTargets = pickSyncTargetDevices([phoneA, phoneBLive, offlinePhoneC], 'phone-a');
+        assert.deepEqual(
+            syncTargets.map(d => d.id),
+            ['phone-a', 'phone-b']
+        );
+
+        // 指定单台 deviceIdOverride 时，仅返回该目标设备
+        const singleTarget = pickSyncTargetDevices([phoneA, phoneBLive], 'phone-a', 'phone-b');
+        assert.deepEqual(
+            singleTarget.map(d => d.id),
+            ['phone-b']
+        );
+    });
+
+    it('classifies USB, private LAN, and Tailscale/public remote routes accurately', () => {
+        assert.equal(classifyNlkDeviceRoute('usb', '127.0.0.1:54321', false), 'usb');
+        assert.equal(classifyNlkDeviceRoute('lan', '192.168.31.88:50123', false), 'lan');
+        assert.equal(classifyNlkDeviceRoute('lan', '10.0.0.15:40111', false), 'lan');
+        assert.equal(classifyNlkDeviceRoute('lan', '172.20.10.2:49999', false), 'lan');
+        assert.equal(classifyNlkDeviceRoute('lan', '100.99.253.117:58166', false), 'remote');
+        assert.equal(classifyNlkDeviceRoute('lan', '[fd7a:115c:a1e0::5]:51111', false), 'remote');
+        assert.equal(classifyNlkDeviceRoute('lan', '171.111.180.43:28322', false), 'remote');
+        assert.equal(classifyNlkDeviceRoute('lan', '100.99.253.117:58166', true), 'lan');
+    });
+
+    it('identifies remote Windows PC nodes and normalizes pc-agent status snapshots', () => {
+        assert.equal(isRemoteWindowsPcDevice(null), false);
+        assert.equal(isRemoteWindowsPcDevice({ platform: 'android' }), false);
+        assert.equal(isRemoteWindowsPcDevice({ platform: 'windows_pc' }), true);
+        assert.equal(isRemoteWindowsPcDevice({ isRemotePc: true }), true);
+
+        const parsed = parseRemotePcAgentStatus({
+            running: true,
+            configured: true,
+            device_id: 'pcnode001',
+            device_name: 'Office PC (PC)',
+            endpoints: ['nl+tcp://100.64.10.2:47120'],
+            paired_pc: { id: 'master01', name: 'Studio Master' },
+            mcdk_available: true,
+            capture_available: true,
+            link: {
+                state: 'online',
+                endpoint: 'nl+tcp://100.64.10.2:47120',
+                rtt_ms: 18,
+            },
+            game: {
+                phase: 'in_world',
+                world_name: 'remote_test_world',
+            },
+        });
+        assert.equal(parsed?.running, true);
+        assert.equal(parsed?.configured, true);
+        assert.equal(parsed?.deviceId, 'pcnode001');
+        assert.equal(parsed?.deviceName, 'Office PC (PC)');
+        assert.equal(parsed?.linkState, 'online');
+        assert.equal(parsed?.endpoint, 'nl+tcp://100.64.10.2:47120');
+        assert.equal(parsed?.pairedPcName, 'Studio Master');
+        assert.equal(parsed?.rttMs, 18);
+        assert.equal(parsed?.gamePhase, 'in_world');
+        assert.equal(parsed?.worldName, 'remote_test_world');
+        assert.equal(parsed?.mcdkAvailable, true);
+        assert.equal(parsed?.captureAvailable, true);
+        assert.equal(parsed?.lastError, null);
+        assert.match(
+            localizeRemotePcLinkError('The link token was not accepted', true) || '',
+            /配对码或配对链接无效或已过期/
+        );
+        assert.equal(
+            localizeRemotePcLinkError('The link token was not accepted', false),
+            'The link token was not accepted'
+        );
+    });
+
+    it('classifies pairing addresses with adapter labels and filters proxy/virtual noise', () => {
+        const items = classifyPairingAddresses(
+            ['198.18.0.1', '100.64.245.60', '172.24.16.1', '192.168.31.74', '10.0.2.2'],
+            47120,
+            {
+                '198.18.0.1': 'Meta',
+                '100.64.245.60': 'Tailscale',
+                '172.24.16.1': 'vEthernet (WSL)',
+                '192.168.31.74': 'WLAN',
+            }
+        );
+        assert.deepEqual(items, [
+            {
+                address: '192.168.31.74:47120',
+                ip: '192.168.31.74',
+                kind: 'lan',
+                adapter: 'WLAN',
+            },
+            {
+                address: '100.64.245.60:47120',
+                ip: '100.64.245.60',
+                kind: 'remote_vpn',
+                adapter: 'Tailscale',
+            },
+            {
+                address: '10.0.2.2:47120',
+                ip: '10.0.2.2',
+                kind: 'emulator',
+            },
+        ]);
+
+        const fixedNonce = Buffer.from('000102030405060708090a0b', 'hex');
+        const shareUri = buildShareablePairingUri(
+            'mcdevbench://pair?v=1&ep=nl%2Btcp://10.0.2.2:47120&ep=nl%2Btcp://100.64.10.2:47120&ot=abc123token',
+            'Studio PC',
+            fixedNonce
+        );
+        assert.equal(
+            shareUri,
+            'mcdevbench://pair?c=AQABAgMEBQYHCAkKC4Ih0elKr7hgMtRbuDDsbHteVtlQCAANXxIEsXAIi2iboe9y0uYNlyLOU-9bP5XgYgNDNO-K3y0RJsWvdmW0oxc2tC335fbEFXFlpdkg'
+        );
+        assert.equal(shareUri?.includes('100.64.10.2'), false);
+        assert.equal(shareUri?.includes('Studio'), false);
+        assert.equal(shareUri?.includes('abc123token'), false);
+        assert.equal(
+            decryptPairingUri(shareUri!),
+            'mcdevbench://pair?v=1&ep=nl%2Btcp://100.64.10.2:47120&ot=abc123token&pc=Studio%20PC'
+        );
+
+        // 随机 Nonce 每次加密结果不同且篡改后验签拒绝
+        const r1 = encryptPairingUri('mcdevbench://pair?v=1&ep=nl%2Btcp://192.168.1.5:47120&ot=xyz');
+        const r2 = encryptPairingUri('mcdevbench://pair?v=1&ep=nl%2Btcp://192.168.1.5:47120&ot=xyz');
+        assert.notEqual(r1, r2);
+        assert.equal(decryptPairingUri(r1), 'mcdevbench://pair?v=1&ep=nl%2Btcp://192.168.1.5:47120&ot=xyz');
+        assert.equal(decryptPairingUri(r2), 'mcdevbench://pair?v=1&ep=nl%2Btcp://192.168.1.5:47120&ot=xyz');
+        assert.equal(decryptPairingUri(`${r1.slice(0, -1)}${r1.endsWith('A') ? 'B' : 'A'}`), null);
     });
 });

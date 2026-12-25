@@ -292,8 +292,8 @@ public final class AgentService extends Service {
     private Notification buildNotification(String title, String text, boolean gameRunning) {
         NotificationManager manager = getSystemService(NotificationManager.class);
         if (manager.getNotificationChannel(CHANNEL_ID) == null) {
-            NotificationChannel channel = new NotificationChannel(CHANNEL_ID, "NetherLink 后台服务", NotificationManager.IMPORTANCE_LOW);
-            channel.setDescription("保持与电脑的连接，并管理游戏进程");
+            NotificationChannel channel = new NotificationChannel(CHANNEL_ID, "MCDevBench 后台服务", NotificationManager.IMPORTANCE_LOW);
+            channel.setDescription("保持与电脑端 VS Code 的连接并管理测试游戏");
             channel.setShowBadge(false);
             manager.createNotificationChannel(channel);
         }

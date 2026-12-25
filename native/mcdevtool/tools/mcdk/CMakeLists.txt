@@ -98,6 +98,7 @@ add_library(mcdk_runtime STATIC
     src/game_process/logging.cpp
     src/game_process/platform.cpp
     src/host_bridge.cpp
+    src/host_daemon.cpp
     src/mcp_server.cpp
     src/plugin_host/abi_layout_check.cpp
     src/plugin_host/event_bus.cpp

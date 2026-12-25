@@ -1,6 +1,5 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import * as jsonc from 'jsonc-parser';
 import { reconcileProjectMcdevJsonOnDisk } from '../config/versionFingerprint';
 import { McdevConfig, McdevGameRules } from '../types';
 import { sanitizeWorldFolderName } from '../utils/worldName';
@@ -240,12 +239,15 @@ export async function applyGameRulesToLevelDatFile(
     }
 
     const serialized = serializeBedrockLevelDat(doc);
-    const tempPath = `${levelDatPath}.mcdev-tmp-${process.pid}`;
+    const tempPath = `${levelDatPath}.mcdev-tmp-${process.pid}-${Date.now().toString(36)}`;
     await fs.promises.writeFile(tempPath, serialized);
     try {
-        await fs.promises.rename(tempPath, levelDatPath);
-    } catch {
-        await fs.promises.writeFile(levelDatPath, serialized);
+        try {
+            await fs.promises.rename(tempPath, levelDatPath);
+        } catch {
+            await fs.promises.writeFile(levelDatPath, serialized);
+        }
+    } finally {
         await fs.promises.unlink(tempPath).catch(() => undefined);
     }
     return true;
@@ -260,6 +262,23 @@ function resolveCandidateLevelDatPaths(worldFolderName: string): string[] {
         path.join(appData, 'MinecraftPE_Netease', 'minecraftWorlds', worldFolderName, 'level.dat'),
         path.join(appData, 'MinecraftPE_Netease', 'games', 'com.netease', 'minecraftWorlds', worldFolderName, 'level.dat')
     ];
+}
+
+function hasCustomWorldMapTemplate(workspacePath: string): boolean {
+    try {
+        if (fs.existsSync(path.join(workspacePath, 'level.dat'))) {
+            return true;
+        }
+        const entries = fs.readdirSync(workspacePath, { withFileTypes: true });
+        for (const entry of entries) {
+            if (entry.isDirectory() && fs.existsSync(path.join(workspacePath, entry.name, 'level.dat'))) {
+                return true;
+            }
+        }
+    } catch {
+        // ignore
+    }
+    return false;
 }
 
 /**
@@ -277,20 +296,22 @@ export async function prepareWorldGameRulesForLaunch(
     let config: McdevConfig = {};
     try {
         const reconciled = await reconcileProjectMcdevJsonOnDisk(workspacePath);
-        if (reconciled.configExists && reconciled.rawText) {
-            const parsed: unknown = jsonc.parse(reconciled.rawText);
-            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-                config = parsed as McdevConfig;
-            }
+        if (reconciled.configExists) {
+            config = reconciled.businessConfig as McdevConfig;
         }
     } catch (error) {
         console.warn('[MCDevTools] 读取 .mcdev.json 游戏规则失败，将按默认规则处理:', error);
     }
 
-    const rules = config.game_rules ?? {};
+    const rules = (config.game_rules && typeof config.game_rules === 'object' && !Array.isArray(config.game_rules))
+        ? config.game_rules
+        : {};
+    const isCustomMapProject = hasCustomWorldMapTemplate(workspacePath);
 
-    const rawFolder = (config.world_folder_name || config.world_name || '').trim();
-    const worldFolderName = sanitizeWorldFolderName(rawFolder || fallbackWorkspaceName);
+    const rawFolderVal = typeof config.world_folder_name === 'string' && config.world_folder_name.trim()
+        ? config.world_folder_name.trim()
+        : (typeof config.world_name === 'string' ? config.world_name.trim() : '');
+    const worldFolderName = sanitizeWorldFolderName(rawFolderVal || fallbackWorkspaceName);
     const candidatePaths = resolveCandidateLevelDatPaths(worldFolderName);
     if (candidatePaths.length === 0) {
         return undefined;
@@ -299,38 +320,47 @@ export async function prepareWorldGameRulesForLaunch(
     const existingPath = candidatePaths.find(candidate => fs.existsSync(candidate));
     const effectiveResetWorld = config.reset_world ?? true;
 
-    // 已存在世界且显式关闭了重置世界：启动前按“显式规则 + 默认值回退”同步（无差异时不写盘）
+    // 已存在世界且显式关闭了重置世界：仅写入用户在 .mcdev.json 中显式指定的规则键，绝不覆盖游戏内 /gamerule 或地图原有规则
     if (existingPath && !effectiveResetWorld) {
-        try {
-            await applyGameRulesToLevelDatFile(existingPath, rules, { fillDefaults: true });
-        } catch (error) {
-            console.warn('[MCDevTools] 启动前写入 level.dat 扩展游戏规则失败:', error);
+        if (Object.keys(rules).length > 0) {
+            try {
+                await applyGameRulesToLevelDatFile(existingPath, rules, { fillDefaults: false });
+            } catch (error) {
+                console.warn('[MCDevTools] 启动前写入 level.dat 扩展游戏规则失败:', error);
+            }
         }
         return undefined;
     }
 
-    // 世界尚不存在或勾选了 reset_world：等待 mcdk.exe 生成新的 level.dat 后立即同步默认规则（如默认显示坐标）与自定义扩展规则
-    let previousMtimeMs = 0;
+    // 玩法地图项目若未配置任何显式 game_rules，不篡改地图自带的 level.dat
+    if (isCustomMapProject && Object.keys(rules).length === 0) {
+        return undefined;
+    }
+
+    // 记录旧存档的 ctimeMs 与字节快照，避免玩法地图 copy_file 保留源 mtimeMs 导致相等跳过
+    let previousSignature = '';
     if (existingPath) {
         try {
-            previousMtimeMs = (await fs.promises.stat(existingPath)).mtimeMs;
+            const st = await fs.promises.stat(existingPath);
+            previousSignature = `${st.mtimeMs}:${st.ctimeMs}:${st.size}`;
         } catch {
-            previousMtimeMs = 0;
+            previousSignature = '';
         }
     }
 
     return () => {
-        void pollAndApplyAfterWorldCreated(candidatePaths, rules, previousMtimeMs);
+        void pollAndApplyAfterWorldCreated(candidatePaths, rules, previousSignature, !isCustomMapProject);
     };
 }
 
 async function pollAndApplyAfterWorldCreated(
     candidatePaths: string[],
     rules: McdevGameRules,
-    previousMtimeMs: number
+    previousSignature: string,
+    fillDefaults: boolean
 ): Promise<void> {
     const deadline = Date.now() + 8_000;
-    const intervalMs = 50;
+    const intervalMs = 15;
 
     while (Date.now() < deadline) {
         await new Promise(resolve => setTimeout(resolve, intervalMs));
@@ -340,11 +370,12 @@ async function pollAndApplyAfterWorldCreated(
                 if (stat.size < 16) {
                     continue;
                 }
-                if (previousMtimeMs > 0 && stat.mtimeMs === previousMtimeMs) {
+                const curSig = `${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}`;
+                if (previousSignature && curSig === previousSignature) {
                     continue;
                 }
                 await applyGameRulesToLevelDatFile(candidate, rules, {
-                    fillDefaults: true,
+                    fillDefaults,
                     isFreshWorld: true
                 });
                 return;

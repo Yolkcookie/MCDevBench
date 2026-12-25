@@ -11,23 +11,30 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
-import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import dev.netherlink.BuildConfig;
 import dev.netherlink.R;
 import dev.netherlink.agent.BootReceiver;
+import dev.netherlink.app.ui.OreDialog;
 import dev.netherlink.app.ui.Palette;
 import dev.netherlink.app.ui.Ui;
 
-/** 设置：外观、连接偏好、诊断信息、首次向导与版本。 */
+/**
+ * MCDevBench 手机端 VS Code 同款设置与关于中心：
+ * - 外观主题（跟随系统 / 明亮模式 / 暗黑模式）
+ * - 连接设置（开机自动连接电脑）
+ * - 更新与维护（在线检查更新、恢复默认设置）
+ * - 关于与许可（关于 MCDevBench、开源许可、GitHub 仓库）
+ */
 public final class SettingsActivity extends NlActivity {
-    private static final String GITHUB_URL = "https://github.com/GitHub-Zero123/NetherLink";
-    private static final String[] THEMES = {"跟随系统", "浅色", "深色"};
-    private static final String[] ACCENTS = {"跟随壁纸", "经典蓝"};
+    private static final String GITHUB_URL = UpdateChecker.GITHUB_REPO_URL;
+    private static final String[] THEMES = {"跟随系统", "明亮模式", "暗黑模式"};
 
     private Ui ui;
+    private boolean checkingUpdate;
+    private TextView updateSubView;
 
     @Override
     protected void onCreate(Bundle saved) {
@@ -37,96 +44,165 @@ public final class SettingsActivity extends NlActivity {
         setContentView(buildLayout());
     }
 
+    private LinearLayout settingsGroupCard() {
+        LinearLayout card = ui.card();
+        card.setPadding(ui.dp(10), ui.dp(4), ui.dp(10), ui.dp(4));
+        return card;
+    }
+
     private View buildLayout() {
         Palette p = ui.palette;
         LinearLayout root = ui.column();
         root.setBackgroundColor(p.background);
-        LinearLayout bar = ui.row();
-        bar.setPadding(ui.dp(4), ui.dp(8), ui.dp(8), ui.dp(4));
-        bar.addView(ui.iconButton(R.drawable.ic_arrow_left, "返回", v -> finish()));
-        bar.addView(ui.text("设置", 22, p.text, true), ui.start(Ui.weight(), 4));
-        root.addView(bar, Ui.fill());
+        root.addView(ui.topBar("设置", this::finish), Ui.fill());
 
         ScrollView scroll = new ScrollView(this);
         LinearLayout body = ui.column();
-        body.setPadding(ui.dp(16), ui.dp(8), ui.dp(16), ui.dp(24));
-        body.setClipToPadding(false);
+        body.setPadding(ui.dp(14), ui.dp(10), ui.dp(14), ui.dp(24));
         scroll.addView(body);
         root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        body.addView(sectionLabel("外观"));
-        LinearLayout appearance = ui.card();
-        appearance.addView(ui.text("主题", 16, p.text, true));
-        appearance.addView(ui.caption("跟随系统时，随手机的深色模式自动切换"), ui.top(Ui.fill(), 4));
-        appearance.addView(ui.segmented(THEMES, Appearance.theme(this), this::selectTheme), ui.top(Ui.fill(), 14));
-        appearance.addView(ui.divider(), ui.top(Ui.fill(), 20));
-        appearance.addView(ui.text("强调色", 16, p.text, true), ui.top(Ui.fill(), 20));
-        boolean wallpaper = Appearance.supportsWallpaperAccent();
-        appearance.addView(ui.caption(wallpaper ? "跟随壁纸时，按壁纸配色自动取色"
-                : "当前系统不支持壁纸取色（需要 Android 12 及以上），使用经典蓝"), ui.top(Ui.fill(), 4));
-        LinearLayout accents = ui.segmented(ACCENTS, wallpaper ? Appearance.accent(this) : Appearance.ACCENT_CLASSIC,
-                wallpaper ? this::selectAccent : null);
-        accents.setAlpha(wallpaper ? 1f : 0.5f);
-        appearance.addView(accents, ui.top(Ui.fill(), 14));
-        appearance.addView(swatches(), ui.top(Ui.fill(), 16));
-        body.addView(appearance, ui.top(Ui.fill(), 8));
+        // 1. 外观主题
+        body.addView(sectionLabel("外观主题"));
+        LinearLayout themeCard = ui.card();
+        themeCard.setPadding(ui.dp(12), ui.dp(12), ui.dp(12), ui.dp(12));
+        themeCard.addView(ui.segmented(THEMES, Appearance.theme(this), this::selectTheme), Ui.fill());
+        body.addView(themeCard, ui.top(Ui.fill(), 6));
 
-        body.addView(sectionLabel("连接"), ui.top(Ui.fill(), 20));
-        body.addView(connectionCard(), ui.top(Ui.fill(), 8));
+        // 2. 连接设置
+        body.addView(sectionLabel("连接设置"), ui.top(Ui.fill(), 14));
+        body.addView(connectionCard(), ui.top(Ui.fill(), 6));
 
-        body.addView(sectionLabel("其他"), ui.top(Ui.fill(), 20));
-        LinearLayout other = ui.card();
-        other.setPadding(ui.dp(16), ui.dp(4), ui.dp(16), ui.dp(4));
-        other.addView(ui.listRow(R.drawable.ic_activity, p.textSecondary, "诊断信息", "游戏会话时间线与后台服务状态", null,
-                v -> startActivity(new Intent(this, DiagnosticsActivity.class))), Ui.fill());
-        other.addView(ui.listRow(R.drawable.ic_cube, p.textSecondary, "重新运行首次向导", "重新确认 dev 版、后台权限与电脑连接", null,
-                v -> startActivity(new Intent(this, OnboardingActivity.class))), Ui.fill());
-        View repoRow = ui.listRow(R.drawable.ic_link, p.textSecondary, "开源仓库（GitHub）",
-                "github.com/GitHub-Zero123/NetherLink · 长按复制", null, v -> openGitHub());
+        // 3. 更新与维护
+        body.addView(sectionLabel("更新与维护"), ui.top(Ui.fill(), 14));
+        LinearLayout maint = settingsGroupCard();
+
+        TextView curBadge = ui.pill("v" + BuildConfig.VERSION_NAME, p.accentContainer, p.onAccentContainer);
+        LinearLayout checkUpdateRow = ui.listRow(
+                R.drawable.ic_activity,
+                p.accent,
+                "检查更新",
+                "连接 GitHub Releases 检测最新版连接器与扩展",
+                curBadge,
+                v -> performUpdateCheck()
+        );
+        if (checkUpdateRow.getChildAt(1) instanceof LinearLayout) {
+            LinearLayout texts = (LinearLayout) checkUpdateRow.getChildAt(1);
+            if (texts.getChildCount() > 1 && texts.getChildAt(1) instanceof TextView) {
+                updateSubView = (TextView) texts.getChildAt(1);
+            }
+        }
+        maint.addView(checkUpdateRow, Ui.fill());
+        maint.addView(ui.divider(), Ui.fill());
+        maint.addView(ui.listRow(
+                R.drawable.ic_trash,
+                p.danger,
+                "恢复默认设置",
+                "将外观主题与开机自动连接偏好恢复为出厂默认状态",
+                null,
+                v -> confirmResetDefaults()
+        ), Ui.fill());
+        body.addView(maint, ui.top(Ui.fill(), 6));
+
+        // 4. 关于与许可
+        body.addView(sectionLabel("关于与许可"), ui.top(Ui.fill(), 14));
+        LinearLayout about = settingsGroupCard();
+
+        about.addView(ui.listRow(
+                R.drawable.ic_cube,
+                p.accent,
+                "关于 MCDevBench",
+                "版本 v" + BuildConfig.VERSION_NAME + " · Android " + Build.VERSION.RELEASE + " · 架构与致谢",
+                null,
+                v -> showAboutDialog()
+        ), Ui.fill());
+        about.addView(ui.divider(), Ui.fill());
+
+        about.addView(ui.listRow(
+                R.drawable.ic_layers,
+                p.accent,
+                "开源许可",
+                "MIT License & BSD 3-Clause License 及第三方声明",
+                null,
+                v -> startActivity(new Intent(this, LicenseActivity.class))
+        ), Ui.fill());
+        about.addView(ui.divider(), Ui.fill());
+
+        View repoRow = ui.listRow(
+                R.drawable.ic_link,
+                p.accent,
+                "开源仓库（GitHub）",
+                "github.com/Yolkcookie/MCDevTool · 长按复制链接",
+                null,
+                v -> openUrl(GITHUB_URL)
+        );
         repoRow.setOnLongClickListener(v -> {
             copyGitHubUrl("已复制仓库地址");
             return true;
         });
-        other.addView(repoRow, Ui.fill());
-        TextView version = ui.text(BuildConfig.VERSION_NAME, 15, p.textSecondary, false);
-        other.addView(ui.listRow(R.drawable.ic_help, p.textSecondary, "版本", "Android " + Build.VERSION.RELEASE, version, null), Ui.fill());
-        body.addView(other, ui.top(Ui.fill(), 8));
+        about.addView(repoRow, Ui.fill());
+
+        body.addView(about, ui.top(Ui.fill(), 6));
         return root;
     }
 
     private LinearLayout connectionCard() {
         Palette p = ui.palette;
-        LinearLayout card = ui.card();
-        card.setPadding(ui.dp(16), ui.dp(4), ui.dp(16), ui.dp(4));
-        Switch toggle = new Switch(this);
+        LinearLayout card = settingsGroupCard();
+
+        Ui.OreSwitch toggle = ui.oreSwitch(BootReceiver.isEnabled(this), null);
         toggle.setContentDescription("开机自动连接电脑");
-        toggle.setChecked(BootReceiver.isEnabled(this));
-        card.addView(ui.listRow(R.drawable.ic_power, p.textSecondary, "开机自动连接电脑",
-                "手机重启或应用更新后，自动连接已配对的电脑。关闭不影响手动打开后的重连。",
-                toggle, v -> {
-                    if (toggle.isEnabled()) toggle.performClick();
-                }), Ui.fill());
-        View systemSettings = ui.listRow(R.drawable.ic_activity, p.textSecondary, "系统自启动设置",
-                "部分手机还需在系统中允许自启动", null, v -> ReadinessUi.openAutostart(this));
-        systemSettings.setVisibility(toggle.isChecked() ? View.VISIBLE : View.GONE);
+
+        View divider = ui.divider();
+        View systemSettings = ui.listRow(
+                R.drawable.ic_settings,
+                p.textSecondary,
+                "系统自启动权限",
+                "部分手机系统需在权限管理中允许本应用自启动",
+                null,
+                v -> ReadinessUi.openAutostart(this)
+        );
+        boolean initialOn = toggle.isChecked();
+        divider.setVisibility(initialOn ? View.VISIBLE : View.GONE);
+        systemSettings.setVisibility(initialOn ? View.VISIBLE : View.GONE);
+
+        card.addView(ui.listRow(
+                R.drawable.ic_power,
+                p.accent,
+                "开机自动连接电脑",
+                "设备重启或应用更新后自动重连已配对的电脑",
+                toggle,
+                v -> {
+                    if (toggle.isEnabled()) {
+                        toggle.performClick();
+                    }
+                }
+        ), Ui.fill());
+        card.addView(divider, Ui.fill());
         card.addView(systemSettings, Ui.fill());
-        toggle.setOnCheckedChangeListener((button, enabled) -> {
-            if (!button.isEnabled()) return;
-            button.setEnabled(false);
+
+        toggle.setOnCheckedChangeListener((sw, enabled) -> {
+            if (!sw.isEnabled()) {
+                return;
+            }
+            sw.setEnabled(false);
             new Thread(() -> {
                 try {
                     BootReceiver.setEnabled(getApplicationContext(), enabled);
                 } catch (SecurityException | IllegalArgumentException e) {
-                    android.util.Log.w("NetherLink", "Cannot update boot receiver", e);
+                    android.util.Log.w("MCDevBench", "Cannot update boot receiver", e);
                 }
                 runOnUiThread(() -> {
-                    if (isDestroyed()) return;
+                    if (isDestroyed()) {
+                        return;
+                    }
                     boolean saved = BootReceiver.isEnabled(this);
                     if (saved != enabled) {
-                        button.setChecked(saved);
+                        sw.setChecked(saved, false);
                         Toast.makeText(this, "未能更改开机自动连接设置", Toast.LENGTH_SHORT).show();
                     }
-                    button.setEnabled(true);
+                    sw.setEnabled(true);
+                    divider.setVisibility(saved ? View.VISIBLE : View.GONE);
                     systemSettings.setVisibility(saved ? View.VISIBLE : View.GONE);
                 });
             }, "save-boot-setting").start();
@@ -134,51 +210,158 @@ public final class SettingsActivity extends NlActivity {
         return card;
     }
 
+    private void selectTheme(int theme) {
+        Appearance.setTheme(this, theme);
+        markAppearanceApplied();
+        ui = new Ui(this, Palette.of(this));
+        Screens.applyWindow(this, ui.palette);
+        setContentView(buildLayout());
+    }
+
+    private void performUpdateCheck() {
+        if (checkingUpdate) {
+            return;
+        }
+        checkingUpdate = true;
+        if (updateSubView != null) {
+            updateSubView.setText("正在连接 GitHub 检查最新版本…");
+        }
+        UpdateChecker.checkAsync(result -> {
+            checkingUpdate = false;
+            if (isDestroyed()) {
+                return;
+            }
+            if (updateSubView != null) {
+                updateSubView.setText("连接 GitHub Releases 检测最新版连接器与扩展");
+            }
+            switch (result.status) {
+                case UPDATE_AVAILABLE: {
+                    String msg = "发现新版本 MCDevBench v" + result.latestVersion
+                            + "（当前已安装 v" + result.currentVersion + "）！";
+                    if (result.notes != null && !result.notes.isEmpty()) {
+                        msg += "\n\n更新摘要：\n" + result.notes;
+                    }
+                    OreDialog.show(
+                            this,
+                            ui,
+                            "发现新版本 v" + result.latestVersion,
+                            msg,
+                            "稍后",
+                            null,
+                            "前往下载更新",
+                            false,
+                            () -> openUrl(result.downloadUrl)
+                    );
+                    break;
+                }
+                case UP_TO_DATE:
+                    OreDialog.show(
+                            this,
+                            ui,
+                            "已是最新版本",
+                            "当前安装的 MCDevBench v" + result.currentVersion + " 已是最新发布版本。",
+                            null,
+                            null,
+                            "确定",
+                            false,
+                            null
+                    );
+                    break;
+                case NO_RELEASE:
+                    OreDialog.show(
+                            this,
+                            ui,
+                            "版本状态",
+                            "当前运行版本为 MCDevBench v" + result.currentVersion + "（GitHub 仓库暂无更高正式版 Release）。",
+                            "关闭",
+                            null,
+                            "访问仓库",
+                            false,
+                            () -> openUrl(GITHUB_URL)
+                    );
+                    break;
+                case ERROR:
+                default:
+                    OreDialog.show(
+                            this,
+                            ui,
+                            "检查更新失败",
+                            "无法连接 GitHub Releases：" + (result.errorMessage != null ? result.errorMessage : "网络异常")
+                                    + "\n\n您也可以直接在浏览器中打开 Releases 页面查看。",
+                            "取消",
+                            null,
+                            "打开 Releases",
+                            false,
+                            () -> openUrl(UpdateChecker.RELEASES_PAGE_URL)
+                    );
+                    break;
+            }
+        });
+    }
+
+    private void confirmResetDefaults() {
+        OreDialog.show(
+                this,
+                ui,
+                "恢复默认设置？",
+                "将把外观主题恢复为「跟随系统」，并关闭开机自动连接电脑（已配对的电脑记录保留不变，如需解绑可在主页点击断开）。",
+                "取消",
+                null,
+                "恢复默认",
+                true,
+                () -> {
+                    Appearance.resetDefaults(this);
+                    new Thread(() -> {
+                        try {
+                            BootReceiver.setEnabled(getApplicationContext(), false);
+                        } catch (Throwable ignored) {
+                            // ignore
+                        }
+                        runOnUiThread(() -> {
+                            if (isDestroyed()) {
+                                return;
+                            }
+                            Toast.makeText(this, "已恢复为默认设置", Toast.LENGTH_SHORT).show();
+                            markAppearanceApplied();
+                            ui = new Ui(this, Palette.of(this));
+                            Screens.applyWindow(this, ui.palette);
+                            setContentView(buildLayout());
+                        });
+                    }, "reset-defaults").start();
+                }
+        );
+    }
+
+    private void showAboutDialog() {
+        String info = "MCDevBench v" + BuildConfig.VERSION_NAME
+                + " (build " + BuildConfig.VERSION_CODE + ")\n"
+                + "包名：" + getPackageName() + "\n"
+                + "系统：Android " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ")\n\n"
+                + "面向网易《我的世界》模组开发的跨端同步热重载与低延迟投屏调试连接器。\n\n"
+                + "维护者：Yolkcookie\n"
+                + "上游致谢：Zero123、Dofes";
+        OreDialog.show(
+                this,
+                ui,
+                "关于 MCDevBench",
+                info,
+                "关闭",
+                null,
+                "打开 GitHub",
+                false,
+                () -> openUrl(GITHUB_URL)
+        );
+    }
+
     private TextView sectionLabel(String text) {
         TextView label = ui.label(text);
-        label.setTextColor(ui.palette.textTertiary);
-        label.setPadding(ui.dp(8), ui.dp(8), 0, 0);
+        label.setPadding(ui.dp(4), ui.dp(4), 0, 0);
         return label;
     }
 
-    /** 当前配色的预览：强调色、容器色与成功色。 */
-    private LinearLayout swatches() {
-        Palette p = ui.palette;
-        LinearLayout row = ui.row();
-        int[][] colors = {{p.accent, p.onAccent}, {p.accentContainer, p.onAccentContainer}, {p.surfaceHigh, p.textSecondary}};
-        String[] labels = {"主色", "容器", "表面"};
-        for (int index = 0; index < colors.length; index++) {
-            TextView chip = ui.text(labels[index], 13, colors[index][1], true);
-            chip.setGravity(android.view.Gravity.CENTER);
-            chip.setMinHeight(ui.dp(36));
-            chip.setBackground(ui.rounded(colors[index][0], 12));
-            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            if (index > 0) {
-                params.setMarginStart(ui.dp(8));
-            }
-            row.addView(chip, params);
-        }
-        return row;
-    }
-
-    private void selectTheme(int theme) {
-        Appearance.setTheme(this, theme);
-        // Android 12+ 由系统切换并重建页面；更早的系统自己重建
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-            recreate();
-        } else {
-            setContentView(buildLayout()); // 系统重建前先更新选中态，避免闪回旧选项
-        }
-    }
-
-    private void selectAccent(int accent) {
-        Appearance.setAccent(this, accent);
-        recreate();
-    }
-
-    private void openGitHub() {
+    private void openUrl(String url) {
         try {
-            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(GITHUB_URL)));
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
         } catch (ActivityNotFoundException e) {
             copyGitHubUrl("未找到浏览器，已复制仓库地址");
         }
@@ -187,7 +370,7 @@ public final class SettingsActivity extends NlActivity {
     private void copyGitHubUrl(String toast) {
         ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
         if (cm != null) {
-            cm.setPrimaryClip(ClipData.newPlainText("NetherLink GitHub", GITHUB_URL));
+            cm.setPrimaryClip(ClipData.newPlainText("MCDevBench GitHub", GITHUB_URL));
             Toast.makeText(this, toast, Toast.LENGTH_SHORT).show();
         }
     }

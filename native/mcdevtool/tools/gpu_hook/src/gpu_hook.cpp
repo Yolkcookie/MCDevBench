@@ -1,7 +1,7 @@
 // gpu_hook.cpp — 注入到 Minecraft / 模拟器渲染进程的 OpenGL GPU 算力模拟 DLL
 //
-// 目的：模拟低端移动设备 GPU 渲染耗时（每帧 SwapBuffers 后按纯渲染耗时比例 QPC 自旋忙等）
-// 注意：严禁使用 Sleep()，Sleep 会使渲染线程进入内核等待并触发 Minecraft 看门狗崩溃。
+// 采用 MinHook 标准指令重定位 Trampoline Hook wglSwapBuffers（帧内零内存改写、兼容显卡 Overlay），
+// 并内置宿主进程存活看门狗：若 VS Code 宿主异常崩溃退出，自动将限流清零恢复正常帧率。
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -10,27 +10,27 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <MinHook.h>
 #include <cstdint>
-#include <cstring>
 #include <cwchar>
 
 namespace {
 
-    volatile LONG g_limitPct    = 0; // 0=不限制，1..99=保留算力百分比
-    volatile BOOL g_running     = TRUE;
-    void*         g_hookTarget  = nullptr;
-    void*         g_relayStub   = nullptr;
-    BYTE          g_origBytes5[5]{};
-    BOOL          g_hookInstalled = FALSE;
-    CRITICAL_SECTION g_cs{};
-    BOOL          g_csInited     = FALSE;
-    LONGLONG      g_qpfFreq      = 0;
-    LONGLONG      g_lastRenderQpc = 0;
+    struct GpuLimitCommand {
+        uint32_t pct;
+        uint32_t hostPid;
+    };
 
     using PFN_wglSwapBuffers = BOOL(WINAPI*)(HDC hdc);
 
+    volatile LONG      g_limitPct       = 0; // 0=不限制，1..99=保留算力百分比
+    volatile LONG      g_hostPid        = 0; // 发起限流的宿主进程 PID
+    volatile BOOL      g_running        = TRUE;
+    PFN_wglSwapBuffers g_origSwapBuffers = nullptr;
+    LONGLONG           g_qpfFreq        = 0;
+    LONGLONG           g_lastRenderQpc  = 0;
+
     void busyWaitUs(LONGLONG waitUs) {
-        // 安全上限 50ms，避免触发游戏渲染线程看门狗
         if (waitUs <= 0 || waitUs > 50000LL || g_qpfFreq <= 0) {
             return;
         }
@@ -65,82 +65,8 @@ namespace {
         g_lastRenderQpc = swapTime.QuadPart;
     }
 
-    void* allocateNearbyRelay(void* origin, void* destination) {
-        SYSTEM_INFO si{};
-        GetSystemInfo(&si);
-        const uintptr_t gran   = si.dwAllocationGranularity ? si.dwAllocationGranularity : 0x10000;
-        const uintptr_t center = reinterpret_cast<uintptr_t>(origin);
-        const uintptr_t maxOff = 0x70000000ULL; // ±1.75 GB，确保在 rel32 范围内
-
-        for (uintptr_t offset = gran; offset < maxOff; offset += gran) {
-            if (center > offset) {
-                const uintptr_t addr = (center - offset) & ~(gran - 1);
-                if (void* mem = VirtualAlloc(reinterpret_cast<void*>(addr), 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)) {
-                    // FF 25 00 00 00 00 [8-byte absolute target]
-                    auto* p = static_cast<uint8_t*>(mem);
-                    p[0]    = 0xFF;
-                    p[1]    = 0x25;
-                    p[2]    = 0x00;
-                    p[3]    = 0x00;
-                    p[4]    = 0x00;
-                    p[5]    = 0x00;
-                    const uint64_t dst = reinterpret_cast<uint64_t>(destination);
-                    std::memcpy(p + 6, &dst, sizeof(dst));
-                    FlushInstructionCache(GetCurrentProcess(), mem, 14);
-                    return mem;
-                }
-            }
-            {
-                const uintptr_t addr = (center + offset) & ~(gran - 1);
-                if (void* mem = VirtualAlloc(reinterpret_cast<void*>(addr), 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)) {
-                    auto* p = static_cast<uint8_t*>(mem);
-                    p[0]    = 0xFF;
-                    p[1]    = 0x25;
-                    p[2]    = 0x00;
-                    p[3]    = 0x00;
-                    p[4]    = 0x00;
-                    p[5]    = 0x00;
-                    const uint64_t dst = reinterpret_cast<uint64_t>(destination);
-                    std::memcpy(p + 6, &dst, sizeof(dst));
-                    FlushInstructionCache(GetCurrentProcess(), mem, 14);
-                    return mem;
-                }
-            }
-        }
-        return nullptr;
-    }
-
-    void writeJmp5(void* from, void* to) {
-        BYTE jmp[5];
-        jmp[0]             = 0xE9;
-        const LONGLONG rel = reinterpret_cast<LONGLONG>(to) - reinterpret_cast<LONGLONG>(from) - 5;
-        const INT32 rel32  = static_cast<INT32>(rel);
-        std::memcpy(&jmp[1], &rel32, sizeof(rel32));
-
-        DWORD oldProt = 0;
-        if (VirtualProtect(from, 5, PAGE_EXECUTE_READWRITE, &oldProt)) {
-            std::memcpy(from, jmp, 5);
-            VirtualProtect(from, 5, oldProt, &oldProt);
-            FlushInstructionCache(GetCurrentProcess(), from, 5);
-        }
-    }
-
-    void restoreOrig(void* target) {
-        DWORD oldProt = 0;
-        if (VirtualProtect(target, 5, PAGE_EXECUTE_READWRITE, &oldProt)) {
-            std::memcpy(target, g_origBytes5, 5);
-            VirtualProtect(target, 5, oldProt, &oldProt);
-            FlushInstructionCache(GetCurrentProcess(), target, 5);
-        }
-    }
-
     BOOL WINAPI hook_wglSwapBuffers(HDC hdc) {
-        void* jmpDest = g_relayStub ? g_relayStub : reinterpret_cast<void*>(&hook_wglSwapBuffers);
-        EnterCriticalSection(&g_cs);
-        restoreOrig(g_hookTarget);
-        const BOOL ret = reinterpret_cast<PFN_wglSwapBuffers>(g_hookTarget)(hdc);
-        writeJmp5(g_hookTarget, jmpDest);
-        LeaveCriticalSection(&g_cs);
+        const BOOL ret = g_origSwapBuffers ? g_origSwapBuffers(hdc) : FALSE;
 
         const int pct = static_cast<int>(InterlockedCompareExchange(&g_limitPct, 0, 0));
         if (pct > 0 && pct < 100) {
@@ -162,22 +88,41 @@ namespace {
         if (!fn) {
             return false;
         }
-
-        void* jmpDest      = reinterpret_cast<void*>(&hook_wglSwapBuffers);
-        const LONGLONG rel = reinterpret_cast<LONGLONG>(jmpDest) - reinterpret_cast<LONGLONG>(fn) - 5;
-        if (rel > 0x7FFFFFFFLL || rel < -0x80000000LL) {
-            g_relayStub = allocateNearbyRelay(fn, jmpDest);
-            if (!g_relayStub) {
-                return false;
-            }
-            jmpDest = g_relayStub;
+        if (MH_Initialize() != MH_OK && MH_Initialize() != MH_ERROR_ALREADY_INITIALIZED) {
+            return false;
         }
-
-        g_hookTarget = fn;
-        std::memcpy(g_origBytes5, fn, 5);
-        writeJmp5(fn, jmpDest);
-        g_hookInstalled = TRUE;
+        if (MH_CreateHook(fn, reinterpret_cast<LPVOID>(&hook_wglSwapBuffers), reinterpret_cast<LPVOID*>(&g_origSwapBuffers)) != MH_OK) {
+            return false;
+        }
+        if (MH_EnableHook(fn) != MH_OK) {
+            return false;
+        }
         return true;
+    }
+
+    DWORD WINAPI hostWatchdogThreadProc(LPVOID) {
+        while (g_running) {
+            Sleep(1000);
+            const DWORD hostPid = static_cast<DWORD>(InterlockedCompareExchange(&g_hostPid, 0, 0));
+            const LONG  curPct  = InterlockedCompareExchange(&g_limitPct, 0, 0);
+            if (hostPid == 0 || curPct <= 0) {
+                continue;
+            }
+            HANDLE hHost = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, hostPid);
+            if (!hHost) {
+                InterlockedExchange(&g_limitPct, 0);
+                InterlockedExchange(&g_hostPid, 0);
+                continue;
+            }
+            const DWORD waitRes = WaitForSingleObject(hHost, 0);
+            CloseHandle(hHost);
+            if (waitRes == WAIT_OBJECT_0) {
+                // 宿主进程已退出：自动解除 GPU 限流
+                InterlockedExchange(&g_limitPct, 0);
+                InterlockedExchange(&g_hostPid, 0);
+            }
+        }
+        return 0;
     }
 
     DWORD WINAPI pipeThreadProc(LPVOID) {
@@ -191,8 +136,8 @@ namespace {
                 PIPE_ACCESS_INBOUND,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
                 PIPE_UNLIMITED_INSTANCES,
-                16,
-                16,
+                32,
+                32,
                 0,
                 nullptr
             );
@@ -208,10 +153,13 @@ namespace {
                 continue;
             }
 
-            uint32_t pct = 0;
+            GpuLimitCommand cmd{0, 0};
             DWORD readBytes = 0;
-            if (ReadFile(hPipe, &pct, sizeof(pct), &readBytes, nullptr) && readBytes == sizeof(pct)) {
-                InterlockedExchange(&g_limitPct, static_cast<LONG>(pct));
+            if (ReadFile(hPipe, &cmd, sizeof(cmd), &readBytes, nullptr) && readBytes >= sizeof(uint32_t)) {
+                InterlockedExchange(&g_limitPct, static_cast<LONG>(cmd.pct));
+                if (readBytes >= sizeof(GpuLimitCommand) && cmd.hostPid != 0) {
+                    InterlockedExchange(&g_hostPid, static_cast<LONG>(cmd.hostPid));
+                }
             }
             DisconnectNamedPipe(hPipe);
             CloseHandle(hPipe);
@@ -220,8 +168,7 @@ namespace {
     }
 
     DWORD WINAPI initThreadProc(LPVOID) {
-        // 等待 OpenGL 上下文加载（最多重试 15 次 × 300ms）
-        for (int attempt = 0; attempt < 15 && g_running; ++attempt) {
+        for (int attempt = 0; attempt < 20 && g_running; ++attempt) {
             if (installHook()) {
                 break;
             }
@@ -231,20 +178,21 @@ namespace {
         if (hPipeThread) {
             CloseHandle(hPipeThread);
         }
+        HANDLE hWatchThread = CreateThread(nullptr, 0, hostWatchdogThreadProc, nullptr, 0, nullptr);
+        if (hWatchThread) {
+            CloseHandle(hWatchThread);
+        }
         return 0;
     }
 
 } // namespace
 
-BOOL APIENTRY DllMain(HMODULE hMod, DWORD reason, LPVOID) {
+BOOL APIENTRY DllMain(HMODULE hMod, DWORD reason, LPVOID lpReserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hMod);
         LARGE_INTEGER freq{};
         QueryPerformanceFrequency(&freq);
         g_qpfFreq = freq.QuadPart;
-
-        InitializeCriticalSection(&g_cs);
-        g_csInited = TRUE;
 
         HANDLE hThread = CreateThread(nullptr, 0, initThreadProc, nullptr, 0, nullptr);
         if (hThread) {
@@ -252,18 +200,10 @@ BOOL APIENTRY DllMain(HMODULE hMod, DWORD reason, LPVOID) {
         }
     } else if (reason == DLL_PROCESS_DETACH) {
         g_running = FALSE;
-        if (g_hookInstalled && g_hookTarget && g_csInited) {
-            EnterCriticalSection(&g_cs);
-            restoreOrig(g_hookTarget);
-            LeaveCriticalSection(&g_cs);
-        }
-        if (g_relayStub) {
-            VirtualFree(g_relayStub, 0, MEM_RELEASE);
-            g_relayStub = nullptr;
-        }
-        if (g_csInited) {
-            DeleteCriticalSection(&g_cs);
-            g_csInited = FALSE;
+        InterlockedExchange(&g_limitPct, 0);
+        // 进程正在整体终止 (lpReserved != nullptr) 时绝不在 Loader Lock 内执行复杂清理
+        if (lpReserved == nullptr) {
+            MH_DisableHook(MH_ALL_HOOKS);
         }
     }
     return TRUE;

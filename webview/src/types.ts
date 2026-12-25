@@ -45,12 +45,11 @@ export interface McdevGameRules {
 }
 
 export interface McdevData {
-  version_fingerprint?: string;
   game_executable_path?: string;
   log_protocol?: 0 | 1;
   world_name?: string;
   world_folder_name?: string;
-  world_seed?: number | null;
+  world_seed?: number | string | null;
   world_type?: number;
   game_mode?: number;
   reset_world?: boolean;
@@ -124,10 +123,13 @@ export interface InlineLogLine {
   filtered?: boolean;
 }
 
+export type RuntimeSessionPlatform = 'pc' | 'phone' | 'emulator' | 'remote_pc';
+
 export interface ManagedRuntimeSession {
   id: string;
   label: string;
   mcdkPid: number;
+  platform?: RuntimeSessionPlatform;
   state: 'running' | 'exited';
   exitCode: number | null;
   startedAt: number;
@@ -145,6 +147,8 @@ export interface HostBridgeMethodDescriptor {
 export interface HostBridgeSessionSummary {
   id: string;
   registrationId: string;
+  platform?: RuntimeSessionPlatform;
+  deviceLabel?: string;
   connected: boolean;
   state: 'starting' | 'process_started' | 'game_ready' | 'game_unavailable' | 'exiting' | 'exited';
   stateSequence: number;
@@ -374,11 +378,20 @@ export interface NlkDeviceSummary {
   name: string;
   online: boolean;
   paired: boolean;
+  platform?: 'windows_pc' | 'android' | string;
+  isRemotePc?: boolean;
+  isEmulator?: boolean;
   agent_version?: string;
+  agentOutdated?: boolean;
   remote?: string;
   rtt_ms?: number | null;
-  route?: 'usb' | 'lan' | string | null;
+  route?: 'usb' | 'lan' | 'remote' | string | null;
   game?: NlkDeviceGameSummary;
+}
+
+export interface DeviceManagementRevealRequest {
+  seq: number;
+  mode: 'devices' | 'pair' | 'emulator';
 }
 
 export interface NlkUsbDeviceItem {
@@ -396,13 +409,24 @@ export interface NlkUsbStatus {
   last_error: string | null;
 }
 
+export type NetherLinkPairingAddressKind = 'lan' | 'remote_vpn' | 'public' | 'emulator';
+
+export interface NetherLinkPairingAddressItem {
+  address: string;
+  ip: string;
+  kind: NetherLinkPairingAddressKind;
+  adapter?: string;
+}
+
 export interface NetherLinkPairingOffer {
   open: boolean;
   code?: string;
   uri?: string;
+  shareUri?: string;
   qrRows?: string[];
   address?: string;
   addresses?: string[];
+  addressItems?: NetherLinkPairingAddressItem[];
   pcName?: string;
   expiresInSec?: number;
   viaUsb?: boolean;
@@ -410,6 +434,22 @@ export interface NetherLinkPairingOffer {
 }
 
 export type NetherLinkStreamCodecMode = 'auto' | 'h265' | 'h264' | 'mjpeg';
+
+export interface RemotePcAgentStatus {
+  running: boolean;
+  configured: boolean;
+  deviceId: string;
+  deviceName: string;
+  linkState: string;
+  endpoint?: string | null;
+  pairedPcName?: string | null;
+  rttMs?: number | null;
+  gamePhase: string;
+  worldName?: string | null;
+  mcdkAvailable?: boolean;
+  captureAvailable?: boolean;
+  lastError?: string | null;
+}
 
 export interface NetherLinkStateSnapshot {
   available: boolean;
@@ -436,7 +476,9 @@ export interface NetherLinkStateSnapshot {
   lastSyncSummary?: string;
   lastMessage?: string;
   lastError?: string;
+  localDeviceName?: string;
   builtinEmulator?: BuiltinEmulatorSnapshot;
+  remotePcAgent?: RemotePcAgentStatus | null;
 }
 
 export type EmulatorDevicePreset = 'low' | 'mid' | 'high';
@@ -481,6 +523,15 @@ export interface EmulatorComponentStatus {
   systemImageTag?: string;
 }
 
+export interface McpDeploySnapshot {
+  mcpRootDir: string;
+  bridgeInstalled: boolean;
+  bridgeExePath: string;
+  busyTarget: 'bridge' | null;
+  configJsonPreview: string;
+  lastError?: string;
+}
+
 export interface BuiltinEmulatorSnapshot {
   supported: boolean;
   runtimeDir: string;
@@ -499,6 +550,7 @@ export interface BuiltinEmulatorSnapshot {
   gpuMode: EmulatorGpuMode;
   netherLinkInstalled: boolean;
   mcTestInstalled: boolean;
+  gameRunning?: boolean;
   busyAction: string | null;
   lastMessage?: string;
   lastError?: string;

@@ -39,6 +39,7 @@ export {
     isDebugKeybindingField,
     migrateLegacyGlobalLogFilterRules,
     migrateLegacyProjectDebugKeybindings,
+    resetGlobalMcdevSettingsToDefault,
     resolveUserGlobalSettingsPath,
     setGlobalDebugKeybinding,
     setGlobalHideSystemLogs,
@@ -57,21 +58,45 @@ export {
     sanitizeConfigForNativeMcdk
 } from './mcdevCompatibility';
 export {
+    CURRENT_EDITION_SEGMENT,
+    EDITION_SEGMENT_BYTES,
+    FINGERPRINT_SCHEME_PREFIX,
+    FORK_BOUND_PUBLISHER,
+    FORK_BOUND_REPO_SLUG,
+    FORK_EDITION_ID,
+    FORK_FINGERPRINT_SECRET,
+    ForkIdentityAssertionInput,
+    assertForkFingerprintIsolation,
+    computeEditionSegment
+} from './forkIdentity';
+export {
     DecodedVersionFingerprint,
+    FingerprintCryptoOptions,
     FingerprintEvalStatus,
     FingerprintEvaluation,
     GlobalSettingsReconcileResult,
+    LEGACY_V024_FINGERPRINT_KEY,
+    LEGACY_V024_GLOBAL_BACKUP_KEY,
+    LEGACY_V024_PROJECT_BACKUP_FILE,
+    LEGACY_V024_SCHEME_PREFIX,
     MIN_COMPATIBLE_MOD_VERSION,
     MODDED_EDITION_TAG,
     ProjectFingerprintReconcileResult,
-    VERSION_FINGERPRINT_KEY,
+    buildUpdatedProjectMcdevJsonText,
     compareSemver,
     decodeVersionFingerprint,
     evaluateVersionFingerprint,
+    extractProjectBusinessConfig,
     generateVersionFingerprint,
     getCurrentExtensionVersion,
+    isLegacyV024ArtifactKeyOrValue,
+    isMcfp2KeyStructure,
     reconcileGlobalSettingsOnDisk,
     reconcileProjectMcdevJsonOnDisk,
     stampConfigWithFingerprint,
-    stripVersionFingerprint
+    stripFingerprintWrapperOrField,
+    stripVersionFingerprint,
+    upgradeGlobalSettingsData,
+    upgradeProjectConfigData,
+    wrapConfigWithFingerprintKey
 } from './versionFingerprint';

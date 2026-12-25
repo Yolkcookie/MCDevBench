@@ -17,8 +17,8 @@ import {
 const MAX_LOG_LINES_PER_SESSION = 5000;
 const MIN_PROTECTED_UNFILTERED_LINES = 1500;
 const MAX_RETAINED_EXITED_SESSIONS = 4;
-const LOG_FLUSH_INTERVAL_MS = 50;
-const MAX_PENDING_TRACEBACK_WAIT_MS = 150;
+const LOG_FLUSH_INTERVAL_MS = 90;
+const MAX_PENDING_TRACEBACK_WAIT_MS = 160;
 const GRACEFUL_CLOSE_TIMEOUT_MS = 5000;
 const GAME_EXITED_LOG_LINE = '[MCDK] [Game] 已结束进程';
 
@@ -33,10 +33,13 @@ export interface LaunchManagedMcdkOptions {
     dockedByDefault: boolean;
 }
 
+export type RuntimeSessionPlatform = 'pc' | 'phone' | 'emulator' | 'remote_pc';
+
 export interface ManagedSessionSnapshot {
     readonly id: string;
     readonly label: string;
     readonly mcdkPid: number;
+    readonly platform: RuntimeSessionPlatform;
     readonly state: 'running' | 'exited';
     readonly exitCode: number | null;
     readonly startedAt: number;
@@ -56,6 +59,7 @@ interface InternalManagedSession {
     readonly child?: cp.ChildProcess;
     readonly externalStopHandler?: () => void;
     readonly mcdkPid: number;
+    platform: RuntimeSessionPlatform;
     readonly startedAt: number;
     readonly closeOnExit: boolean;
     readonly isDebug: boolean;
@@ -114,6 +118,7 @@ export class McdkProcessManager implements vscode.Disposable {
             label: options.label,
             child,
             mcdkPid,
+            platform: 'pc',
             startedAt: Date.now(),
             closeOnExit: options.closeOnExit,
             isDebug: options.isDebug,
@@ -211,6 +216,30 @@ export class McdkProcessManager implements vscode.Disposable {
         this.emitSessionsChanged();
     }
 
+    /**
+     * 一键移除所有已退出的历史会话，并清空仍在运行会话的内存日志缓冲
+     */
+    public clearAllLogsAndExitedSessions(): number {
+        let affected = 0;
+        for (const [id, session] of [...this.sessions.entries()]) {
+            if (session.state !== 'running') {
+                this.sessions.delete(id);
+                this.logClearedEmitter.fire(id);
+                affected += 1;
+            } else if (session.logs.length > 0 || session.pendingBatch.length > 0) {
+                session.logs = [];
+                session.pendingBatch = [];
+                session.pendingTracebackSince = undefined;
+                this.logClearedEmitter.fire(id);
+                affected += 1;
+            }
+        }
+        if (affected > 0) {
+            this.emitSessionsChanged();
+        }
+        return affected;
+    }
+
     public setSessionDocked(sessionId: string, docked: boolean): ManagedSessionSnapshot | undefined {
         const session = this.sessions.get(sessionId);
         if (!session) {
@@ -235,11 +264,16 @@ export class McdkProcessManager implements vscode.Disposable {
     public ensureExternalSession(
         id: string,
         label: string,
-        onStop?: () => void
+        onStop?: () => void,
+        options?: {
+            platform?: RuntimeSessionPlatform;
+            dockedByDefault?: boolean;
+        }
     ): ManagedSessionSnapshot {
         if (this.disposed) {
             throw new Error('McdkProcessManager has been disposed');
         }
+        const resolvedPlatform: RuntimeSessionPlatform = options?.platform ?? 'phone';
         const existing = this.sessions.get(id);
         if (existing) {
             let changed = false;
@@ -247,11 +281,18 @@ export class McdkProcessManager implements vscode.Disposable {
                 existing.label = label;
                 changed = true;
             }
+            if (existing.platform !== resolvedPlatform) {
+                existing.platform = resolvedPlatform;
+                changed = true;
+            }
             if (existing.state !== 'running') {
                 existing.state = 'running';
                 existing.exitCode = null;
                 existing.stoppedByUser = false;
                 existing.stoppingGracefully = false;
+                if (options?.dockedByDefault !== undefined) {
+                    existing.docked = options.dockedByDefault;
+                }
                 changed = true;
             }
             if (changed) {
@@ -265,12 +306,13 @@ export class McdkProcessManager implements vscode.Disposable {
             label,
             externalStopHandler: onStop,
             mcdkPid: 0,
+            platform: resolvedPlatform,
             startedAt: Date.now(),
             closeOnExit: false,
             isDebug: false,
             state: 'running',
             exitCode: null,
-            docked: false,
+            docked: options?.dockedByDefault ?? true,
             stoppedByUser: false,
             stoppingGracefully: false,
             nextSeq: 1,
@@ -294,17 +336,15 @@ export class McdkProcessManager implements vscode.Disposable {
         if (!session) {
             return;
         }
-        const added: ParsedLogLine[] = [];
-        for (const item of lines) {
-            const entry: ParsedLogLine = {
-                seq: session.nextSeq++,
-                time: item.time,
-                level: item.level,
-                text: item.text,
-                ...(item.filtered ? { filtered: true } : {}),
-            };
-            added.push(entry);
-        }
+        const logFilter = getGlobalSettings().logFilter;
+        const rawEntries: ParsedLogLine[] = lines.map(item => ({
+            seq: session.nextSeq++,
+            time: item.time,
+            level: item.level,
+            text: item.text,
+            ...(item.filtered ? { filtered: true } : {}),
+        }));
+        const added = annotateBatchWithLogFilter(rawEntries, logFilter);
         session.logs.push(...added);
         this.trimSessionLogs(session);
         session.pendingBatch.push(...added);
@@ -433,7 +473,23 @@ export class McdkProcessManager implements vscode.Disposable {
             clearTimeout(this.flushTimer);
             this.flushTimer = undefined;
         }
-        this.stopAllRunningSessions();
+        // 重载窗口或停用扩展时保持运行中的 PC 与跨端 PE 游戏继续运行，仅清理定时器并解绑子进程引用
+        for (const session of this.sessions.values()) {
+            if (session.forceKillTimer) {
+                clearTimeout(session.forceKillTimer);
+                session.forceKillTimer = undefined;
+            }
+            if (session.child) {
+                try {
+                    session.child.stdout?.removeAllListeners();
+                    session.child.stderr?.removeAllListeners();
+                    session.child.removeAllListeners();
+                    session.child.unref();
+                } catch {
+                    // ignore
+                }
+            }
+        }
         this.sessions.clear();
         this.stateEmitter.dispose();
         this.logAppendEmitter.dispose();
@@ -507,7 +563,6 @@ export class McdkProcessManager implements vscode.Disposable {
         }
         const logFilter = getGlobalSettings().logFilter;
         const now = Date.now();
-        let anyFlushed = false;
         let needReschedule = false;
         for (const session of this.sessions.values()) {
             if (session.pendingBatch.length === 0) {
@@ -551,14 +606,10 @@ export class McdkProcessManager implements vscode.Disposable {
             if (batch.length === 0) {
                 continue;
             }
-            anyFlushed = true;
             this.logAppendEmitter.fire({
                 sessionId: session.id,
                 lines: batch,
             });
-        }
-        if (anyFlushed) {
-            this.emitSessionsChanged();
         }
         if (needReschedule) {
             this.scheduleFlush();
@@ -573,27 +624,19 @@ export class McdkProcessManager implements vscode.Disposable {
             return;
         }
         let excess = session.logs.length - MAX_LOG_LINES_PER_SESSION;
-        const unfilteredCount = session.logs.reduce((acc, item) => acc + (item.filtered ? 0 : 1), 0);
-        if (unfilteredCount >= MIN_PROTECTED_UNFILTERED_LINES) {
-            const kept: ParsedLogLine[] = [];
-            for (const line of session.logs) {
-                if (excess > 0 && line.filtered) {
+        let unfilteredCount = session.logs.reduce((acc, item) => acc + (item.filtered ? 0 : 1), 0);
+        const kept: ParsedLogLine[] = [];
+        for (const line of session.logs) {
+            if (excess > 0) {
+                if (line.filtered) {
                     excess -= 1;
                     continue;
                 }
-                kept.push(line);
-            }
-            if (kept.length > MAX_LOG_LINES_PER_SESSION) {
-                kept.splice(0, kept.length - MAX_LOG_LINES_PER_SESSION);
-            }
-            session.logs = kept;
-            return;
-        }
-        const kept: ParsedLogLine[] = [];
-        for (const line of session.logs) {
-            if (excess > 0 && line.filtered) {
-                excess -= 1;
-                continue;
+                if (unfilteredCount > Math.max(MIN_PROTECTED_UNFILTERED_LINES, MAX_LOG_LINES_PER_SESSION)) {
+                    excess -= 1;
+                    unfilteredCount -= 1;
+                    continue;
+                }
             }
             kept.push(line);
         }
@@ -641,6 +684,7 @@ export class McdkProcessManager implements vscode.Disposable {
             id: session.id,
             label: session.label,
             mcdkPid: session.mcdkPid,
+            platform: session.platform,
             state: session.state,
             exitCode: session.exitCode,
             startedAt: session.startedAt,

@@ -5,155 +5,460 @@ import * as path from 'node:path';
 import test from 'node:test';
 import * as jsonc from 'jsonc-parser';
 import {
+    CURRENT_EDITION_SEGMENT,
+    FORK_EDITION_ID,
+    assertForkFingerprintIsolation,
+    computeEditionSegment,
+} from './forkIdentity';
+import {
+    LEGACY_V024_FINGERPRINT_KEY,
+    LEGACY_V024_GLOBAL_BACKUP_KEY,
+    LEGACY_V024_PROJECT_BACKUP_FILE,
     MODDED_EDITION_TAG,
-    VERSION_FINGERPRINT_KEY,
+    buildUpdatedProjectMcdevJsonText,
     decodeVersionFingerprint,
     evaluateVersionFingerprint,
     generateVersionFingerprint,
     reconcileGlobalSettingsOnDisk,
     reconcileProjectMcdevJsonOnDisk,
-    stampConfigWithFingerprint,
+    wrapConfigWithFingerprintKey,
 } from './versionFingerprint';
 
-test('generateVersionFingerprint changes completely on version upgrade while always decoding modded flag and version', () => {
-    const fp023 = generateVersionFingerprint('0.2.3');
-    const fp024 = generateVersionFingerprint('0.2.4');
+test('generateVersionFingerprint embeds edition segment and encrypted version with avalanche MAC protection', () => {
+    const fp030 = generateVersionFingerprint('0.3.0');
+    const fp031 = generateVersionFingerprint('0.3.1');
     const fp100 = generateVersionFingerprint('1.0.0');
 
-    assert.notEqual(fp023, fp024);
-    assert.notEqual(fp024, fp100);
-    // 确认密文段与 MAC 段在版本升级时全部雪崩改变，且不直接暴露明文版本号
-    assert.equal(fp023.includes('0.2.3'), false);
-    assert.notEqual(fp023.split('.')[1], fp024.split('.')[1]);
-    assert.notEqual(fp023.split('.')[2], fp024.split('.')[2]);
+    assert.notEqual(fp030, fp031);
+    assert.notEqual(fp031, fp100);
+
+    // 验证四段式结构 mcfp2.<editionSegment>.<versionPayload>.<mac>
+    const parts030 = fp030.split('.');
+    const parts031 = fp031.split('.');
+    assert.equal(parts030.length, 4);
+    assert.equal(parts030[0], 'mcfp2');
+    assert.equal(parts030[1], CURRENT_EDITION_SEGMENT);
+    assert.equal(parts031[1], CURRENT_EDITION_SEGMENT);
+    // 升级版本时密文载荷段与 MAC 段全部雪崩变化，且不暴露明文版本号
+    assert.equal(fp030.includes('0.3.0'), false);
+    assert.notEqual(parts030[2], parts031[2]);
+    assert.notEqual(parts030[3], parts031[3]);
 
     for (const [ver, fp] of [
-        ['0.2.3', fp023],
-        ['0.2.4', fp024],
+        ['0.3.0', fp030],
+        ['0.3.1', fp031],
         ['1.0.0', fp100],
     ] as const) {
         const decoded = decodeVersionFingerprint(fp);
         assert.equal(decoded.valid, true);
         assert.equal(decoded.isModded, true);
+        assert.equal(decoded.isCurrentEdition, true);
+        assert.equal(decoded.isForeignEdition, false);
+        assert.equal(decoded.editionSegment, CURRENT_EDITION_SEGMENT);
         assert.equal(decoded.edition, MODDED_EDITION_TAG);
         assert.equal(decoded.version, ver);
     }
 
     // 篡改任意 1 个字符必须立即触发 HMAC 防伪异常
-    const chars = fp023.split('');
+    const chars = fp030.split('');
     const lastIdx = chars.length - 1;
     chars[lastIdx] = chars[lastIdx] === 'A' ? 'B' : 'A';
     const tampered = chars.join('');
     const decodedTampered = decodeVersionFingerprint(tampered);
     assert.equal(decodedTampered.valid, false);
     assert.equal(decodedTampered.reason, 'tampered');
-    assert.equal(evaluateVersionFingerprint(tampered, '0.2.3').status, 'anomaly');
-    assert.equal(evaluateVersionFingerprint(undefined, '0.2.3').status, 'anomaly');
+    assert.equal(evaluateVersionFingerprint(tampered, '0.3.0').status, 'anomaly');
 });
 
-test('reconcileProjectMcdevJsonOnDisk archives anomaly .mcdev.json to .mcdev_old.json and upgrades valid older modded versions', async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcdk-fp-proj-'));
+test('fork isolation enforces mandatory edition fingerprint update when publisher or repo changes', () => {
+    // 1. 当前上游绑定校验通过
+    assert.doesNotThrow(() => assertForkFingerprintIsolation());
+
+    // 2. 后来人魔改了 publisher 或 repository，但未修改魔改版指纹标识或密钥 -> 必须强制报错阻断
+    assert.throws(
+        () =>
+            assertForkFingerprintIsolation({
+                publisher: 'AnotherDeveloper',
+                repositoryUrl: 'https://github.com/AnotherDeveloper/MyFork',
+                editionId: FORK_EDITION_ID,
+                secret: 'Yolkcookie::MCDevBench::EditionFingerprintSecret::v2',
+                boundPublisher: 'AnotherDeveloper',
+                boundRepoSlug: 'AnotherDeveloper/MyFork',
+            }),
+        /ForkFingerprintIsolationError/
+    );
+
+    // 3. 后来人按规范更新了专属魔改指纹标识与密钥 -> 校验通过，且生成的魔改指纹段与本分支互不冲突
+    const forkOpts = {
+        editionId: 'MyCustomFork-Studio',
+        secret: 'AnotherDeveloper::CustomFork::Secret::v2',
+    };
+    assert.doesNotThrow(() =>
+        assertForkFingerprintIsolation({
+            publisher: 'AnotherDeveloper',
+            repositoryUrl: 'https://github.com/AnotherDeveloper/MyFork',
+            editionId: forkOpts.editionId,
+            secret: forkOpts.secret,
+            boundPublisher: 'AnotherDeveloper',
+            boundRepoSlug: 'AnotherDeveloper/MyFork',
+        })
+    );
+
+    const forkSeg = computeEditionSegment(forkOpts.editionId, forkOpts.secret);
+    assert.notEqual(forkSeg, CURRENT_EDITION_SEGMENT);
+
+    const foreignFp = generateVersionFingerprint('0.3.0', forkOpts);
+    const evalFromCurrent = evaluateVersionFingerprint(foreignFp, '0.3.0');
+    assert.equal(evalFromCurrent.status, 'foreign_edition');
+    assert.equal(evalFromCurrent.decoded.isForeignEdition, true);
+    assert.equal(evalFromCurrent.decoded.isCurrentEdition, false);
+});
+
+test('reconcileProjectMcdevJsonOnDisk deletes legacy v0.2.4 data, preserves foreign forks, and upgrades data into new fingerprint key before removing old key', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcdb-fp-proj-'));
     const mcdevPath = path.join(tmpDir, '.mcdev.json');
-    const oldPath = path.join(tmpDir, '.mcdev_old.json');
+    const legacyOldBackupPath = path.join(tmpDir, LEGACY_V024_PROJECT_BACKUP_FILE);
+
+    const foreignForkOpts = {
+        editionId: 'DownstreamFork-A',
+        secret: 'DownstreamFork-A::Secret::v2',
+    };
+    const foreignFp = generateVersionFingerprint('0.5.0', foreignForkOpts);
 
     try {
-        // 1. 原版或旧版未带指纹的 .mcdev.json -> 作废并重命名为 .mcdev_old.json
-        const legacyContent = JSON.stringify({ world_name: 'LegacyVanillaWorld', reset_world: false }, null, 4);
-        fs.writeFileSync(mcdevPath, legacyContent, 'utf8');
-
-        const res1 = await reconcileProjectMcdevJsonOnDisk(tmpDir, '0.2.3');
-        assert.equal(res1.action, 'archived');
-        assert.equal(res1.configExists, false);
-        assert.equal(fs.existsSync(mcdevPath), false);
-        assert.equal(fs.existsSync(oldPath), true);
-        assert.equal(fs.readFileSync(oldPath, 'utf8'), legacyContent);
-
-        // 2. 带有魔改版 0.2.3 合法指纹的 .mcdev.json，当插件升级到 0.2.4 时 -> 识别魔改版与旧版本号，无损刷新为 0.2.4 指纹
-        const stamped023 = stampConfigWithFingerprint({ world_name: 'ModdedWorld' }, '0.2.3');
-        fs.writeFileSync(mcdevPath, `// 保留注释\n${JSON.stringify(stamped023, null, 4)}\n`, 'utf8');
-
-        const res2 = await reconcileProjectMcdevJsonOnDisk(tmpDir, '0.2.4');
-        assert.equal(res2.action, 'upgraded');
-        assert.equal(res2.previousVersion, '0.2.3');
-        assert.equal(fs.existsSync(mcdevPath), true);
-        const upgradedRaw = fs.readFileSync(mcdevPath, 'utf8');
-        assert.equal(upgradedRaw.includes('// 保留注释'), true);
-        const parsedUpgraded = jsonc.parse(upgradedRaw) as Record<string, unknown>;
-        assert.equal(parsedUpgraded.world_name, 'ModdedWorld');
-        assert.equal(parsedUpgraded[VERSION_FINGERPRINT_KEY], generateVersionFingerprint('0.2.4'));
-
-        // 3. 手动篡改指纹 -> 再次触发异常归档至 .mcdev_old.json
-        parsedUpgraded[VERSION_FINGERPRINT_KEY] = 'mcfp1.invalid_forged_token.12345678';
-        fs.writeFileSync(mcdevPath, JSON.stringify(parsedUpgraded, null, 4), 'utf8');
-        const res3 = await reconcileProjectMcdevJsonOnDisk(tmpDir, '0.2.4');
-        assert.equal(res3.action, 'archived');
-        assert.equal(fs.existsSync(mcdevPath), false);
-        assert.equal(
-            (JSON.parse(fs.readFileSync(oldPath, 'utf8')) as Record<string, unknown>).world_name,
-            'ModdedWorld'
+        // 1. 识别并删除 v0.2.4 格式的 .mcdev.json（含 version_fingerprint: mcfp1...）及遗留的 .mcdev_old.json
+        fs.writeFileSync(legacyOldBackupPath, '{"world_name":"OldBackup"}', 'utf8');
+        fs.writeFileSync(
+            mcdevPath,
+            JSON.stringify(
+                {
+                    [LEGACY_V024_FINGERPRINT_KEY]: 'mcfp1.legacy024bodytoken.12345678',
+                    world_name: 'Legacy024World',
+                    reset_world: false,
+                },
+                null,
+                4
+            ),
+            'utf8'
         );
+
+        const r1 = await reconcileProjectMcdevJsonOnDisk(tmpDir, '0.3.0');
+        assert.equal(r1.action, 'cleaned_legacy');
+        assert.equal(r1.configExists, false);
+        assert.equal(fs.existsSync(mcdevPath), false);
+        assert.equal(fs.existsSync(legacyOldBackupPath), false);
+
+        // 2. 写入新格式 0.3.0 配置（同时并存另一个魔改版的指纹块 + 顶部注释 + 待升级清理的旧字段）
+        const fp030 = generateVersionFingerprint('0.3.0');
+        const initialNewFormat = [
+            '// 项目自定义注释',
+            JSON.stringify(
+                {
+                    [foreignFp]: {
+                        world_name: 'ForeignForkWorld',
+                        game_mode: 2,
+                    },
+                    [fp030]: {
+                        world_name: 'BenchWorld030',
+                        included_mod_dirs: './custom_mod',
+                        log_protocol: '1',
+                        plugins: [{ id: 'MCDKLogFilter', path: 'D:/legacy/MCDKLogFilter.dll' }],
+                    },
+                },
+                null,
+                4
+            ),
+        ].join('\n');
+        fs.writeFileSync(mcdevPath, `${initialNewFormat}\n`, 'utf8');
+
+        // 3. 版本从 0.3.0 更新到 0.3.1：必须将旧指纹键内数据升级后写入新指纹键，再删除旧指纹键，且完好保留外部魔改版指纹块
+        const r2 = await reconcileProjectMcdevJsonOnDisk(tmpDir, '0.3.1');
+        assert.equal(r2.action, 'upgraded');
+        assert.equal(r2.previousVersion, '0.3.0');
+        assert.equal(r2.configExists, true);
+
+        const fp031 = generateVersionFingerprint('0.3.1');
+        const rawAfterUpgrade = fs.readFileSync(mcdevPath, 'utf8');
+        assert.equal(rawAfterUpgrade.includes('// 项目自定义注释'), true);
+
+        const parsedAfterUpgrade = jsonc.parse(rawAfterUpgrade) as Record<string, any>;
+        // 旧指纹键已删除，新指纹键已写入升级规范化后的数据
+        assert.equal(parsedAfterUpgrade[fp030], undefined);
+        assert.deepEqual(parsedAfterUpgrade[fp031], {
+            world_name: 'BenchWorld030',
+            included_mod_dirs: ['./custom_mod'],
+            log_protocol: 1,
+        });
+        // 其他魔改版的数据毫发无损
+        assert.deepEqual(parsedAfterUpgrade[foreignFp], {
+            world_name: 'ForeignForkWorld',
+            game_mode: 2,
+        });
+
+        // 4. 当本魔改版清空项目配置（全默认 {}）时：仅移除本魔改版指纹键，保留其他魔改版指纹块不删文件
+        const emptied = buildUpdatedProjectMcdevJsonText(rawAfterUpgrade, {}, '0.3.1');
+        assert.equal(emptied.shouldDeleteFile, false);
+        const parsedAfterEmpty = jsonc.parse(emptied.text) as Record<string, any>;
+        assert.equal(parsedAfterEmpty[fp031], undefined);
+        assert.deepEqual(parsedAfterEmpty[foreignFp], {
+            world_name: 'ForeignForkWorld',
+            game_mode: 2,
+        });
+
+        // 5. wrapConfigWithFingerprintKey 生成顶层指纹包裹格式
+        const wrapped = wrapConfigWithFingerprintKey({ world_name: 'FreshWorld' }, '0.3.1');
+        assert.deepEqual(wrapped, {
+            [fp031]: { world_name: 'FreshWorld' },
+        });
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
 });
 
-test('reconcileGlobalSettingsOnDisk consolidates into single "mcdev-tools" object and archives anomalies to "mcdev-tools_old"', async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcdk-fp-global-'));
+test('reconcileGlobalSettingsOnDisk deletes legacy v0.2.4 format & mcdev-tools_old, preserves foreign forks, and upgrades version key atomically', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcdb-fp-global-'));
     const settingsPath = path.join(tmpDir, 'settings.json');
 
+    const foreignForkOpts = {
+        editionId: 'DownstreamFork-B',
+        secret: 'DownstreamFork-B::Secret::v2',
+    };
+    const foreignFp = generateVersionFingerprint('1.2.0', foreignForkOpts);
+
     try {
-        // 1. 模拟用户现有 settings.json（含其他插件设置、注释以及旧版散落的 mcdev-tools.* 扁平键）
-        const initialSettings = [
+        // 1. 模拟用户从 v0.2.4 升级前的 settings.json：包含注释、其他 VS Code 配置、mcdev-tools_old、散落扁平键以及 v0.2.4 的扁平 mcdev-tools 对象
+        const v024Settings = [
             '{',
             '    // 用户自己的编辑器配置',
             '    "editor.fontSize": 15,',
-            '    "mcdev-tools.debugKeybindings.reloadScripts": "",',
-            '    "mcdev-tools.logFilter.rules": [{"type": "keyword", "pattern": "spam"}]',
+            '    "mcdev-tools.debugKeybindings.reloadWorld": "116",',
+            '    "mcdev-tools_old": {',
+            '        "debugKeybindings.reloadScripts": ""',
+            '    },',
+            '    "mcdev-tools": {',
+            '        "version_fingerprint": "mcfp1.old024tokenbody.abcdef12",',
+            '        "logFilter.enabled": false,',
+            '        "logFilter.hideSystemLogs": false,',
+            `        "${foreignFp}": {`,
+            '            "logFilter.enabled": true',
+            '        }',
+            '    }',
             '}',
         ].join('\n');
-        fs.writeFileSync(settingsPath, initialSettings, 'utf8');
+        fs.writeFileSync(settingsPath, v024Settings, 'utf8');
 
-        const r1 = await reconcileGlobalSettingsOnDisk(settingsPath, '0.2.3');
-        assert.equal(r1.action, 'archived');
+        const r1 = await reconcileGlobalSettingsOnDisk(settingsPath, '0.3.0');
+        assert.equal(r1.action, 'cleaned_legacy');
 
         const textAfterR1 = fs.readFileSync(settingsPath, 'utf8');
         assert.equal(textAfterR1.includes('// 用户自己的编辑器配置'), true);
+
+        const fp030 = generateVersionFingerprint('0.3.0');
         const obj1 = jsonc.parse(textAfterR1) as Record<string, any>;
         assert.equal(obj1['editor.fontSize'], 15);
-        // 旧散落扁平键已移除并完整归档至 "mcdev-tools_old"
-        assert.equal(obj1['mcdev-tools.debugKeybindings.reloadScripts'], undefined);
-        assert.equal(obj1['mcdev-tools.logFilter.rules'], undefined);
-        assert.deepEqual(obj1['mcdev-tools_old'], {
-            'debugKeybindings.reloadScripts': '',
-            'logFilter.rules': [{ type: 'keyword', pattern: 'spam' }],
-        });
-        // 新统一对象 "mcdev-tools" 已写入 0.2.3 版本指纹
-        assert.deepEqual(obj1['mcdev-tools'], {
-            [VERSION_FINGERPRINT_KEY]: generateVersionFingerprint('0.2.3'),
+        // 所有 v0.2.4 遗留数据（散落扁平键、mcdev-tools_old、version_fingerprint 及扁平子键）均已被彻底删除
+        assert.equal(obj1['mcdev-tools.debugKeybindings.reloadWorld'], undefined);
+        assert.equal(obj1[LEGACY_V024_GLOBAL_BACKUP_KEY], undefined);
+        assert.equal(obj1['mcdev-tools'][LEGACY_V024_FINGERPRINT_KEY], undefined);
+        assert.equal(obj1['mcdev-tools']['logFilter.enabled'], undefined);
+        assert.equal(obj1['mcdev-tools']['logFilter.hideSystemLogs'], undefined);
+        // 已切换为全新嵌套指纹格式，且其他魔改版的指纹块完好保留
+        assert.deepEqual(obj1['mcdev-tools'][fp030], {});
+        assert.deepEqual(obj1['mcdev-tools'][foreignFp], {
+            'logFilter.enabled': true,
         });
 
-        // 2. 用户在 "mcdev-tools" 对象内新增自定义设置后，插件从 0.2.3 升级到 0.2.4 -> 保留设置并更新指纹
-        (obj1['mcdev-tools'] as Record<string, unknown>)['debugKeybindings.reloadScripts'] = '116';
+        // 2. 用户在 0.3.0 指纹块内写入自定义设置后，扩展升级到 0.3.1 -> 先升级数据写入新指纹键，再删除旧指纹键
+        obj1['mcdev-tools'][fp030] = {
+            'logFilter.enabled': false,
+            'logFilter.hideSystemLogs': false,
+            'debugKeybindings.reloadScripts': '82', // 与默认值 "82" 相同，升级规范化时自动精简剔除
+            'debugKeybindings.reloadWorld': '116',
+        };
         fs.writeFileSync(settingsPath, JSON.stringify(obj1, null, 4), 'utf8');
 
-        const r2 = await reconcileGlobalSettingsOnDisk(settingsPath, '0.2.4');
+        const r2 = await reconcileGlobalSettingsOnDisk(settingsPath, '0.3.1');
         assert.equal(r2.action, 'upgraded');
-        assert.equal(r2.previousVersion, '0.2.3');
+        assert.equal(r2.previousVersion, '0.3.0');
+
+        const fp031 = generateVersionFingerprint('0.3.1');
         const obj2 = jsonc.parse(fs.readFileSync(settingsPath, 'utf8')) as Record<string, any>;
-        assert.equal(obj2['mcdev-tools']['debugKeybindings.reloadScripts'], '116');
-        assert.equal(obj2['mcdev-tools'][VERSION_FINGERPRINT_KEY], generateVersionFingerprint('0.2.4'));
-
-        // 3. 当 "mcdev-tools" 内的指纹被破坏/缺失时 -> 整个 "mcdev-tools" 重命名为 "mcdev-tools_old" 并重置
-        delete obj2['mcdev-tools'][VERSION_FINGERPRINT_KEY];
-        fs.writeFileSync(settingsPath, JSON.stringify(obj2, null, 4), 'utf8');
-
-        const r3 = await reconcileGlobalSettingsOnDisk(settingsPath, '0.2.4');
-        assert.equal(r3.action, 'archived');
-        const obj3 = jsonc.parse(fs.readFileSync(settingsPath, 'utf8')) as Record<string, any>;
-        assert.equal(obj3['mcdev-tools_old']['debugKeybindings.reloadScripts'], '116');
-        assert.deepEqual(obj3['mcdev-tools'], {
-            [VERSION_FINGERPRINT_KEY]: generateVersionFingerprint('0.2.4'),
+        assert.equal(obj2['mcdev-tools'][fp030], undefined);
+        assert.deepEqual(obj2['mcdev-tools'][fp031], {
+            'logFilter.enabled': false,
+            'logFilter.hideSystemLogs': false,
+            'debugKeybindings.reloadWorld': '116',
         });
+        assert.deepEqual(obj2['mcdev-tools'][foreignFp], {
+            'logFilter.enabled': true,
+        });
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test('end-to-end upgrade journey: real v0.2.4 / mcfp1 / vanilla users seamlessly transition to mcfp2 and use full workflow', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcdb-e2e-upgrade-'));
+    const wsV024 = path.join(tmpDir, 'ws-v024');
+    const wsVanilla = path.join(tmpDir, 'ws-vanilla');
+    const settingsPath = path.join(tmpDir, 'User', 'settings.json');
+    fs.mkdirSync(wsV024, { recursive: true });
+    fs.mkdirSync(wsVanilla, { recursive: true });
+    fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
+
+    try {
+        // 1. 构造 100% 真实的旧版用户环境：
+        // (a) v0.2.4 工作区（含真实 mcfp1 指纹与 .mcdev_old.json 备份）
+        fs.writeFileSync(
+            path.join(wsV024, '.mcdev_old.json'),
+            JSON.stringify({ world_name: 'Pre024Backup', reset_world: true }, null, 4),
+            'utf8'
+        );
+        fs.writeFileSync(
+            path.join(wsV024, '.mcdev.json'),
+            JSON.stringify(
+                {
+                    version_fingerprint: 'mcfp1.9d_2kLpQ8xR1vBnM4sWz7A.9xK2mP4q',
+                    world_name: 'V024ProjectWorld',
+                    world_folder_name: 'v024_world',
+                    reset_world: false,
+                    game_rules: { show_coordinates: true },
+                },
+                null,
+                4
+            ),
+            'utf8'
+        );
+
+        // (b) 原版无指纹工作区（由旧版原生 mcdk 生成的带注释 .mcdev.json）
+        fs.writeFileSync(
+            path.join(wsVanilla, '.mcdev.json'),
+            '// 首次运行自动生成\n{\n    "included_mod_dirs": ["./"],\n    "world_name": "MC_DEV_WORLD"\n}\n',
+            'utf8'
+        );
+
+        // (c) 真实复杂的 VS Code 用户全局 settings.json（含 files.exclude 里的 "**/.mcdev.json": true、尾逗号、注释及 mcfp1 旧块）
+        const realisticUserSettings = [
+            '{',
+            '    // 用户编辑器与文件排除规则（含 .mcdev.json 字样，绝不能被误伤）',
+            '    "files.exclude": {',
+            '        "**/.temp": true,',
+            '        "**/.mcp.json": true,',
+            '        "**/.mcdev.json": true,',
+            '    },',
+            '    "claudeCode.newLook": true,',
+            '    "python.createEnvironment.trigger": "off",',
+            '    "mcdev-tools_old": {',
+            '        "mcdkPath": "D:/OldMcdk/mcdk.exe"',
+            '    },',
+            '    "mcdev-tools": {',
+            '        "version_fingerprint": "mcfp1.kVle6LyFROxV5spZ12tOuvmD.ARQzIISw",',
+            '        "logFilter.enabled": false,',
+            '        "logFilter.hideSystemLogs": false',
+            '    }',
+            '}',
+        ].join('\n');
+        fs.writeFileSync(settingsPath, realisticUserSettings, 'utf8');
+
+        // 2. 模拟用户安装新版扩展并激活（v0.3.0）
+        const globalRes = await reconcileGlobalSettingsOnDisk(settingsPath, '0.3.0');
+        assert.equal(globalRes.action, 'cleaned_legacy');
+
+        const projV024Res = await reconcileProjectMcdevJsonOnDisk(wsV024, '0.3.0');
+        assert.equal(projV024Res.action, 'cleaned_legacy');
+        assert.equal(projV024Res.configExists, false);
+        assert.equal(fs.existsSync(path.join(wsV024, '.mcdev.json')), false);
+        assert.equal(fs.existsSync(path.join(wsV024, '.mcdev_old.json')), false);
+
+        const projVanillaRes = await reconcileProjectMcdevJsonOnDisk(wsVanilla, '0.3.0');
+        assert.equal(projVanillaRes.action, 'cleaned_legacy');
+        assert.equal(projVanillaRes.configExists, false);
+        assert.equal(fs.existsSync(path.join(wsVanilla, '.mcdev.json')), false);
+
+        // 验证用户的 files.exclude ("**/.mcdev.json": true) 与其他扩展配置、注释完好无损
+        const afterCleanText = fs.readFileSync(settingsPath, 'utf8');
+        assert.equal(afterCleanText.includes('// 用户编辑器与文件排除规则'), true);
+        const afterCleanObj = jsonc.parse(afterCleanText, [], { allowTrailingComma: true }) as Record<string, any>;
+        assert.equal(afterCleanObj['files.exclude']['**/.mcdev.json'], true);
+        assert.equal(afterCleanObj['claudeCode.newLook'], true);
+        assert.equal(afterCleanObj['mcdev-tools_old'], undefined);
+
+        const fp030 = generateVersionFingerprint('0.3.0');
+        assert.deepEqual(afterCleanObj['mcdev-tools'], {
+            [fp030]: {},
+        });
+
+        // 3. 模拟升级后的用户在侧边栏修改项目设置并保存、修改全局开关并运行游戏
+        const savedProj = buildUpdatedProjectMcdevJsonText(
+            '',
+            {
+                world_name: 'NewBenchWorld',
+                world_folder_name: 'new_bench_world',
+                reset_world: false,
+                game_rules: { show_coordinates: true, keep_inventory: true },
+            },
+            '0.3.0'
+        );
+        assert.equal(savedProj.shouldDeleteFile, false);
+        fs.writeFileSync(path.join(wsV024, '.mcdev.json'), savedProj.text, 'utf8');
+
+        // 再次打开工作区校验：识别为 current 且精确提取业务配置
+        const reopenRes = await reconcileProjectMcdevJsonOnDisk(wsV024, '0.3.0');
+        assert.equal(reopenRes.action, 'current');
+        assert.equal(reopenRes.configExists, true);
+        assert.equal(reopenRes.businessConfig.world_name, 'NewBenchWorld');
+        assert.deepEqual(reopenRes.businessConfig.game_rules, {
+            show_coordinates: true,
+            keep_inventory: true,
+        });
+
+        // 用户同时在全局设置的新指纹块中关闭日志过滤
+        const editedGlobal = jsonc.applyEdits(
+            afterCleanText,
+            jsonc.modify(
+                afterCleanText,
+                ['mcdev-tools', fp030],
+                {
+                    'logFilter.enabled': false,
+                    'logFilter.hideSystemLogs': false,
+                },
+                { formattingOptions: { tabSize: 4, insertSpaces: true } }
+            )
+        );
+        fs.writeFileSync(settingsPath, editedGlobal, 'utf8');
+
+        // 4. 模拟后续从 0.3.0 -> 0.3.1 -> 0.4.0 连续跨版本升级：数据无损迁移至最新指纹键，旧指纹键全部移除
+        for (const [prevVer, nextVer] of [
+            ['0.3.0', '0.3.1'],
+            ['0.3.1', '0.4.0'],
+        ] as const) {
+            const gUpg = await reconcileGlobalSettingsOnDisk(settingsPath, nextVer);
+            assert.equal(gUpg.action, 'upgraded');
+            assert.equal(gUpg.previousVersion, prevVer);
+
+            const pUpg = await reconcileProjectMcdevJsonOnDisk(wsV024, nextVer);
+            assert.equal(pUpg.action, 'upgraded');
+            assert.equal(pUpg.previousVersion, prevVer);
+
+            const prevFp = generateVersionFingerprint(prevVer);
+            const nextFp = generateVersionFingerprint(nextVer);
+
+            const gParsed = jsonc.parse(fs.readFileSync(settingsPath, 'utf8'), [], {
+                allowTrailingComma: true,
+            }) as Record<string, any>;
+            assert.equal(gParsed['mcdev-tools'][prevFp], undefined);
+            assert.deepEqual(gParsed['mcdev-tools'][nextFp], {
+                'logFilter.enabled': false,
+                'logFilter.hideSystemLogs': false,
+            });
+
+            const pParsed = jsonc.parse(fs.readFileSync(path.join(wsV024, '.mcdev.json'), 'utf8')) as Record<
+                string,
+                any
+            >;
+            assert.equal(pParsed[prevFp], undefined);
+            assert.equal(pParsed[nextFp].world_name, 'NewBenchWorld');
+        }
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }

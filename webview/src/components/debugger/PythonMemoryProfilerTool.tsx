@@ -231,7 +231,33 @@ export function PythonMemoryProfilerTool({ session, t }: PythonMemoryProfilerToo
       {(error || completed?.reportError) && (
         <div className="python-memory-error" role="alert">
           <span className="codicon codicon-error" />
-          <span>{error || `${t.pythonMemoryReportFailed}: ${completed?.reportError}`}</span>
+          <span className="debug-error-text">{error || `${t.pythonMemoryReportFailed}: ${completed?.reportError}`}</span>
+          <button
+            type="button"
+            className="debug-error-dismiss"
+            title={t.dismissNotice}
+            aria-label={t.dismissNotice}
+            onClick={() => {
+              setError(undefined);
+              if (completed?.reportError) {
+                setState(prev => (
+                  prev?.completed
+                    ? { ...prev, completed: { ...prev.completed, reportError: undefined } }
+                    : prev
+                ));
+                if (session) {
+                  vscode.postMessage({
+                    type: 'pythonMemoryProfilerClearError',
+                    requestId: createRequestId(),
+                    sessionId: session.id,
+                    connectionGeneration: session.connectionGeneration,
+                  });
+                }
+              }
+            }}
+          >
+            <span className="codicon codicon-close" />
+          </button>
         </div>
       )}
 

@@ -10,12 +10,26 @@ namespace mcdk {
       mClearBatchSize(clearBatchSize) {}
 
     void LogBuffer::add(std::string line) {
-        std::lock_guard lock(mMutex);
-        mBuffer.push_back({mNextSeq++, std::move(line)});
-        if (mBuffer.size() > mCapacity) {
-            const auto count = std::min(mClearBatchSize, mBuffer.size());
-            mBuffer.erase(mBuffer.begin(), mBuffer.begin() + static_cast<std::ptrdiff_t>(count));
+        Entry          added;
+        AppendObserver observer;
+        {
+            std::lock_guard lock(mMutex);
+            added = Entry{mNextSeq++, std::move(line)};
+            mBuffer.push_back(added);
+            if (mBuffer.size() > mCapacity) {
+                const auto count = std::min(mClearBatchSize, mBuffer.size());
+                mBuffer.erase(mBuffer.begin(), mBuffer.begin() + static_cast<std::ptrdiff_t>(count));
+            }
+            observer = mAppendObserver;
         }
+        if (observer) {
+            observer(added);
+        }
+    }
+
+    void LogBuffer::setAppendObserver(AppendObserver observer) {
+        std::lock_guard lock(mMutex);
+        mAppendObserver = std::move(observer);
     }
 
     void LogBuffer::clear() {

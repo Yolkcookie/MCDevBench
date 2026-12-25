@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <fstream>
 #include <set>
+#include <string_view>
 #include <system_error>
 
 namespace nl::host {
@@ -13,6 +14,86 @@ namespace {
 
 namespace fs = std::filesystem;
 using json   = nlohmann::json;
+
+// 与 src/config/forkIdentity.ts 严格绑定的当前魔改版 8 字符指纹段（由 scripts/verify-fork-fingerprint.js 强制校验同步）
+constexpr std::string_view kCurrentEditionSegment = "kbVlzJuT";
+
+bool isBase64UrlSegment(std::string_view seg, std::size_t minLen, std::size_t maxLen) {
+    if (seg.size() < minLen || seg.size() > maxLen) {
+        return false;
+    }
+    return std::all_of(seg.begin(), seg.end(), [](unsigned char ch) {
+        return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')
+            || ch == '_' || ch == '-';
+    });
+}
+
+bool parseMcfp2EditionSegment(std::string_view key, std::string_view& outSegment) {
+    constexpr std::string_view kPrefix = "mcfp2.";
+    if (!key.starts_with(kPrefix)) {
+        return false;
+    }
+    const auto rest1 = key.substr(kPrefix.size());
+    const auto dot1  = rest1.find('.');
+    if (dot1 == std::string_view::npos) {
+        return false;
+    }
+    const auto seg   = rest1.substr(0, dot1);
+    const auto rest2 = rest1.substr(dot1 + 1);
+    const auto dot2  = rest2.find('.');
+    if (dot2 == std::string_view::npos) {
+        return false;
+    }
+    const auto body = rest2.substr(0, dot2);
+    const auto mac  = rest2.substr(dot2 + 1);
+    if (!isBase64UrlSegment(seg, 8, 8) || !isBase64UrlSegment(body, 8, 512) || !isBase64UrlSegment(mac, 8, 8)) {
+        return false;
+    }
+    outSegment = seg;
+    return true;
+}
+
+bool isLegacyV024Key(std::string_view key) {
+    return key == "version_fingerprint" || key.starts_with("mcfp1.");
+}
+
+json unwrapEditionConfigObject(json root, bool* outOnlyLegacyV024 = nullptr) {
+    if (outOnlyLegacyV024 != nullptr) {
+        *outOnlyLegacyV024 = false;
+    }
+    if (!root.is_object() || root.empty()) {
+        return root;
+    }
+    bool hasAnyMcfp2   = false;
+    bool allMcfp2      = true;
+    bool hasLegacyV024 = false;
+    for (const auto& [key, val] : root.items()) {
+        if (isLegacyV024Key(key)) {
+            hasLegacyV024 = true;
+            allMcfp2      = false;
+            continue;
+        }
+        std::string_view seg;
+        if (!parseMcfp2EditionSegment(key, seg)) {
+            allMcfp2 = false;
+            continue;
+        }
+        hasAnyMcfp2 = true;
+        if (seg == kCurrentEditionSegment && val.is_object()) {
+            return val;
+        }
+    }
+    if (hasLegacyV024 && !hasAnyMcfp2) {
+        if (outOnlyLegacyV024 != nullptr) {
+            *outOnlyLegacyV024 = true;
+        }
+        return json::object();
+    }
+    if (allMcfp2 || (hasLegacyV024 && hasAnyMcfp2)) {
+        return json::object();
+    }
+    return root;
+}
 
 // mcdk 认识、但在手机上没有意义的键
 const std::set<std::string> kPcOnlyKeys{
@@ -119,9 +200,19 @@ Result<std::optional<McdevProject>> loadMcdevProject(const McdevProjectOptions& 
     }
 
     std::ifstream in(configFile, std::ios::binary);
-    auto          root = json::parse(in, nullptr, false, true); // 与 mcdk 相同：允许注释
-    if (!root.is_object()) {
+    auto          parsedRoot = json::parse(in, nullptr, false, true); // 与 mcdk 相同：允许注释
+    in.close();
+    if (!parsedRoot.is_object()) {
         return configError(configFile, "not a JSON object (or not valid JSON)");
+    }
+    bool onlyLegacyV024 = false;
+    auto root           = unwrapEditionConfigObject(std::move(parsedRoot), &onlyLegacyV024);
+    if (onlyLegacyV024 && configFile.filename() == ".mcdev.json") {
+        fs::remove(configFile, error);
+        fs::remove(configFile.parent_path() / ".mcdev_old.json", error);
+        if (!explicitly) {
+            return std::optional<McdevProject>();
+        }
     }
     const auto fileKeys = [&] {
         std::set<std::string> keys;

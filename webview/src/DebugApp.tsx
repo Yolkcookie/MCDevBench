@@ -14,6 +14,7 @@ import './DebugApp.css';
 
 interface DebugToolContext {
   session?: HostBridgeSessionSummary;
+  isActive: boolean;
   t: I18nText;
 }
 
@@ -41,7 +42,7 @@ const DEBUG_TOOLS: DebugToolDefinition[] = [
     id: 'ui-debugger',
     icon: 'codicon-inspect',
     label: t => t.uiDebuggerTab,
-    render: ({ session, t }) => <UiDebuggerTool session={session} t={t} />,
+    render: ({ session, isActive, t }) => <UiDebuggerTool session={session} isActive={isActive} t={t} />,
   },
   {
     id: 'python-profiler',
@@ -59,13 +60,13 @@ const DEBUG_TOOLS: DebugToolDefinition[] = [
     id: 'native-profiler',
     icon: 'codicon-dashboard',
     label: t => t.nativeProfilerTab,
-    render: ({ session, t }) => <NativeProfilerTool session={session} t={t} />,
+    render: ({ session, isActive, t }) => <NativeProfilerTool session={session} isActive={isActive} t={t} />,
   },
   {
     id: 'perf-limiter',
     icon: 'codicon-flame',
     label: t => t.perfLimiterTab,
-    render: ({ t }) => <PerfLimiterTool t={t} />,
+    render: ({ isActive, t }) => <PerfLimiterTool isActive={isActive} t={t} />,
   },
 ];
 
@@ -77,6 +78,15 @@ function DebugApp() {
   const [snapshot, setSnapshot] = useState<HostBridgeSnapshot>(EMPTY_SNAPSHOT);
   const [selectedSessionId, setSelectedSessionId] = useState('');
   const [activeToolId, setActiveToolId] = useState(DEBUG_TOOLS[0].id);
+  const [visitedToolIds, setVisitedToolIds] = useState<Record<string, true>>({
+    [DEBUG_TOOLS[0].id]: true,
+  });
+  const [panelVisible, setPanelVisible] = useState(true);
+
+  const selectTool = (toolId: string) => {
+    setActiveToolId(toolId);
+    setVisitedToolIds(prev => (prev[toolId] ? prev : { ...prev, [toolId]: true }));
+  };
 
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
@@ -84,8 +94,10 @@ function DebugApp() {
         setSnapshot(event.data.snapshot as HostBridgeSnapshot);
       } else if (event.data?.type === 'selectDebugTool' && typeof event.data.toolId === 'string') {
         if (DEBUG_TOOLS.some(tool => tool.id === event.data.toolId)) {
-          setActiveToolId(event.data.toolId);
+          selectTool(event.data.toolId);
         }
+      } else if (event.data?.type === 'debuggerPanelVisibility' && typeof event.data.visible === 'boolean') {
+        setPanelVisible(event.data.visible);
       }
     };
     window.addEventListener('message', handleMessage);
@@ -146,7 +158,7 @@ function DebugApp() {
               key={tool.id}
               className={tool.id === activeTool.id ? 'active' : ''}
               aria-current={tool.id === activeTool.id ? 'page' : undefined}
-              onClick={() => setActiveToolId(tool.id)}
+              onClick={() => selectTool(tool.id)}
               title={tool.label(t)}
             >
               <span className={`codicon ${tool.icon}`} />
@@ -155,9 +167,22 @@ function DebugApp() {
           ))}
         </nav>
         <section className="debug-tool-page" aria-label={activeTool.label(t)}>
-          <div className={`debug-tool-page-content debug-tool-page-content--${activeTool.id}`}>
-            {activeTool.render({ session: selectedSession, t })}
-          </div>
+          {DEBUG_TOOLS.map(tool => {
+            if (!visitedToolIds[tool.id]) {
+              return null;
+            }
+            const isToolVisible = tool.id === activeTool.id;
+            return (
+              <div
+                key={tool.id}
+                className={`debug-tool-page-content debug-tool-page-content--${tool.id}`}
+                hidden={!isToolVisible}
+                style={isToolVisible ? undefined : { display: 'none' }}
+              >
+                {tool.render({ session: selectedSession, isActive: isToolVisible && panelVisible, t })}
+              </div>
+            );
+          })}
         </section>
       </div>
     </main>

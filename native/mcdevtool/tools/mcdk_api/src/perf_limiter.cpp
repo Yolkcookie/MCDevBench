@@ -602,10 +602,14 @@ namespace {
                 return false;
             }
 
+            struct GpuLimitCommand {
+                uint32_t pct;
+                uint32_t hostPid;
+            } cmd{pct, GetCurrentProcessId()};
             DWORD written = 0;
-            const BOOL ok = WriteFile(hPipe, &pct, sizeof(pct), &written, nullptr);
+            const BOOL ok = WriteFile(hPipe, &cmd, sizeof(cmd), &written, nullptr);
             CloseHandle(hPipe);
-            return ok != FALSE && written == sizeof(pct);
+            return ok != FALSE && written == sizeof(cmd);
         }
 
         std::unordered_map<uint32_t, Entry> entries_;

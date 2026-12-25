@@ -1,13 +1,32 @@
-# MCDK (MC Dev Tools) 工作区开发规范
+# MCDevBench 工作区开发规范
 
 ## 目录结构说明
 
 本仓库已将 VS Code 扩展前端/宿主与底层 C++ `MCDevTool`、`NetherLink` 原生工具链合并统一维护：
-- `src/`、`webview/`：VS Code 扩展宿主（TypeScript）与侧边栏/调试器/安卓屏幕触控模拟前端（React）。
-- `native/mcdevtool/`：底层 C++ 核心与 `mcdk.exe` / `mcdk-api.dll` / `mcdev-lane-shim.dll` 源码（含共用的 `components/MCDevLink`）。
-- `native/netherlink/`：安卓真机与模拟器联机调试桥 `nlk.exe`（C++20）及手机端 `NetherLink`（Android / JNI）源码。
+- `src/`、`webview/`：VS Code 扩展宿主（TypeScript）与侧边栏/调试器/跨端视口前端（React）。
+- `native/mcdevtool/`：底层 C++ 核心与 `mcdk.exe` / `mcdk-api.dll` / `mcdev-lane-shim.dll` / `mcdk_stdio_bridge.exe` 源码（含共用的 `components/MCDevLink`）。
+- `native/netherlink/`：跨端联机与远程 PC 调试桥 `nlk.exe`（C++20）及手机端连接器 `MCDevBench`（Android / JNI）源码。
 - `native/tracy-bridge/`：Tracy 原生性能采样桥接组件源码。
-- `bin/`：随 VSIX 打包分发的编译后产物（`bin/native/windows/x64/mcdk.exe`、`mcdk-api.dll`、`gpu_hook.dll`、`nlk.exe` 及 `bin/android/NetherLink-MCDK-0.2.4.apk` 等）。
+- `bin/`：随 VSIX 打包分发的编译后产物（`bin/native/windows/x64/mcdk.exe`、`mcdk-api.dll`、`gpu_hook.dll`、`nlk.exe` 及 `bin/android/MCDevBench-0.3.0.apk` 等）。
+
+## UI 与术语硬性约束（强制）
+
+1. **全量消息提示条可关闭**：所有前端消息提示条、警告横幅与错误反馈框（包括侧边栏各卡片的 `.nl-feedback-line`、游戏视口横幅、调试器工具通知等）**一律必须配备可点击关闭按钮**（`is-dismissible` + `.nl-feedback-close` / `codicon-close`）。点击关闭后必须同步通知宿主记录已关闭状态，确保后台状态轮询或面板折叠重开时该旧错误不会重新弹出（仅在用户主动发起新一轮操作时重置）。
+2. **模拟器术语统一**：按需部署的 Android 虚拟机在代码注释、UI 文案与文档中一律称 **「安卓模拟器」**，不得称为“内置安卓模拟器”或“内置模拟器”。
+
+## 配置版本指纹与衍生魔改防冲突硬性约束（强制）
+
+1. **指纹键包裹存储格式**：
+   - 全局 `settings.json` 统一采用 `"mcdev-tools": { "<指纹>": { ...设置项 } }`；
+   - 项目 `.mcdev.json` 统一采用 `{ "<指纹>": { ...项目配置项 } }`。
+   - 指纹格式为 `mcfp2.<editionSegment>.<versionPayload>.<mac>`，同时编码魔改版本指纹段与语义化版本号。
+2. **跨版本数据升级顺序**：版本号更新时，必须先从同魔改版的旧指纹键读取并将旧数据升级为新版本数据结构，**先写进新的指纹键值并校验落位后，才可删除旧的指纹键**；同时对旧版（`<= v0.2.4` / `mcfp1` / `version_fingerprint` / `_old` 备份）数据进行识别并直接删除。
+3. **衍生魔改分支强制隔离**：后来人若对本仓库进行衍生魔改（Fork）或更改发布者/仓库归属，**必须**同步更新 `src/config/forkIdentity.ts` 中的魔改身份与密钥（`FORK_EDITION_ID`、`FORK_FINGERPRINT_SECRET`、`FORK_BOUND_PUBLISHER`、`FORK_BOUND_REPO_SLUG`）及 C++ 端 `kCurrentEditionSegment`（由 `scripts/verify-fork-fingerprint.js` 在编译期强制校验），严禁沿用上游魔改指纹段，且读写配置时必须保留其他魔改版的独立指纹块，防止不同魔改版数据互相覆盖或冲突。
+
+## 开发记录归档（`.record`）
+
+- 每次独立开发或修复轮次须在 `.record/YYYY-MM-DD HHmm/summary.md`（按 `Asia/Shanghai` 时间命名）记录技术摘要，并同步更新 `.record/readme.md` 倒序总索引（先复查 `.record/readme.md` 了解历史维护约束）。
+- 工具类项目记录严格匿名化：不含账号、凭据、个人名称及任何本机绝对路径；每期开头列明 Git 基线哈希、时间与“本轮未做”负空间清单，并记录关键产物 SHA-256 与测试证据范围。
 
 ## 修改后自动编译与安装（强制）
 
@@ -17,7 +36,7 @@
    ```powershell
    npm.cmd run mcdk:test
    ```
-   自动编译 Release 版 `mcdk.exe` / `mcdk-api.dll`、运行 C++ 测试并将二进制同步到 `bin/native/windows/x64/`。若修改涉及 `native/netherlink/` 下的 C++ 源码，执行 `npm.cmd run nlk:test` 编译 `nlk.exe`、运行测试并同步到 `bin/native/windows/x64/`。
+   自动编译 Release 版 `mcdk.exe` / `mcdk-api.dll`、运行 C++ 测试并将二进制同步到 `bin/native/windows/x64/`。若修改涉及 `native/netherlink/` 下的 C++ 源码，执行 `npm.cmd run nlk:test` 编译 `nlk.exe`、运行测试并同步到 `bin/native/windows/x64/`。若修改涉及 `native/netherlink/android/` 下的 Android 源码，执行 `node scripts/build-netherlink-android.js` 编译正式签名 APK 并同步到 `bin/android/`。
 2. 在工作区根目录执行：
    ```powershell
    npm.cmd run build:install

@@ -301,7 +301,42 @@ export function PythonProfilerTool({ session, t }: PythonProfilerToolProps) {
       {(error || completed?.reportError) && (
         <div className="python-profiler-error" role="alert">
           <span className="codicon codicon-error" />
-          <span>{error || `${t.pythonProfilerReportFailed}: ${completed?.reportError}`}</span>
+          <span className="debug-error-text">{error || `${t.pythonProfilerReportFailed}: ${completed?.reportError}`}</span>
+          <button
+            type="button"
+            className="debug-error-dismiss"
+            title={t.dismissNotice}
+            aria-label={t.dismissNotice}
+            onClick={() => {
+              setError(undefined);
+              if (completed?.reportError) {
+                setStates(previous => {
+                  const cur = previous[target];
+                  if (!cur?.completed) {
+                    return previous;
+                  }
+                  return {
+                    ...previous,
+                    [target]: {
+                      ...cur,
+                      completed: { ...cur.completed, reportError: undefined },
+                    },
+                  };
+                });
+                if (session) {
+                  vscode.postMessage({
+                    type: 'pythonProfilerClearError',
+                    requestId: createRequestId(),
+                    sessionId: session.id,
+                    connectionGeneration: session.connectionGeneration,
+                    target,
+                  });
+                }
+              }
+            }}
+          >
+            <span className="codicon codicon-close" />
+          </button>
         </div>
       )}
 

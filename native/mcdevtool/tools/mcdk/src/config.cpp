@@ -136,10 +136,14 @@ namespace mcdk {
                     .blue  = (*color)[2].get<uint8_t>(),
                 };
             }
-            if (const auto opacity = value->find("opacity"); opacity != value->end() && opacity->is_number_integer()) {
-                const int amount = opacity->get<int>();
-                if (amount >= 0 && amount <= 255) {
-                    style.windowOpacity = static_cast<uint8_t>(amount);
+            if (const auto opacity = value->find("opacity"); opacity != value->end() && opacity->is_number()) {
+                const double raw = opacity->get<double>();
+                if (raw >= 0.0 && raw <= 100.0) {
+                    const int scaled = static_cast<int>(std::lround((raw * 255.0) / 100.0));
+                    style.windowOpacity = static_cast<uint8_t>(std::clamp(scaled, 0, 255));
+                } else if (raw > 100.0 && raw <= 255.0) {
+                    // 向下兼容旧版 .mcdev.json 中直接存储的 101..255 字节值
+                    style.windowOpacity = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(raw)), 0, 255));
                 }
             }
             if (const auto size = value->find("fixed_size");
@@ -209,6 +213,12 @@ namespace mcdk {
                 config.mcpServer.enabled    = mcp->value("enabled", false);
                 config.mcpServer.serverIp   = mcp->value("server_ip", "localhost");
                 config.mcpServer.serverPort = mcp->value("server_port", 19133);
+                config.mcpServer.authToken  = mcp->value("auth_token", "");
+            }
+            if (config.mcpServer.authToken.empty()) {
+                if (const char* envTok = std::getenv("MCDK_MCP_TOKEN"); envTok && *envTok) {
+                    config.mcpServer.authToken = envTok;
+                }
             }
             if (const auto lf = root.find("log_filter"); lf != root.end() && lf->is_object()) {
                 config.logFilter.enabled    = lf->value("enabled", true);
@@ -329,7 +339,30 @@ namespace mcdk {
         readIfPresent(source, "do_weather_cycle", level.doWeatherCycle);
         readIfPresent(source, "do_daylight_cycle", level.doDaylightCycle);
         if (const auto seed = source.find("world_seed"); seed != source.end()) {
-            level.seed = seed->is_null() ? std::nullopt : std::optional<uint64_t>(seed->get<uint64_t>());
+            if (seed->is_null()) {
+                level.seed = std::nullopt;
+            } else if (seed->is_number_unsigned()) {
+                level.seed = seed->get<uint64_t>();
+            } else if (seed->is_number_integer()) {
+                level.seed = static_cast<uint64_t>(seed->get<int64_t>());
+            } else if (seed->is_string()) {
+                const auto& text = seed->get_ref<const std::string&>();
+                if (text.empty()) {
+                    level.seed = std::nullopt;
+                } else {
+                    try {
+                        std::size_t idx = 0;
+                        const long long parsed = std::stoll(text, &idx, 10);
+                        if (idx == text.size()) {
+                            level.seed = static_cast<uint64_t>(static_cast<int64_t>(parsed));
+                        }
+                    } catch (...) {
+                        level.seed = std::nullopt;
+                    }
+                }
+            } else {
+                level.seed = std::nullopt;
+            }
         }
 
         const auto experiments = source.find("experiment_options");
@@ -538,12 +571,29 @@ namespace mcdk {
     }
 
     void tryUpdateUserGamePath(const std::filesystem::path& newPath) {
-        const auto configPath          = std::filesystem::current_path() / ".mcdev.json";
-        auto       config              = readConfigJson(configPath);
-        config["game_executable_path"] = MCDevTool::Utils::pathToGenericUtf8(newPath);
+        const auto        configPath = std::filesystem::current_path() / ".mcdev.json";
+        std::ifstream     input(configPath, std::ios::binary);
+        const std::string content{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+        auto              rawRoot = Json::parse(content, nullptr, false, true);
+        if (rawRoot.is_discarded() || !rawRoot.is_object()) {
+            rawRoot = readConfigJson(configPath);
+        }
+
+        const auto genericPath = MCDevTool::Utils::pathToGenericUtf8(newPath);
+        bool       updatedInFp = false;
+        for (auto& [key, val] : rawRoot.items()) {
+            if (key.rfind("mcfp2.kbVlzJuT.", 0) == 0 && val.is_object()) {
+                val["game_executable_path"] = genericPath;
+                updatedInFp                 = true;
+                break;
+            }
+        }
+        if (!updatedInFp) {
+            rawRoot["game_executable_path"] = genericPath;
+        }
 
         std::ofstream output(configPath, std::ios::binary | std::ios::trunc);
-        output << config.dump(4);
+        output << rawRoot.dump(4);
     }
 
 } // namespace mcdk

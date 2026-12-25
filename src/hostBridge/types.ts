@@ -24,9 +24,13 @@ export interface HostBridgeMethodDescriptor {
     gameAvailability: string;
 }
 
+export type HostBridgeSessionPlatform = 'pc' | 'phone' | 'emulator' | 'remote_pc';
+
 export interface HostBridgeSessionSummary {
     id: string;
     registrationId: string;
+    platform?: HostBridgeSessionPlatform;
+    deviceLabel?: string;
     connected: boolean;
     state: HostBridgeVisibleState;
     stateSequence: number;
@@ -40,6 +44,11 @@ export interface HostBridgeSessionSummary {
     gameIpcConnected: boolean;
     debugCapabilityEnabled: boolean;
     methods?: HostBridgeMethodDescriptor[];
+}
+
+export interface GameSessionBridgeLike {
+    getSnapshot(): HostBridgeSnapshot;
+    executeCode(sessionId: string, code: string, isClient?: boolean): Promise<unknown>;
 }
 
 export interface HostBridgeSnapshot {

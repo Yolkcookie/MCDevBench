@@ -72,15 +72,19 @@ final class ScreenCapture {
             int copied;
             if (surface != null && surface.getWidth() > 0 && surface.getHeight() > 0) {
                 frame = Bitmap.createBitmap(surface.getWidth(), surface.getHeight(), Bitmap.Config.ARGB_8888);
+                frame.setHasAlpha(false);
                 copied = copy(null, surface, frame);
             } else {
                 frame = Bitmap.createBitmap(decor.getWidth(), decor.getHeight(), Bitmap.Config.ARGB_8888);
+                frame.setHasAlpha(false);
                 copied = copy(window, null, frame);
             }
             if (copied != PixelCopy.SUCCESS) {
                 frame.recycle();
                 return failure("internal_error", "PixelCopy 失败（" + copied + "）");
             }
+            // 忽略游戏帧缓冲中残留的实体染色蒙版 Alpha 值，按纯不透明 RGBX 处理
+            frame.setHasAlpha(false);
             // 先在原始分辨率上裁剪（看局部时细节最多），再缩放
             int fullWidth = frame.getWidth();
             int fullHeight = frame.getHeight();
@@ -106,6 +110,7 @@ final class ScreenCapture {
                 output = Bitmap.createScaledBitmap(cropped, width, height, true);
                 cropped.recycle();
             }
+            output.setHasAlpha(false);
             File target = new File(path);
             File temp = new File(path + ".tmp");
             try (FileOutputStream out = new FileOutputStream(temp)) {

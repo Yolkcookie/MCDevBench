@@ -27,9 +27,11 @@ import {
     getMcdevSetting,
     updateMcdevSetting,
 } from '../config';
+import { isRemoteNameActive } from '../utils/remoteUri';
 import {
     BUNDLED_NETHERLINK_APK_NAME,
     BUNDLED_NETHERLINK_VERSION_CODE,
+    LEGACY_MCDK_ANDROID_PACKAGE,
     NETHERLINK_ANDROID_PACKAGE,
     isApkSignatureConflictError,
     parseDumpsysPackageVersionCode,
@@ -46,6 +48,7 @@ const RUNTIME_DIR_STATE_KEY = 'emulator.runtimeDir';
 const PRESET_STATE_KEY = 'emulator.devicePreset';
 const GPU_MODE_STATE_KEY = 'emulator.gpuMode';
 const WINDOW_VISIBLE_STATE_KEY = 'emulator.windowVisible';
+const PORT_STATE_KEY = 'emulator.lastPort';
 const CONNECTOR_UNINSTALLED_BY_USER_KEY = 'emulator.connectorUninstalledByUser';
 const AVD_NAME = 'android_15';
 const LEGACY_AVD_NAMES = ['mcdk_android_15', 'mcdk_emulator'] as const;
@@ -137,6 +140,7 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
     private readonly stateEmitter = new vscode.EventEmitter<BuiltinEmulatorSnapshot>();
     private readonly bootReadyEmitter = new vscode.EventEmitter<{ serial: string; adbPath: string }>();
     private readonly connectorInstalledEmitter = new vscode.EventEmitter<{ serial: string; adbPath: string }>();
+    private readonly windowVisibleEmitter = new vscode.EventEmitter<boolean>();
     private readonly configDisposable: vscode.Disposable;
 
     private provisionAbort?: AbortController;
@@ -163,12 +167,14 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
     private netherLinkInstalled = false;
     private mcTestInstalled = false;
     private busyAction: string | null = null;
+    private bootStopRequested = false;
     private lastMessage?: string;
     private lastError?: string;
 
     public readonly onDidChangeState = this.stateEmitter.event;
     public readonly onDidBootReady = this.bootReadyEmitter.event;
     public readonly onDidInstallConnector = this.connectorInstalledEmitter.event;
+    public readonly onDidChangeWindowVisible = this.windowVisibleEmitter.event;
 
     constructor(private readonly context: vscode.ExtensionContext) {
         this.runtimeDir = this.resolveInitialRuntimeDir();
@@ -181,7 +187,14 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
                 ? savedGpu
                 : 'auto';
 
-        this.windowVisible = context.globalState.get<boolean>(WINDOW_VISIBLE_STATE_KEY, false);
+        const isRemoteHost = isRemoteNameActive(vscode.env.remoteName);
+        this.windowVisible = isRemoteHost
+            ? false
+            : context.globalState.get<boolean>(WINDOW_VISIBLE_STATE_KEY, false);
+        const savedPort = context.globalState.get<number>(PORT_STATE_KEY, 5554);
+        if (Number.isInteger(savedPort) && savedPort >= 5554 && savedPort <= 5680 && savedPort % 2 === 0) {
+            this.port = savedPort;
+        }
 
         this.configDisposable = vscode.workspace.onDidChangeConfiguration(evt => {
             if (evt.affectsConfiguration(MCDEV_ROOT_SETTING_KEY)) {
@@ -242,6 +255,16 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
         };
     }
 
+    /**
+     * 清除模拟器卡片上的错误提示。
+     */
+    public clearError(): void {
+        if (this.lastError !== undefined) {
+            this.lastError = undefined;
+            this.emitState();
+        }
+    }
+
     public async refreshEnvironment(): Promise<BuiltinEmulatorSnapshot> {
         if (!this.isSupported || this.disposed) {
             this.provisionState = 'not_installed';
@@ -284,8 +307,8 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
         if (this.vmState === 'running' || this.vmState === 'starting') {
             throw new Error(
                 this.isZh
-                    ? '请先停止运行中的内置模拟器，再切换运行时目录'
-                    : 'Stop the running built-in emulator before changing runtime directory'
+                    ? '请先停止运行中的安卓模拟器，再切换运行时目录'
+                    : 'Stop the running Android emulator before changing runtime directory'
             );
         }
         const defaultUri = fs.existsSync(this.runtimeDir)
@@ -297,9 +320,9 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
             canSelectFolders: true,
             canSelectMany: false,
             defaultUri,
-            openLabel: this.isZh ? '选择内置模拟器运行时目录' : 'Select Emulator Runtime Directory',
+            openLabel: this.isZh ? '选择模拟器运行时目录' : 'Select Emulator Runtime Directory',
             title: this.isZh
-                ? '选择内置安卓模拟器与系统镜像存放目录（建议预留 10 GB+ 空间，可选已有 Android SDK 目录）'
+                ? '选择安卓模拟器与系统镜像存放目录（建议预留 10 GB+ 空间，可选已有 Android SDK 目录）'
                 : 'Select Android Emulator Runtime Directory (10 GB+ free space recommended)',
         });
         if (!picked || picked.length === 0) {
@@ -319,8 +342,8 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
         if (this.vmState === 'running' || this.vmState === 'starting' || this.vmState === 'stopping') {
             throw new Error(
                 this.isZh
-                    ? '请先停止内置模拟器后再修改机型档位'
-                    : 'Stop the built-in emulator before changing hardware preset'
+                    ? '请先停止安卓模拟器后再修改机型档位'
+                    : 'Stop the Android emulator before changing hardware preset'
             );
         }
         this.preset = preset;
@@ -337,18 +360,35 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
         this.emitState();
     }
 
-    public async setWindowVisible(visible: boolean): Promise<void> {
-        this.windowVisible = visible;
-        await this.context.globalState.update(WINDOW_VISIBLE_STATE_KEY, visible);
+    public async setWindowVisible(visible: boolean, focusWhenShown = true): Promise<void> {
+        // Remote-SSH 等远程宿主下远端桌面窗口对本地用户不可见，始终保持远端 QEMU 窗口隐藏并走流视口
+        const effectiveVisible = isRemoteNameActive(vscode.env.remoteName) ? false : visible;
+        const changed = this.windowVisible !== effectiveVisible;
+        this.windowVisible = effectiveVisible;
+        await this.context.globalState.update(WINDOW_VISIBLE_STATE_KEY, effectiveVisible);
         if (this.vmState === 'running' || this.vmState === 'starting') {
             const res = await manageEmulatorWindowsNative(
                 this.context.extensionPath,
                 this.runtimeDir,
-                !visible
+                !effectiveVisible,
+                effectiveVisible && focusWhenShown
             );
             if (res && res.qemuPid > 0) {
                 this.qemuPid = res.qemuPid;
             }
+            if (res?.stopRequested) {
+                this.handleOverlayStopRequest();
+            }
+        }
+        if (this.vmState === 'running') {
+            if (this.windowSweepTimer) {
+                clearInterval(this.windowSweepTimer);
+                this.windowSweepTimer = undefined;
+            }
+            this.startSteadyWindowSweep();
+        }
+        if (changed) {
+            this.windowVisibleEmitter.fire(effectiveVisible);
         }
         this.emitState();
     }
@@ -362,7 +402,7 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
 
     public async provisionRuntime(): Promise<void> {
         if (!this.isSupported) {
-            throw new Error(this.isZh ? '内置模拟器当前仅支持 Windows x64' : 'Built-in emulator requires Windows x64');
+            throw new Error(this.isZh ? '安卓模拟器当前仅支持 Windows x64' : 'Android emulator requires Windows x64');
         }
         if (this.provisionState === 'provisioning') {
             return;
@@ -432,7 +472,7 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
                     speedBps: 0,
                     message: this.isZh ? '正在解压 ADB 工具...' : 'Extracting ADB tools...',
                 });
-                await extractZipArchive(zipPath, this.runtimeDir, abortController.signal);
+                await this.extractArchiveAtomically(zipPath, path.join(tmpDir, 'extract-pt'), this.runtimeDir, abortController.signal);
                 await fs.promises.rm(zipPath, { force: true }).catch(() => undefined);
             }
 
@@ -476,7 +516,7 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
                     speedBps: 0,
                     message: this.isZh ? '正在解压并裁剪模拟器引擎冗余架构...' : 'Extracting & slimming emulator engine...',
                 });
-                await extractZipArchive(zipPath, this.runtimeDir, abortController.signal);
+                await this.extractArchiveAtomically(zipPath, path.join(tmpDir, 'extract-emu'), this.runtimeDir, abortController.signal);
                 await fs.promises.rm(zipPath, { force: true }).catch(() => undefined);
                 const savedBytes = await slimEmulatorDirectory(path.join(this.runtimeDir, 'emulator'));
                 if (savedBytes > 0) {
@@ -535,7 +575,12 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
                         ? `正在解压 ${androidLabel} 系统镜像（约需 20~40 秒）...`
                         : `Extracting ${androidLabel} system image...`,
                 });
-                await extractZipArchive(zipPath, destSysImgParent, abortController.signal);
+                await this.extractArchiveAtomically(
+                    zipPath,
+                    path.join(tmpDir, `extract-sysimg-${api}`),
+                    destSysImgParent,
+                    abortController.signal
+                );
                 await fs.promises.rm(zipPath, { force: true }).catch(() => undefined);
             }
 
@@ -658,7 +703,7 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
 
     public async startEmulator(): Promise<void> {
         if (!this.isSupported) {
-            throw new Error(this.isZh ? '内置模拟器仅支持 Windows x64' : 'Built-in emulator requires Windows x64');
+            throw new Error(this.isZh ? '安卓模拟器仅支持 Windows x64' : 'Android emulator requires Windows x64');
         }
         if (this.vmState === 'running' || this.vmState === 'starting') {
             return;
@@ -668,13 +713,14 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
         if (!this.components.adbReady || !this.components.emulatorReady || !this.components.systemImageReady) {
             throw new Error(
                 this.isZh
-                    ? '内置模拟器运行时尚未部署完整，请先点击“一键部署”'
-                    : 'Built-in emulator runtime is not installed yet'
+                    ? '安卓模拟器运行时尚未部署完整，请先点击“一键部署”'
+                    : 'Android emulator runtime is not installed yet'
             );
         }
 
         this.vmState = 'starting';
         this.busyAction = 'start';
+        this.bootStopRequested = false;
         this.lastError = undefined;
         this.lastMessage = this.isZh ? '正在准备虚拟设备并启动内核...' : 'Preparing AVD and booting Android...';
         this.emitState();
@@ -699,6 +745,7 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
             await this.cleanupOrphanLocks(avdDir);
 
             this.port = await findFreeEmulatorPort(5554);
+            await this.context.globalState.update(PORT_STATE_KEY, this.port);
             const spec = EMULATOR_PRESET_SPECS[this.preset];
 
             const gpuCandidates = this.buildGpuAttemptOrder(preflight);
@@ -796,6 +843,15 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
                     () => earlyExitCode,
                     hasValidSnap ? 95_000 : 210_000
                 );
+                if (this.bootStopRequested) {
+                    await this.forceStopQemuProcesses(adbExe);
+                    this.stopWindowSweeps();
+                    this.emulatorChild = undefined;
+                    this.qemuPid = 0;
+                    this.vmState = 'stopped';
+                    this.lastMessage = this.isZh ? '安卓模拟器已停止' : 'Android emulator stopped';
+                    return;
+                }
                 if (waitOk) {
                     booted = true;
                     break;
@@ -809,8 +865,8 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
             if (!booted) {
                 throw new Error(
                     this.isZh
-                        ? `内置模拟器启动失败: ${lastBootErr}`
-                        : `Failed to boot built-in emulator: ${lastBootErr}`
+                        ? `安卓模拟器启动失败: ${lastBootErr}`
+                        : `Failed to boot Android emulator: ${lastBootErr}`
                 );
             }
 
@@ -865,7 +921,7 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
             this.qemuPid = 0;
             this.vmState = 'stopped';
             this.busyAction = null;
-            this.lastMessage = this.isZh ? '内置模拟器已停止' : 'Built-in emulator stopped';
+            this.lastMessage = this.isZh ? '安卓模拟器已停止' : 'Android emulator stopped';
             this.emitState();
         }
     }
@@ -875,8 +931,8 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
         if (!adbExe || this.vmState !== 'running') {
             throw new Error(
                 this.isZh
-                    ? '请先启动内置模拟器后再安装连接器'
-                    : 'Start the built-in emulator before installing connector APK'
+                    ? '请先启动安卓模拟器后再安装连接器'
+                    : 'Start the Android emulator before installing connector APK'
             );
         }
         const bundledApk = path.join(this.context.extensionPath, 'bin', 'android', BUNDLED_APK_NAME);
@@ -901,12 +957,15 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
             if (res.exitCode !== 0) {
                 throw new Error(res.stderr.trim() || res.stdout.trim() || `adb install exit ${res.exitCode}`);
             }
+            await this.execCommand(adbExe, ['-s', this.serial, 'uninstall', LEGACY_MCDK_ANDROID_PACKAGE], 15_000).catch(
+                () => undefined
+            );
             await this.context.globalState.update(CONNECTOR_UNINSTALLED_BY_USER_KEY, false);
             await this.refreshInstalledPackages(adbExe, this.serial);
             this.connectorInstalledEmitter.fire({ serial: this.serial, adbPath: adbExe });
             const okMsg = this.isZh
-                ? '成功将连接器 (NetherLink MCDK) 安装到内置模拟器'
-                : 'Installed connector (NetherLink MCDK) into built-in emulator';
+                ? '成功将连接器 (MCDevBench) 安装到安卓模拟器'
+                : 'Installed connector (MCDevBench) into Android emulator';
             vscode.window.showInformationMessage(okMsg);
         } catch (err) {
             this.lastError = err instanceof Error ? err.message : String(err);
@@ -920,17 +979,17 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
     public async installApkFromDialog(): Promise<void> {
         if (this.vmState !== 'running') {
             throw new Error(
-                this.isZh ? '请先启动内置模拟器后再安装游戏' : 'Start the built-in emulator before installing game APK'
+                this.isZh ? '请先启动安卓模拟器后再安装游戏' : 'Start the Android emulator before installing game APK'
             );
         }
         const picked = await vscode.window.showOpenDialog({
             canSelectFiles: true,
             canSelectFolders: false,
             canSelectMany: false,
-            openLabel: this.isZh ? '安装到内置模拟器' : 'Install to Built-in Emulator',
+            openLabel: this.isZh ? '安装到安卓模拟器' : 'Install to Android Emulator',
             title: this.isZh
                 ? '选择要安装的 APK（如网易《我的世界测试版》 com.netease.mctest）'
-                : 'Select APK to install into built-in emulator',
+                : 'Select APK to install into Android emulator',
             filters: {
                 'Android Package': ['apk'],
             },
@@ -944,7 +1003,7 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
     public async installApkFile(apkPath: string): Promise<void> {
         const adbExe = this.getResolvedAdbPath();
         if (!adbExe || this.vmState !== 'running') {
-            throw new Error(this.isZh ? '内置模拟器未在运行中' : 'Built-in emulator is not running');
+            throw new Error(this.isZh ? '安卓模拟器未在运行中' : 'Android emulator is not running');
         }
         this.busyAction = 'install-apk';
         this.lastError = undefined;
@@ -990,6 +1049,7 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
         this.cancelProvision();
         this.stopWindowSweeps();
         this.configDisposable.dispose();
+        this.windowVisibleEmitter.dispose();
         this.connectorInstalledEmitter.dispose();
         this.bootReadyEmitter.dispose();
         this.stateEmitter.dispose();
@@ -1000,10 +1060,38 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
         if (configured) {
             return configured;
         }
-        const saved = this.context.globalState.get<string>(RUNTIME_DIR_STATE_KEY, '');
-        if (saved && saved.trim()) {
-            return saved.trim();
+        const baseLocal = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+        const legacyDefaultDir = path.join(baseLocal, 'MCDK', 'android-runtime');
+        const modernDefaultDir = path.join(baseLocal, 'MCDevBench', 'android-runtime');
+
+        const saved = (this.context.globalState.get<string>(RUNTIME_DIR_STATE_KEY, '') || '').trim();
+        const isUsingLegacyDefault =
+            !saved || saved.toLowerCase() === legacyDefaultDir.toLowerCase();
+
+        // 若旧默认目录 %LOCALAPPDATA%\MCDK\android-runtime 已有部署数据且新目录尚未创建，自动无损重命名迁移至 MCDevBench
+        if (isUsingLegacyDefault && fs.existsSync(legacyDefaultDir) && !fs.existsSync(modernDefaultDir)) {
+            try {
+                fs.mkdirSync(path.dirname(modernDefaultDir), { recursive: true });
+                fs.renameSync(legacyDefaultDir, modernDefaultDir);
+                void this.context.globalState.update(RUNTIME_DIR_STATE_KEY, modernDefaultDir);
+                const oldParent = path.dirname(legacyDefaultDir);
+                if (fs.existsSync(oldParent) && fs.readdirSync(oldParent).length === 0) {
+                    fs.rmdirSync(oldParent);
+                }
+                return modernDefaultDir;
+            } catch {
+                // 若模拟器当前正在运行占用目录，暂继续使用现有目录，待下次空闲启动时自动迁移
+                return legacyDefaultDir;
+            }
         }
+
+        if (saved && !isUsingLegacyDefault) {
+            return saved;
+        }
+        if (fs.existsSync(modernDefaultDir)) {
+            return modernDefaultDir;
+        }
+
         // 若本机已安装官方 Android SDK 且具备 emulator 与系统镜像，优先零下载识别复用
         const sdkCandidates = [
             process.env.ANDROID_HOME,
@@ -1021,8 +1109,7 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
             }
         }
 
-        const baseLocal = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-        return path.join(baseLocal, 'MCDK', 'android-runtime');
+        return modernDefaultDir;
     }
 
     private getConfiguredRuntimeDir(): string {
@@ -1406,19 +1493,32 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
 
         try {
             clearExt4EncryptFlag(imgPath);
+            const safeImgPath = toWindowsShortPath(imgPath);
+            const safeEmuDir = toWindowsShortPath(emuDir);
+            const safeBin64Dir = toWindowsShortPath(bin64Dir);
             if (fs.existsSync(qemuImgExe)) {
-                cp.spawnSync(qemuImgExe, ['resize', '-f', 'raw', imgPath, String(wantBytes)], {
-                    cwd: emuDir,
+                const qRes = cp.spawnSync(toWindowsShortPath(qemuImgExe), ['resize', '-f', 'raw', safeImgPath, String(wantBytes)], {
+                    cwd: safeEmuDir,
                     windowsHide: true,
                     timeout: 30_000,
                 });
+                if (qRes.status !== 0) {
+                    throw new Error(`qemu-img resize failed (status=${qRes.status})`);
+                }
             }
             if (fs.existsSync(resize2fsExe)) {
-                cp.spawnSync(resize2fsExe, [imgPath], {
-                    cwd: bin64Dir,
+                const rRes = cp.spawnSync(toWindowsShortPath(resize2fsExe), [safeImgPath], {
+                    cwd: safeBin64Dir,
                     windowsHide: true,
                     timeout: 180_000,
                 });
+                if (rRes.status !== 0) {
+                    throw new Error(`resize2fs failed (status=${rRes.status})`);
+                }
+            }
+            const resizedBytes = readExt4FilesystemBytes(imgPath);
+            if (resizedBytes < wantBytes * 0.9) {
+                throw new Error(`Data partition resize incomplete (${Math.round(resizedBytes / 1048576)}MB)`);
             }
         } finally {
             try {
@@ -1493,7 +1593,7 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
         timeoutMs: number
     ): Promise<boolean> {
         const deadline = Date.now() + timeoutMs;
-        while (Date.now() < deadline && !this.disposed) {
+        while (Date.now() < deadline && !this.disposed && !this.bootStopRequested) {
             const exited = getEarlyExitCode();
             if (exited !== null) {
                 // 注意 emulator.exe 有时把 qemu 分离后退出 0，此时用控制台端口判断真实存活
@@ -1558,6 +1658,11 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
                 }
                 if (res && res.exitCode === 0) {
                     this.netherLinkInstalled = true;
+                    await this.execCommand(
+                        adbExe,
+                        ['-s', serial, 'uninstall', LEGACY_MCDK_ANDROID_PACKAGE],
+                        15_000
+                    ).catch(() => undefined);
                 }
             }
         }
@@ -1566,15 +1671,41 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
             if (r && r.qemuPid > 0) {
                 this.qemuPid = r.qemuPid;
             }
+            if (r?.stopRequested) {
+                this.handleOverlayStopRequest();
+            }
         });
 
         this.lastMessage = this.mcTestInstalled
             ? this.isZh
-                ? '内置模拟器已就绪（NetherLink 与 MC 测试版均已就位）'
-                : 'Built-in emulator ready (NetherLink & MC dev installed)'
+                ? '安卓模拟器已就绪（MCDevBench 连接器与 MC 测试版均已就位）'
+                : 'Android emulator ready (MCDevBench & MC dev installed)'
             : this.isZh
-              ? '内置模拟器已启动！请点击“安装游戏”装入网易《我的世界测试版》'
-              : 'Built-in emulator booted! Click "Install Game" to install Minecraft Dev APK';
+              ? '安卓模拟器已启动！请点击“安装游戏”装入网易《我的世界测试版》'
+              : 'Android emulator booted! Click "Install Game" to install Minecraft Dev APK';
+    }
+
+    private async extractArchiveAtomically(
+        zipPath: string,
+        stagingDir: string,
+        destDir: string,
+        signal?: AbortSignal
+    ): Promise<void> {
+        await fs.promises.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
+        await fs.promises.mkdir(stagingDir, { recursive: true });
+        try {
+            await extractZipArchive(zipPath, stagingDir, signal);
+            await fs.promises.mkdir(destDir, { recursive: true });
+            const entries = await fs.promises.readdir(stagingDir);
+            for (const entry of entries) {
+                const srcEntry = path.join(stagingDir, entry);
+                const dstEntry = path.join(destDir, entry);
+                await fs.promises.rm(dstEntry, { recursive: true, force: true }).catch(() => undefined);
+                await fs.promises.rename(srcEntry, dstEntry);
+            }
+        } finally {
+            await fs.promises.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
+        }
     }
 
     private async refreshInstalledPackages(adbExe: string, serial: string): Promise<void> {
@@ -1594,29 +1725,68 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
         this.mcTestInstalled = lines.has(MCTEST_PACKAGE);
     }
 
+    private async verifyManagedAvdOnSerial(adbExe: string, serial: string): Promise<boolean> {
+        const avdRes = await this.execCommand(adbExe, ['-s', serial, 'emu', 'avd', 'name'], 3500).catch(() => null);
+        if (!avdRes || avdRes.exitCode !== 0) {
+            return false;
+        }
+        const firstLine = (avdRes.stdout.split(/\r?\n/)[0] || '').trim();
+        return (
+            firstLine === AVD_NAME ||
+            (LEGACY_AVD_NAMES as readonly string[]).includes(firstLine)
+        );
+    }
+
     private async reconcileRunningState(): Promise<void> {
         const adbExe = this.getResolvedAdbPath();
         if (!adbExe) {
             return;
         }
-        const open = await isTcpPortOpen(this.port, 120);
-        if (!open) {
-            if (this.vmState === 'running') {
-                this.vmState = 'stopped';
-                this.qemuPid = 0;
-                this.stopWindowSweeps();
+        const candidatePorts: number[] = [this.port];
+        const devOut = await this.execCommand(adbExe, ['devices'], 5000).catch(() => null);
+        if (devOut && devOut.exitCode === 0) {
+            for (const line of devOut.stdout.split(/\r?\n/)) {
+                const m = /^emulator-(\d+)\s+device\b/.exec(line.trim());
+                if (m) {
+                    const p = Number(m[1]);
+                    if (Number.isInteger(p) && p >= 5554 && !candidatePorts.includes(p)) {
+                        candidatePorts.push(p);
+                    }
+                }
             }
-            return;
         }
-        const prop = await this.execCommand(
-            adbExe,
-            ['-s', this.serial, 'shell', 'getprop', 'sys.boot_completed'],
-            4000
-        ).catch(() => null);
-        if (prop && prop.exitCode === 0 && prop.stdout.trim() === '1') {
-            this.vmState = 'running';
-            await this.refreshInstalledPackages(adbExe, this.serial);
-            this.startSteadyWindowSweep();
+
+        for (const candidatePort of candidatePorts) {
+            const open = await isTcpPortOpen(candidatePort, 120);
+            if (!open) {
+                continue;
+            }
+            const candidateSerial = `emulator-${candidatePort}`;
+            const isOurs = await this.verifyManagedAvdOnSerial(adbExe, candidateSerial);
+            if (!isOurs) {
+                continue;
+            }
+            const prop = await this.execCommand(
+                adbExe,
+                ['-s', candidateSerial, 'shell', 'getprop', 'sys.boot_completed'],
+                4000
+            ).catch(() => null);
+            if (prop && prop.exitCode === 0 && prop.stdout.trim() === '1') {
+                if (this.port !== candidatePort) {
+                    this.port = candidatePort;
+                    void this.context.globalState.update(PORT_STATE_KEY, candidatePort);
+                }
+                this.vmState = 'running';
+                await this.refreshInstalledPackages(adbExe, this.serial);
+                this.startSteadyWindowSweep();
+                return;
+            }
+        }
+
+        if (this.vmState === 'running') {
+            this.vmState = 'stopped';
+            this.qemuPid = 0;
+            this.stopWindowSweeps();
         }
     }
 
@@ -1633,6 +1803,15 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
             await this.execCommand('taskkill.exe', ['/PID', String(this.emulatorChild.pid), '/T', '/F'], 5000).catch(
                 () => undefined
             );
+        }
+    }
+
+    private handleOverlayStopRequest(): void {
+        if (this.vmState === 'running') {
+            void this.stopEmulator();
+        } else if (this.vmState === 'starting') {
+            this.bootStopRequested = true;
+            void this.forceStopQemuProcesses(this.getResolvedAdbPath());
         }
     }
 
@@ -1653,6 +1832,9 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
                         this.qemuPid = res.qemuPid;
                         this.emitState();
                     }
+                    if (res?.stopRequested) {
+                        this.handleOverlayStopRequest();
+                    }
                 }
             );
         }, 180);
@@ -1670,6 +1852,10 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
         const sweepOnce = () => {
             void manageEmulatorWindowsNative(this.context.extensionPath, this.runtimeDir, !this.windowVisible).then(
                 async res => {
+                    if (res?.stopRequested) {
+                        this.handleOverlayStopRequest();
+                        return;
+                    }
                     if (res && res.qemuPid > 0) {
                         if (this.qemuPid !== res.qemuPid) {
                             this.qemuPid = res.qemuPid;
@@ -1688,7 +1874,8 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
             );
         };
         sweepOnce();
-        this.windowSweepTimer = setInterval(sweepOnce, 2500);
+        const intervalMs = this.windowVisible ? 350 : 2400;
+        this.windowSweepTimer = setInterval(sweepOnce, intervalMs);
         this.windowSweepTimer.unref?.();
     }
 

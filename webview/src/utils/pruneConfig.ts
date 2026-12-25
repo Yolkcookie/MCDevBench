@@ -1,6 +1,6 @@
 import { EXPERIMENT_DEFAULT_VALUES } from '../hooks/useExperimentDefaults';
 import { EXTENDED_RULE_DEFAULTS } from '../components/GameRules';
-import { sanitizeWorldFolderName } from '../components/WorldSettings';
+import { isValidCrossPlatformWorldId, sanitizeWorldFolderName } from '../components/WorldSettings';
 import { McdevData, McdevGameRules } from '../types';
 
 const TOP_LEVEL_SCALAR_DEFAULTS: Record<string, unknown> = {
@@ -55,16 +55,22 @@ export function pruneDefaultConfig(raw: McdevData, defaultWorldName = 'MC_DEV_WO
     delete result.included_mod_dirs;
   }
 
-  // 2. 清理留空或与当前打开文件夹名称一致的世界名称与世界文件夹
+  // 2. 清理留空或与当前打开文件夹名称一致的世界名称与世界文件夹，同时保留用户已有的合法 ASCII 文件夹名
   const rawWorldName = typeof result.world_name === 'string' ? result.world_name.trim() : '';
   const rawWorldFolder = typeof result.world_folder_name === 'string' ? result.world_folder_name.trim() : '';
   const effectiveName = rawWorldName || rawWorldFolder;
-  if (!effectiveName || effectiveName === defaultWorldName) {
+  if (!effectiveName || (effectiveName === defaultWorldName && (!rawWorldFolder || rawWorldFolder === defaultWorldName))) {
     delete result.world_name;
     delete result.world_folder_name;
   } else {
-    result.world_name = effectiveName;
-    const folder = sanitizeWorldFolderName(effectiveName, defaultWorldName);
+    if (effectiveName === defaultWorldName) {
+      delete result.world_name;
+    } else {
+      result.world_name = effectiveName;
+    }
+    const folder = isValidCrossPlatformWorldId(rawWorldFolder)
+      ? rawWorldFolder
+      : sanitizeWorldFolderName(effectiveName, defaultWorldName);
     if (folder === defaultWorldName) {
       delete result.world_folder_name;
     } else {
@@ -188,26 +194,8 @@ export function pruneDefaultConfig(raw: McdevData, defaultWorldName = 'MC_DEV_WO
     delete result.debug_options;
   }
 
-  // 10. 清理 MCP 服务器默认值（默认 enabled=true, server_ip='localhost', server_port=19133）
-  if (isPlainObject(result.mcp_server_config)) {
-    const mcp: Record<string, any> = { ...result.mcp_server_config };
-    const enabled = mcp.enabled ?? true;
-    const ip = typeof mcp.server_ip === 'string' ? mcp.server_ip.trim() : 'localhost';
-    const port = typeof mcp.server_port === 'number' ? mcp.server_port : 19133;
-
-    const nextMcp: Record<string, any> = {};
-    if (enabled === false) nextMcp.enabled = false;
-    if (ip && ip !== 'localhost') nextMcp.server_ip = ip;
-    if (port !== 19133) nextMcp.server_port = port;
-
-    if (Object.keys(nextMcp).length === 0) {
-      delete result.mcp_server_config;
-    } else {
-      result.mcp_server_config = nextMcp;
-    }
-  } else {
-    delete result.mcp_server_config;
-  }
+  // 10. 清理已内置接管的 MCP 服务器字段（统一固定使用默认 localhost:19133 并收进跳板复制配置）
+  delete result.mcp_server_config;
 
   // 11. 清理 mcdev_tools 旧字段（game_debugger 相关选项已全部内置，不再持久化到 .mcdev.json）
   if (isPlainObject(result.mcdev_tools)) {
@@ -223,8 +211,8 @@ export function pruneDefaultConfig(raw: McdevData, defaultWorldName = 'MC_DEV_WO
     delete result.mcdev_tools;
   }
 
-  // 12. 剥离由宿主层自动注入与校验的 version_fingerprint，使前端脏状态对比仅针对业务配置字段
-  delete result.version_fingerprint;
+  // 12. 剥离可能残留的旧版扁平 version_fingerprint 字段，使前端脏状态对比仅针对纯业务配置字段
+  delete (result as Record<string, unknown>).version_fingerprint;
 
   return result as McdevData;
 }

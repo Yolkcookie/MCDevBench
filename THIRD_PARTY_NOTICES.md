@@ -8,9 +8,8 @@
 
 | 项目名称 | 原作者 | 上游仓库 | 开源许可证 | 在本仓库中的位置 |
 | --- | --- | --- | --- | --- |
-| **MCDevTool (`mcdk`)** | Zero123 | https://github.com/GitHub-Zero123/MCDevTool | BSD 3-Clause | `native/mcdevtool/`、`bin/native/windows/x64/mcdk.exe`、`mcdk-api.dll`、`mcdev-lane-shim.dll` |
-| **NetherLink (`nlk`)** | Zero123 | https://github.com/GitHub-Zero123/NetherLink | BSD 3-Clause | `native/netherlink/`、`bin/native/windows/x64/nlk.exe`、`bin/android/NetherLink-MCDK-0.2.4.apk` |
-| **MC Dev Tools** | Dofes & Zero123 | https://github.com/Dofes/mcdev-tools | MIT | `src/`、`webview/` |
+| **MCDevTool / mcdev-tools** | Zero123 & Dofes | https://github.com/GitHub-Zero123/MCDevTool 、 https://github.com/Dofes/mcdev-tools | BSD 3-Clause & MIT | `native/mcdevtool/`、`src/`、`webview/`、`bin/native/windows/x64/mcdk.exe`、`mcdk-api.dll`、`mcdev-lane-shim.dll` |
+| **NetherLink (`nlk`)** | Zero123 | https://github.com/GitHub-Zero123/NetherLink | BSD 3-Clause | `native/netherlink/`、`bin/native/windows/x64/nlk.exe`、`bin/android/MCDevBench-0.3.0.apk` |
 | **MCPerfLimiter** | Zero123 | https://github.com/GitHub-Zero123/mc-perf-limiter | MIT | `native/mcdevtool/tools/mcdk_api/src/perf_limiter.cpp`、`native/mcdevtool/tools/gpu_hook/`、`src/perfLimiter/` |
 | **ApkStart（运行时思路参考）** | RoutineMiku | https://github.com/RoutineMiku/apkstart | MIT | `src/emulator/`（无 Electron 壳重写的 Google 官方 Android Emulator 自举、4KB ext4 数据盘初始化与黑窗压制设计） |
 | **mcpdb (`mcdbg`)** | Dofes | https://github.com/Dofes/mcpdb | MIT | `bin/mcdbg.exe`、`bin/mcpdb.dll` |

@@ -31,6 +31,7 @@ namespace mcdk {
         std::string                  worldFolderName;
         std::string                  mcpHost;
         int                          mcpPort = 0;
+        std::string                  mcpAuthToken;
         std::string                  lane; // Lane 级别，空表示没有隔离
         std::string                  laneRoot;
         std::string                  configFingerprint; // run --reuse 据此判断能否复用

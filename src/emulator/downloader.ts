@@ -10,7 +10,7 @@ const USER_AGENT = 'MCDK-AndroidRuntime/1.0 (Windows x64)';
 // Google 官方仓库基准地址：国内直连 googledownloads.cn 与 dl.google.com 并发/回退择优
 export const GOOGLE_REPO_BASES = [
     'https://dl.google.com/android/repository/',
-    'https://dl.google.com/android/repository/',
+    'https://googledownloads.cn/android/repository/',
 ] as const;
 
 export const SDK_MIRROR_BASES = [
@@ -377,18 +377,34 @@ async function downloadSingleStream(
         existingBytes = 0;
     }
 
+    if (totalHint > 0 && existingBytes >= totalHint) {
+        await fs.promises.rm(partFile, { force: true }).catch(() => undefined);
+        existingBytes = 0;
+    }
+
     const headers: Record<string, string> = {};
     if (existingBytes > 0) {
         headers.Range = `bytes=${existingBytes}-`;
     }
 
-    const res = await openHttpStream(url, {
+    let res = await openHttpStream(url, {
         method: 'GET',
         headers,
         timeoutMs: 30_000,
         signal: options.signal,
     });
-    const code = res.statusCode ?? 0;
+    let code = res.statusCode ?? 0;
+    if (code === 416 && existingBytes > 0) {
+        res.resume();
+        await fs.promises.rm(partFile, { force: true }).catch(() => undefined);
+        existingBytes = 0;
+        res = await openHttpStream(url, {
+            method: 'GET',
+            timeoutMs: 30_000,
+            signal: options.signal,
+        });
+        code = res.statusCode ?? 0;
+    }
     if (code !== 200 && code !== 206) {
         res.resume();
         throw new Error(`HTTP ${code}`);

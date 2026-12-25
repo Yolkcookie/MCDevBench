@@ -9,6 +9,7 @@
     <!-- :game 使用宿主权限执行游戏原生震动和 ModSDK SetDeviceVibrate。 -->
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- 保活：可选的开机自启、游戏运行期间保持唤醒、引导用户豁免电池优化、后台启动游戏（悬浮窗权限） -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
@@ -63,7 +64,7 @@
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="netherlink-mcdk" android:host="pair" />
+                <data android:scheme="mcdevbench" android:host="pair" />
             </intent-filter>
         </activity>
         <activity
@@ -86,7 +87,7 @@
             android:screenOrientation="portrait"
             android:theme="@style/NlTheme" />
         <activity
-            android:name="dev.netherlink.app.DiagnosticsActivity"
+            android:name="dev.netherlink.app.LicenseActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation"
             android:exported="false"
             android:screenOrientation="portrait"
@@ -119,11 +120,11 @@
             android:exported="false"
             android:process=":agent" />
 
-        <!-- 只有在设置中主动开启后才接收开机和更新广播。 -->
+        <!-- 只有在设置中主动开启后才接收系统受保护的开机和更新广播。 -->
         <receiver
             android:name="dev.netherlink.agent.BootReceiver"
             android:enabled="false"
-            android:exported="false"
+            android:exported="true"
             android:process=":agent">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />

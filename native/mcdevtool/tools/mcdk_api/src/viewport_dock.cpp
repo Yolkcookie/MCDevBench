@@ -8,7 +8,6 @@
 #include <objidl.h>
 #include <shobjidl.h>
 #include <tlhelp32.h>
-#include <uiautomation.h>
 
 #include <algorithm>
 #include <atomic>
@@ -92,35 +91,112 @@ namespace {
         return result;
     }
 
-    HWND findHostWindowByMarker(std::wstring_view marker) {
-        if (marker.empty()) {
+    HWND findHostWindowByParentChain() {
+        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snapshot == INVALID_HANDLE_VALUE) {
             return nullptr;
         }
-        struct SearchCtx {
-            std::wstring_view marker;
-            HWND              found = nullptr;
-        } ctx{marker, nullptr};
+        std::unordered_map<DWORD, DWORD> parentMap;
+        PROCESSENTRY32W entry{};
+        entry.dwSize = sizeof(entry);
+        if (Process32FirstW(snapshot, &entry)) {
+            do {
+                parentMap[entry.th32ProcessID] = entry.th32ParentProcessID;
+            } while (Process32NextW(snapshot, &entry));
+        }
+        CloseHandle(snapshot);
+
+        std::vector<DWORD> ancestorPids;
+        DWORD cur = GetCurrentProcessId();
+        for (int depth = 0; depth < 6 && cur != 0; ++depth) {
+            const auto it = parentMap.find(cur);
+            if (it == parentMap.end() || it->second == 0 || it->second == cur) {
+                break;
+            }
+            ancestorPids.push_back(it->second);
+            cur = it->second;
+        }
+        if (ancestorPids.empty()) {
+            return nullptr;
+        }
+
+        struct AncestorCtx {
+            const std::vector<DWORD>* pids;
+            HWND                      best = nullptr;
+            long                      bestArea = 0;
+        } ctx{&ancestorPids, nullptr, 0};
 
         EnumWindows(
             [](HWND hwnd, LPARAM lParam) -> BOOL {
-                auto& c = *reinterpret_cast<SearchCtx*>(lParam);
-                if (!IsWindowVisible(hwnd)) {
+                auto& c = *reinterpret_cast<AncestorCtx*>(lParam);
+                if (!IsWindowVisible(hwnd) || GetWindow(hwnd, GW_OWNER) != nullptr) {
                     return TRUE;
                 }
-                wchar_t title[1024];
-                const int len = GetWindowTextW(hwnd, title, static_cast<int>(std::size(title)));
-                if (len <= 0) {
+                DWORD winPid = 0;
+                GetWindowThreadProcessId(hwnd, &winPid);
+                bool matchedPid = false;
+                for (const DWORD p : *c.pids) {
+                    if (p == winPid) {
+                        matchedPid = true;
+                        break;
+                    }
+                }
+                if (!matchedPid) {
                     return TRUE;
                 }
-                if (std::wstring_view{title, static_cast<std::size_t>(len)}.find(c.marker) != std::wstring_view::npos) {
-                    c.found = hwnd;
-                    return FALSE;
+                wchar_t cls[128]{};
+                GetClassNameW(hwnd, cls, static_cast<int>(std::size(cls)));
+                if (std::wstring_view{cls} != L"Chrome_WidgetWin_1") {
+                    return TRUE;
+                }
+                RECT rc{};
+                if (!GetWindowRect(hwnd, &rc)) {
+                    return TRUE;
+                }
+                const long area = (rc.right - rc.left) * (rc.bottom - rc.top);
+                if (area > c.bestArea && (rc.right - rc.left) >= 320 && (rc.bottom - rc.top) >= 240) {
+                    c.bestArea = area;
+                    c.best     = hwnd;
                 }
                 return TRUE;
             },
             reinterpret_cast<LPARAM>(&ctx)
         );
-        return ctx.found;
+        return ctx.best;
+    }
+
+    HWND findHostWindowByMarker(std::wstring_view marker) {
+        if (!marker.empty()) {
+            struct SearchCtx {
+                std::wstring_view marker;
+                HWND              found = nullptr;
+            } ctx{marker, nullptr};
+
+            EnumWindows(
+                [](HWND hwnd, LPARAM lParam) -> BOOL {
+                    auto& c = *reinterpret_cast<SearchCtx*>(lParam);
+                    if (!IsWindowVisible(hwnd)) {
+                        return TRUE;
+                    }
+                    wchar_t title[1024];
+                    const int len = GetWindowTextW(hwnd, title, static_cast<int>(std::size(title)));
+                    if (len <= 0) {
+                        return TRUE;
+                    }
+                    if (std::wstring_view{title, static_cast<std::size_t>(len)}.find(c.marker) != std::wstring_view::npos) {
+                        c.found = hwnd;
+                        return FALSE;
+                    }
+                    return TRUE;
+                },
+                reinterpret_cast<LPARAM>(&ctx)
+            );
+            if (ctx.found != nullptr) {
+                return ctx.found;
+            }
+        }
+        // 分屏开发且焦点在另一侧代码编辑器时顶层标题不含 marker，回退到当前 Extension Host 父进程链所属的 VS Code 主窗口
+        return findHostWindowByParentChain();
     }
 
     HWND findTopLevelMinecraftWindowForPid(DWORD pid) {
@@ -256,51 +332,6 @@ namespace {
         }
     }
 
-    // 尝试用 Windows UIAutomation 直接读取 Webview 中 aria-label="MCDK_VIEWPORT_ANCHOR" 的精确物理屏幕矩形
-    bool tryQueryUiaAnchorRect(IUIAutomation* uia, HWND hostHwnd, RECT& outScreenRect) {
-        if (uia == nullptr || hostHwnd == nullptr || !IsWindow(hostHwnd)) {
-            return false;
-        }
-        IUIAutomationElement* root = nullptr;
-        if (FAILED(uia->ElementFromHandle(hostHwnd, &root)) || root == nullptr) {
-            return false;
-        }
-
-        VARIANT varName{};
-        varName.vt      = VT_BSTR;
-        varName.bstrVal = SysAllocString(L"MCDK_VIEWPORT_ANCHOR");
-        if (varName.bstrVal == nullptr) {
-            root->Release();
-            return false;
-        }
-
-        IUIAutomationCondition* condition = nullptr;
-        HRESULT hr = uia->CreatePropertyCondition(UIA_NamePropertyId, varName, &condition);
-        SysFreeString(varName.bstrVal);
-        if (FAILED(hr) || condition == nullptr) {
-            root->Release();
-            return false;
-        }
-
-        IUIAutomationElement* found = nullptr;
-        hr = root->FindFirst(TreeScope_Descendants, condition, &found);
-        condition->Release();
-        root->Release();
-
-        if (FAILED(hr) || found == nullptr) {
-            return false;
-        }
-
-        RECT bounds{};
-        hr = found->get_CurrentBoundingRectangle(&bounds);
-        found->Release();
-        if (FAILED(hr) || (bounds.right - bounds.left) < 64 || (bounds.bottom - bounds.top) < 64) {
-            return false;
-        }
-        outScreenRect = bounds;
-        return true;
-    }
-
     class ViewportDockManager {
     public:
         static ViewportDockManager& instance() {
@@ -336,9 +367,6 @@ namespace {
                 mLayout.dpr                 = dpr > 0.25 ? dpr : 1.0;
                 mLayout.useFallbackGeometry = useFallback;
                 mLayout.visible             = visible;
-                if (!useFallback || becameVisible || !visible) {
-                    mHasUiaOffset = false;
-                }
                 ensureWorkerLocked();
             }
             mCv.notify_all();
@@ -375,8 +403,7 @@ namespace {
         int forceResync() {
             {
                 std::lock_guard lock(mMutex);
-                mHostHwnd     = nullptr;
-                mHasUiaOffset = false;
+                mHostHwnd = nullptr;
                 for (auto& [_, game] : mGames) {
                     if (game.desiredMode != DockMode::Standalone) {
                         game.currentlyDocked = false;
@@ -492,6 +519,9 @@ namespace {
 
     private:
         ViewportDockManager() = default;
+        ~ViewportDockManager() {
+            shutdown();
+        }
 
         void ensureWorkerLocked() {
             if (mWorkerRunning) {
@@ -606,7 +636,7 @@ namespace {
             const int  w          = targetRect.right - targetRect.left;
             const int  h          = targetRect.bottom - targetRect.top;
 
-            ShowWindow(game.hwnd, SW_SHOWNORMAL);
+            ShowWindowAsync(game.hwnd, SW_SHOWNORMAL);
             SetWindowPos(
                 game.hwnd,
                 HWND_NOTOPMOST,
@@ -614,7 +644,7 @@ namespace {
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
             );
             SetWindowPos(
                 game.hwnd,
@@ -623,13 +653,7 @@ namespace {
                 targetRect.top,
                 w,
                 h,
-                SWP_FRAMECHANGED | SWP_SHOWWINDOW
-            );
-            RedrawWindow(
-                game.hwnd,
-                nullptr,
-                nullptr,
-                RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN
+                SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS
             );
             game.currentlyDocked = false;
         }
@@ -651,16 +675,7 @@ namespace {
                 };
             }
 
-            if (mHasUiaOffset) {
-                return RECT{
-                    hostWindowRect.left + mUiaRelX,
-                    hostWindowRect.top + mUiaRelY,
-                    hostWindowRect.left + mUiaRelX + (mUiaWidth > 64 ? mUiaWidth : w),
-                    hostWindowRect.top + mUiaRelY + (mUiaHeight > 64 ? mUiaHeight : h),
-                };
-            }
-
-            // 首帧零延迟几何推算：利用宿主客户区右下边缘与 Webview iframe 自身尺寸对齐
+            // 纯 Win32 客户区零延迟几何推算（不调用跨进程 UIAutomation，避免触发 Chromium 全量 AXTree 序列化卡顿）
             RECT clientRect{};
             POINT clientTopLeft{0, 0};
             if (GetClientRect(hostHwnd, &clientRect) && ClientToScreen(hostHwnd, &clientTopLeft)) {
@@ -697,11 +712,7 @@ namespace {
                 taskbar = nullptr;
             }
 
-            IUIAutomation* uia = nullptr;
-            CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&uia));
-
             auto lastPidResolveTick = std::chrono::steady_clock::time_point{};
-            auto lastUiaQueryTick   = std::chrono::steady_clock::time_point{};
 
             while (true) {
                 ViewportLayout layoutSnapshot;
@@ -719,7 +730,7 @@ namespace {
                     }
                     const auto waitDuration = mGames.empty()
                                                 ? std::chrono::milliseconds(250)
-                                                : std::chrono::milliseconds(14);
+                                                : std::chrono::milliseconds(32);
                     mCv.wait_for(lock, waitDuration);
                     if (mStopping) {
                         for (auto& [_, game] : mGames) {
@@ -748,25 +759,7 @@ namespace {
                 }
 
                 const auto now = std::chrono::steady_clock::now();
-
-                // 2. 若前端尚未完成鼠标指针校准，低频尝试通过 UIAutomation 获取精确 DOM 视口矩形
-                if (cachedHost != nullptr && layoutSnapshot.visible && layoutSnapshot.useFallbackGeometry
-                    && (now - lastUiaQueryTick) > std::chrono::milliseconds(400)) {
-                    lastUiaQueryTick = now;
-                    RECT uiaScreenRect{};
-                    RECT hostWinRect{};
-                    if (GetWindowRect(cachedHost, &hostWinRect)
-                        && tryQueryUiaAnchorRect(uia, cachedHost, uiaScreenRect)) {
-                        std::lock_guard lock(mMutex);
-                        mUiaRelX      = uiaScreenRect.left - hostWinRect.left;
-                        mUiaRelY      = uiaScreenRect.top - hostWinRect.top;
-                        mUiaWidth     = uiaScreenRect.right - uiaScreenRect.left;
-                        mUiaHeight    = uiaScreenRect.bottom - uiaScreenRect.top;
-                        mHasUiaOffset = true;
-                    }
-                }
-
-                const bool allowResolveProcs = (now - lastPidResolveTick) > std::chrono::milliseconds(180);
+                const bool allowResolveProcs = (now - lastPidResolveTick) > std::chrono::milliseconds(240);
                 if (allowResolveProcs) {
                     lastPidResolveTick = now;
                 }
@@ -822,6 +815,12 @@ namespace {
                         continue;
                     }
 
+                    // 尚未定位到有效宿主窗口前，切勿提前剥夺游戏独立窗口边框并 SW_HIDE，防止窗口无故隐身丢失
+                    if (!hostValid) {
+                        ++it;
+                        continue;
+                    }
+
                     // 进入内嵌停靠状态：首次接管或被外部样式重置时备份真实独立窗口状态并切换为无边框 Owned 视口窗口
                     bool styleChanged = false;
                     const DWORD currentStyle32   = static_cast<DWORD>(GetWindowLongPtrW(game.hwnd, GWL_STYLE));
@@ -873,7 +872,7 @@ namespace {
                             0,
                             0,
                             0,
-                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
                         );
                     }
 
@@ -897,14 +896,14 @@ namespace {
 
                     if (!shouldShow) {
                         if (IsWindowVisible(game.hwnd)) {
-                            ShowWindow(game.hwnd, SW_HIDE);
+                            ShowWindowAsync(game.hwnd, SW_HIDE);
                         }
                         ++it;
                         continue;
                     }
 
                     if (IsIconic(game.hwnd)) {
-                        ShowWindow(game.hwnd, SW_RESTORE);
+                        ShowWindowAsync(game.hwnd, SW_RESTORE);
                     }
 
                     const RECT target = computeTargetScreenRect(cachedHost, hostWindowRect, mLayout);
@@ -922,7 +921,8 @@ namespace {
                     // Z-Order 黄金不变量：game.hwnd 始终紧贴在 cachedHost 正上方第 +1 层，中间不夹任何其他窗口
                     HWND immediateAbove = findImmediateVisibleWindowAboveHost(cachedHost);
                     bool needZOrderSync = (immediateAbove != game.hwnd);
-                    if (needZOrderSync && currentlyVisible && GetForegroundWindow() == game.hwnd) {
+                    const HWND fgWindow = GetForegroundWindow();
+                    if (needZOrderSync && currentlyVisible && fgWindow == game.hwnd) {
                         // 用户正在点击操作内嵌游戏本身时，将宿主 VS Code 同步提到游戏正下方一层，使二者作为整体置于前台
                         SetWindowPos(
                             cachedHost,
@@ -931,7 +931,7 @@ namespace {
                             0,
                             0,
                             0,
-                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
                         );
                         immediateAbove = findImmediateVisibleWindowAboveHost(cachedHost);
                         needZOrderSync = (immediateAbove != game.hwnd);
@@ -939,7 +939,7 @@ namespace {
 
                     if (!sameRect || !currentlyVisible || styleChanged || needZOrderSync) {
                         HWND insertAfter = nullptr;
-                        UINT flags       = SWP_NOACTIVATE;
+                        UINT flags       = SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
                         if (styleChanged || !currentlyVisible || needZOrderSync) {
                             // 若 VS Code 上方已有其他普通窗口 immediateAbove，插在其正下方（即紧贴 VS Code 正上方 +1 层，低于所有其他窗口）
                             insertAfter = (immediateAbove != nullptr && immediateAbove != game.hwnd)
@@ -952,7 +952,7 @@ namespace {
                             flags |= SWP_FRAMECHANGED;
                         }
                         if (!currentlyVisible) {
-                            ShowWindow(game.hwnd, SW_SHOWNOACTIVATE);
+                            ShowWindowAsync(game.hwnd, SW_SHOWNOACTIVATE);
                             flags |= SWP_SHOWWINDOW;
                         }
                         SetWindowPos(game.hwnd, insertAfter, target.left, target.top, targetW, targetH, flags);
@@ -962,9 +962,6 @@ namespace {
                 }
             }
 
-            if (uia != nullptr) {
-                uia->Release();
-            }
             if (taskbar != nullptr) {
                 taskbar->Release();
             }
@@ -980,11 +977,6 @@ namespace {
         bool                                           mStopping      = false;
         HWND                                           mHostHwnd      = nullptr;
         ViewportLayout                                 mLayout;
-        bool                                           mHasUiaOffset = false;
-        int                                            mUiaRelX      = 0;
-        int                                            mUiaRelY      = 0;
-        int                                            mUiaWidth     = 0;
-        int                                            mUiaHeight    = 0;
         std::unordered_map<DWORD, TrackedGameWindow>   mGames;
     };
 

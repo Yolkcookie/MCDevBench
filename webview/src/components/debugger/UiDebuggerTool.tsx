@@ -6,6 +6,7 @@ import { PropertyRow } from './UiDebuggerPropertyEditor';
 
 interface UiDebuggerToolProps {
   session?: HostBridgeSessionSummary;
+  isActive?: boolean;
   t: I18nText;
 }
 
@@ -65,7 +66,7 @@ interface VisibleTreeRow {
   offset?: number;
 }
 
-export function UiDebuggerTool({ session, t }: UiDebuggerToolProps) {
+export function UiDebuggerTool({ session, isActive = true, t }: UiDebuggerToolProps) {
   const [contexts, setContexts] = useState<Record<string, UiContextState>>({});
   const [treePaneWidth, setTreePaneWidth] = useState(46);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; node: UiNodeSummary }>();
@@ -542,16 +543,16 @@ export function UiDebuggerTool({ session, t }: UiDebuggerToolProps) {
   }, [canQuery, contextKey, state.pickerBusy, state.pickerMode]);
 
   useEffect(() => {
-    if (!session || !canQuery || !contextKey || state.pickerMode !== 'off') {
+    if (!isActive || !session || !canQuery || !contextKey || state.pickerMode !== 'off') {
       return;
     }
     const timer = window.setInterval(() => {
-      if (!hasPendingRequest(pendingRequests.current, contextKey, 'screens')) {
+      if (!document.hidden && !hasPendingRequest(pendingRequests.current, contextKey, 'screens')) {
         requestScreens(session, contextKey, pendingRequests.current);
       }
-    }, 500);
+    }, 800);
     return () => window.clearInterval(timer);
-  }, [canQuery, contextKey, session, state.pickerMode]);
+  }, [canQuery, contextKey, isActive, session, state.pickerMode]);
 
   useEffect(() => {
     if (!session || !canQuery || !state.selectedScreen) {
@@ -897,39 +898,41 @@ export function UiDebuggerTool({ session, t }: UiDebuggerToolProps) {
           t={t}
         />
         <div className="ui-debugger-toolbar-meta">
-          <div
-            className={`ui-debugger-picker-modes ${state.pickerBusy ? 'busy' : ''}`}
-            role="group"
-            aria-label={t.uiDebuggerPickerMode}
-          >
-            <PickerModeButton
-              mode="off"
-              currentMode={state.pickerMode}
-              icon="codicon-eye-closed"
-              label={t.uiDebuggerPickerOff}
-              hint={t.uiDebuggerPickerOffHint}
-              disabled={state.pickerBusy}
-              onSelect={setPickerMode}
-            />
-            <PickerModeButton
-              mode="select"
-              currentMode={state.pickerMode}
-              icon="codicon-target"
-              label={t.uiDebuggerPickerSelect}
-              hint={t.uiDebuggerPickerSelectHint}
-              disabled={state.pickerBusy}
-              onSelect={setPickerMode}
-            />
-            <PickerModeButton
-              mode="layout"
-              currentMode={state.pickerMode}
-              icon="codicon-layers"
-              label={t.uiDebuggerPickerLayout}
-              hint={t.uiDebuggerPickerLayoutHint}
-              disabled={state.pickerBusy}
-              onSelect={setPickerMode}
-            />
-          </div>
+          {session.platform !== 'phone' && session.platform !== 'emulator' && (
+            <div
+              className={`ui-debugger-picker-modes ${state.pickerBusy ? 'busy' : ''}`}
+              role="group"
+              aria-label={t.uiDebuggerPickerMode}
+            >
+              <PickerModeButton
+                mode="off"
+                currentMode={state.pickerMode}
+                icon="codicon-eye-closed"
+                label={t.uiDebuggerPickerOff}
+                hint={t.uiDebuggerPickerOffHint}
+                disabled={state.pickerBusy}
+                onSelect={setPickerMode}
+              />
+              <PickerModeButton
+                mode="select"
+                currentMode={state.pickerMode}
+                icon="codicon-target"
+                label={t.uiDebuggerPickerSelect}
+                hint={t.uiDebuggerPickerSelectHint}
+                disabled={state.pickerBusy}
+                onSelect={setPickerMode}
+              />
+              <PickerModeButton
+                mode="layout"
+                currentMode={state.pickerMode}
+                icon="codicon-layers"
+                label={t.uiDebuggerPickerLayout}
+                hint={t.uiDebuggerPickerLayoutHint}
+                disabled={state.pickerBusy}
+                onSelect={setPickerMode}
+              />
+            </div>
+          )}
           {state.selectedScreen && (
             <span>{visibleRows.filter(row => row.kind === 'node').length} {t.uiDebuggerLoadedNodes}</span>
           )}
@@ -946,7 +949,25 @@ export function UiDebuggerTool({ session, t }: UiDebuggerToolProps) {
         </div>
       </div>
 
-      {state.error && <div className="ui-debugger-error" role="alert">{state.error}</div>}
+      {state.error && (
+        <div className="ui-debugger-error" role="alert">
+          <span className="codicon codicon-error" />
+          <span className="debug-error-text">{state.error}</span>
+          <button
+            type="button"
+            className="debug-error-dismiss"
+            title={t.dismissNotice}
+            aria-label={t.dismissNotice}
+            onClick={() =>
+              setContexts(previous =>
+                updateContext(previous, contextKey, current => ({ ...current, error: undefined }))
+              )
+            }
+          >
+            <span className="codicon codicon-close" />
+          </button>
+        </div>
+      )}
 
       <div
         className="ui-debugger-layout"

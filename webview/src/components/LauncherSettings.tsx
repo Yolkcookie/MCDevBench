@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { I18nText } from '../i18n';
 import { vscode } from '../vscode';
 
@@ -22,9 +22,6 @@ const getGamePathLabel = (candidate: string): string => {
     : executableName;
 };
 
-const getGameExecutableName = (candidate: string): string =>
-  candidate.replace(/\\/g, '/').split('/').filter(Boolean).at(-1) || candidate;
-
 export const LauncherSettings: React.FC<Props> = ({
   t,
   gameExecutablePath,
@@ -37,14 +34,17 @@ export const LauncherSettings: React.FC<Props> = ({
 }) => {
   const discoveryRequested = useRef(false);
   const pickerRef = useRef<HTMLDivElement>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
   const [isOpen, setIsOpen] = useState(false);
-  const [activeIndex, setActiveIndex] = useState(-1);
 
   useEffect(() => {
     if (!discoverySupported) {
       discoveryRequested.current = false;
-      setIsOpen(false);
+      return;
+    }
+    if (!discoveryRequested.current) {
+      discoveryRequested.current = true;
+      vscode.postMessage({ type: 'getGameExecutablePaths' });
     }
   }, [discoverySupported]);
 
@@ -52,10 +52,8 @@ export const LauncherSettings: React.FC<Props> = ({
     const handlePointerDown = (event: MouseEvent) => {
       if (!pickerRef.current?.contains(event.target as Node)) {
         setIsOpen(false);
-        setActiveIndex(-1);
       }
     };
-
     document.addEventListener('mousedown', handlePointerDown);
     return () => document.removeEventListener('mousedown', handlePointerDown);
   }, []);
@@ -68,153 +66,152 @@ export const LauncherSettings: React.FC<Props> = ({
     vscode.postMessage({ type: 'getGameExecutablePaths' });
   };
 
-  const openPicker = () => {
-    if (!discoverySupported) {
-      return;
-    }
-    requestDiscoveredPaths();
-    setIsOpen(true);
-  };
-
-  const selectPath = (candidate: string) => {
-    onGameExecutablePathChange(candidate);
-    setIsOpen(false);
-    setActiveIndex(-1);
-    inputRef.current?.focus();
-  };
-
-  const handleKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
-    if (!discoverySupported) {
-      return;
-    }
-
-    if (event.key === 'Escape' && isOpen) {
-      event.preventDefault();
+  const toggleOpen = () => {
+    if (isOpen) {
       setIsOpen(false);
-      setActiveIndex(-1);
-      return;
+    } else {
+      requestDiscoveredPaths();
+      setIsOpen(true);
     }
+  };
 
-    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-      event.preventDefault();
-      openPicker();
-      if (discoveredPaths.length > 0) {
-        const direction = event.key === 'ArrowDown' ? 1 : -1;
-        setActiveIndex(current => {
-          if (current < 0) {
-            return direction > 0 ? 0 : discoveredPaths.length - 1;
-          }
-          return (current + direction + discoveredPaths.length) % discoveredPaths.length;
-        });
+  const trimmedCurrent = gameExecutablePath.trim();
+  const isAutoDetect = trimmedCurrent === '';
+
+  const mergedPaths = useMemo(() => {
+    const list: { path: string; isCustom: boolean; isLatest: boolean }[] = [];
+    const seen = new Set<string>();
+    const norm = (p: string) => p.replace(/\\/g, '/').toLowerCase();
+
+    discoveredPaths.forEach((candidate, idx) => {
+      const key = norm(candidate);
+      if (!seen.has(key)) {
+        seen.add(key);
+        list.push({ path: candidate, isCustom: false, isLatest: idx === 0 });
       }
-      return;
-    }
+    });
 
-    if (event.key === 'Enter' && isOpen && activeIndex >= 0) {
-      event.preventDefault();
-      selectPath(discoveredPaths[activeIndex]);
+    if (trimmedCurrent && !seen.has(norm(trimmedCurrent))) {
+      list.unshift({ path: trimmedCurrent, isCustom: true, isLatest: false });
     }
+    return list;
+  }, [discoveredPaths, trimmedCurrent]);
+
+  const currentDisplayLabel = isAutoDetect
+    ? t.launcherAutoDetect
+    : getGamePathLabel(trimmedCurrent);
+
+  const selectPath = (nextPath: string) => {
+    onGameExecutablePathChange(nextPath);
+    setIsOpen(false);
   };
 
   const handleBrowse = () => {
+    setIsOpen(false);
     vscode.postMessage({ type: 'browseGameExecutable', currentPath: gameExecutablePath });
+  };
+
+  const handleTriggerKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (event.key === 'Escape' && isOpen) {
+      event.preventDefault();
+      setIsOpen(false);
+      triggerRef.current?.focus();
+    } else if ((event.key === 'ArrowDown' || event.key === 'Enter' || event.key === ' ') && !isOpen) {
+      event.preventDefault();
+      requestDiscoveredPaths();
+      setIsOpen(true);
+    }
   };
 
   const control = (
     <div className={`control-group${embedded ? ' launcher-inline-group' : ''}`}>
-      {!hideLabel && (
-        <label htmlFor="game_executable_path">{t.launcherPath}</label>
-      )}
-      <div className="input-row">
-        <div className={`game-path-picker${isOpen ? ' open' : ''}`} ref={pickerRef}>
-          <input
-            ref={inputRef}
-            type="text"
-            id="game_executable_path"
-            aria-label={hideLabel ? t.launcherPath : undefined}
-            role={discoverySupported ? 'combobox' : undefined}
-            aria-autocomplete={discoverySupported ? 'list' : undefined}
-            aria-expanded={discoverySupported ? isOpen : undefined}
-            aria-controls={discoverySupported ? 'game-executable-path-list' : undefined}
-            value={gameExecutablePath}
-            onChange={(event) => onGameExecutablePathChange(event.target.value)}
-            onFocus={openPicker}
-            onKeyDown={handleKeyDown}
-            placeholder={t.launcherPathPlaceholder}
-          />
-          {discoverySupported && (
+      {!hideLabel && <label>{t.launcherPath}</label>}
+      <div className={`game-path-picker${isOpen ? ' open' : ''}`} ref={pickerRef}>
+        <button
+          ref={triggerRef}
+          type="button"
+          className={`toolbar-select-trigger${isOpen ? ' is-open' : ''}`}
+          aria-haspopup="listbox"
+          aria-expanded={isOpen}
+          aria-label={t.launcherPath}
+          title={isAutoDetect ? `${t.launcherPath}: ${t.launcherAutoDetect}` : trimmedCurrent}
+          onClick={toggleOpen}
+          onKeyDown={handleTriggerKeyDown}
+        >
+          <span className="codicon codicon-device-desktop toolbar-select-leading-icon" aria-hidden="true" />
+          <span className="toolbar-select-text">{currentDisplayLabel}</span>
+          <span className="codicon codicon-chevron-down toolbar-select-chevron" aria-hidden="true" />
+        </button>
+
+        {isOpen && (
+          <div className="game-path-menu" role="listbox" aria-label={t.launcherPath}>
+            {/* 首选项：自动检测游戏路径 */}
             <button
               type="button"
-              className="game-path-toggle"
-              onClick={() => {
-                if (isOpen) {
-                  setIsOpen(false);
-                } else {
-                  openPicker();
-                  inputRef.current?.focus();
-                }
-              }}
-              title={t.launcherShowDetectedPaths}
-              aria-label={t.launcherShowDetectedPaths}
-              aria-expanded={isOpen}
+              role="option"
+              aria-selected={isAutoDetect}
+              className={`game-path-option is-compact${isAutoDetect ? ' selected' : ''}`}
+              onClick={() => selectPath('')}
             >
-              <span className="codicon codicon-chevron-down"></span>
+              <span className="codicon codicon-device-desktop" />
+              <span className="game-path-option-content">
+                <span className="game-path-option-title">{t.launcherAutoDetect}</span>
+              </span>
             </button>
-          )}
 
-          {discoverySupported && isOpen && (
-            <div
-              id="game-executable-path-list"
-              className="game-path-menu"
-              role="listbox"
-            >
-              {!discoveryLoaded ? (
-                <div className="game-path-menu-state" aria-live="polite">
-                  <span className="codicon codicon-loading codicon-modifier-spin"></span>
-                </div>
-              ) : discoveredPaths.length === 0 ? (
-                <div className="game-path-menu-state">
-                  <span className="codicon codicon-search-stop"></span>
-                  <span>{t.launcherNoDetectedPaths}</span>
-                </div>
-              ) : discoveredPaths.map((candidate, index) => {
-                const selected = candidate === gameExecutablePath;
+            {/* 中间项：检测到的游戏路径 + 手动选择的路径 */}
+            {discoverySupported && !discoveryLoaded && mergedPaths.length === 0 ? (
+              <div className="game-path-menu-state" aria-live="polite">
+                <span className="codicon codicon-loading codicon-modifier-spin" />
+              </div>
+            ) : (
+              mergedPaths.map((item) => {
+                const selected =
+                  !isAutoDetect &&
+                  item.path.replace(/\\/g, '/').toLowerCase() ===
+                    trimmedCurrent.replace(/\\/g, '/').toLowerCase();
                 return (
                   <button
                     type="button"
-                    key={candidate}
-                    className={`game-path-option${selected ? ' selected' : ''}${activeIndex === index ? ' active' : ''}`}
+                    key={item.path}
                     role="option"
                     aria-selected={selected}
-                    onMouseEnter={() => setActiveIndex(index)}
-                    onMouseDown={(event) => event.preventDefault()}
-                    onClick={() => selectPath(candidate)}
-                    title={candidate}
+                    className={`game-path-option${selected ? ' selected' : ''}`}
+                    onClick={() => selectPath(item.path)}
+                    title={item.path}
                   >
-                    <span className={`codicon ${selected ? 'codicon-check' : 'codicon-file-binary'}`}></span>
+                    <span className="codicon codicon-device-desktop" />
                     <span className="game-path-option-content">
                       <span className="game-path-option-heading">
-                        <span className="game-path-option-title">{getGamePathLabel(candidate)}</span>
-                        {index === 0 && (
+                        <span className="game-path-option-title">{getGamePathLabel(item.path)}</span>
+                        {item.isLatest && (
                           <span className="game-path-latest-badge">{t.launcherLatest}</span>
                         )}
                       </span>
-                      <span className="game-path-option-path">{getGameExecutableName(candidate)}</span>
+                      <span className="game-path-option-path">{item.path}</span>
                     </span>
                   </button>
                 );
-              })}
-            </div>
-          )}
-        </div>
-        <button
-          type="button"
-          className="btn-icon browse"
-          onClick={handleBrowse}
-          title={t.browse}
-        >
-          <span className="codicon codicon-folder-opened"></span>
-        </button>
+              })
+            )}
+
+            <div className="game-path-divider" role="separator" />
+
+            {/* 最后一项：浏览... */}
+            <button
+              type="button"
+              role="option"
+              aria-selected={false}
+              className="game-path-option is-compact is-action"
+              onClick={handleBrowse}
+            >
+              <span className="codicon codicon-folder-opened" />
+              <span className="game-path-option-content">
+                <span className="game-path-option-title">{t.launcherBrowseItem}</span>
+              </span>
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -227,7 +224,7 @@ export const LauncherSettings: React.FC<Props> = ({
     <div className="section">
       <div className="section-header-plain">
         <span className="section-title">
-          <span className="codicon codicon-rocket"></span>
+          <span className="codicon codicon-rocket" />
           {t.launcherSettings}
         </span>
       </div>

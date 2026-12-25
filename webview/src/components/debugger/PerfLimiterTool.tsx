@@ -2,8 +2,10 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { I18nText } from '../../i18n';
 import { PerfDevicePresetId, PerfProcessInfo, PerfScanSnapshot } from '../../types';
 import { vscode } from '../../vscode';
+import { EmulatorMobileIcon } from '../PlatformIcons';
 
 interface Props {
+  isActive?: boolean;
   t: I18nText;
 }
 
@@ -31,7 +33,7 @@ function formatSpeed(bytesPerSec: number): string {
   return `${Math.round(bytesPerSec)} B/s`;
 }
 
-export const PerfLimiterTool: React.FC<Props> = ({ t }) => {
+export const PerfLimiterTool: React.FC<Props> = ({ isActive = true, t }) => {
   const [snapshot, setSnapshot] = useState<PerfScanSnapshot>({
     supported: true,
     totalMemoryMB: 8192,
@@ -41,6 +43,7 @@ export const PerfLimiterTool: React.FC<Props> = ({ t }) => {
     processes: [],
   });
   const [selectedPid, setSelectedPid] = useState<number | null>(null);
+  const [applyError, setApplyError] = useState<string>('');
 
   // 本地滑块草稿值（保证拖动时零延迟丝滑响应）
   const [draftCpu, setDraftCpu] = useState<number>(50);
@@ -56,15 +59,32 @@ export const PerfLimiterTool: React.FC<Props> = ({ t }) => {
       const msg = event.data;
       if (msg?.type === 'perfLimiterState' && msg.snapshot) {
         setSnapshot(msg.snapshot as PerfScanSnapshot);
+      } else if (msg?.type === 'perfLimiterApplyResult' && msg.result) {
+        if (msg.result.ok === false) {
+          setApplyError(
+            typeof msg.result.error === 'string' && msg.result.error.trim()
+              ? msg.result.error
+              : t.hostBridgeRequestFailed
+          );
+        } else {
+          setApplyError('');
+        }
       }
     };
     window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [t.hostBridgeRequestFailed]);
+
+  useEffect(() => {
+    if (!isActive) {
+      vscode.postMessage({ type: 'perfLimiterSubscribe', active: false });
+      return;
+    }
     vscode.postMessage({ type: 'perfLimiterSubscribe', active: true });
     return () => {
-      window.removeEventListener('message', onMessage);
       vscode.postMessage({ type: 'perfLimiterSubscribe', active: false });
     };
-  }, []);
+  }, [isActive]);
 
   useEffect(() => {
     if (snapshot.processes.length === 0) {
@@ -134,6 +154,21 @@ export const PerfLimiterTool: React.FC<Props> = ({ t }) => {
 
   return (
     <div className="perf-limiter-workbench">
+      {applyError && (
+        <div className="native-profiler-error" role="alert">
+          <span className="codicon codicon-error" />
+          <span className="debug-error-text">{applyError}</span>
+          <button
+            type="button"
+            className="debug-error-dismiss"
+            title={t.dismissNotice}
+            aria-label={t.dismissNotice}
+            onClick={() => setApplyError('')}
+          >
+            <span className="codicon codicon-close" />
+          </button>
+        </div>
+      )}
       {/* 顶部进程选择器栏 */}
       <section className="perf-card">
         <div className="perf-card-header">
@@ -166,7 +201,11 @@ export const PerfLimiterTool: React.FC<Props> = ({ t }) => {
                   className={`perf-proc-item${isSelected ? ' is-selected' : ''}`}
                   onClick={() => setSelectedPid(proc.pid)}
                 >
-                  <span className={`codicon ${isEmu ? 'codicon-device-mobile' : 'codicon-device-desktop'} perf-proc-icon`} />
+                  {isEmu ? (
+                    <EmulatorMobileIcon className="perf-proc-icon" />
+                  ) : (
+                    <span className="codicon codicon-device-desktop perf-proc-icon" />
+                  )}
                   <div className="perf-proc-meta">
                     <div className="perf-proc-title-row">
                       <strong>{isEmu ? t.perfLimiterKindEmulator : t.perfLimiterKindPc}</strong>

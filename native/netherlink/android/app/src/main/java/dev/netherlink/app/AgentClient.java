@@ -49,6 +49,7 @@ public final class AgentClient implements ServiceConnection {
     private volatile IAgentService service;
     private final Object serviceLock = new Object();
     private boolean bound;
+    private volatile boolean closed;
     private final Runnable connectCheck = this::checkConnected;
 
     private final IAgentListener.Stub listener = new IAgentListener.Stub() {
@@ -64,7 +65,7 @@ public final class AgentClient implements ServiceConnection {
     }
 
     public void connect() {
-        if (bound) {
+        if (bound || closed) {
             return;
         }
         AgentService.start(context, new Intent(AgentService.ACTION_START));
@@ -85,11 +86,30 @@ public final class AgentClient implements ServiceConnection {
         main.removeCallbacks(connectCheck);
         if (bound) {
             bound = false;
-            context.unbindService(this);
+            try {
+                context.unbindService(this);
+            } catch (IllegalArgumentException ignored) {
+                // 已解绑
+            }
         }
     }
 
+    public void close() {
+        closed = true;
+        disconnect();
+        synchronized (serviceLock) {
+            serviceLock.notifyAll();
+        }
+        worker.shutdown();
+    }
+
     public void call(Call call, Callback callback) {
+        if (closed || worker.isShutdown()) {
+            if (callback != null) {
+                main.post(() -> callback.onResult(error("agent_closed", "客户端连接已关闭")));
+            }
+            return;
+        }
         worker.execute(() -> {
             JSONObject result;
             IAgentService current = awaitService();
@@ -183,7 +203,7 @@ public final class AgentClient implements ServiceConnection {
                 message.append("\n").append(lines[index].trim());
             }
         } else {
-            message.append("\n可能被系统限制了后台运行：请在系统设置里取消 NetherLink 的电池限制，然后重新打开。");
+            message.append("\n可能被系统限制了后台运行：请在系统设置里取消 MCDevBench 的电池限制，然后重新打开。");
         }
         message.append("\n设备：").append(dev.netherlink.agent.AgentStartup.deviceSummary());
         message.append("\n请把这段信息截图反馈。");

@@ -62,6 +62,16 @@ function main() {
     }
 
     const runTests = process.argv.includes('--test');
+    const cacheFile = path.join(BUILD_DIR, 'CMakeCache.txt');
+    if (fs.existsSync(cacheFile)) {
+        const cacheText = fs.readFileSync(cacheFile, 'utf8');
+        const expectedDir = NETHERLINK_DIR.replace(/\\/g, '/').toLowerCase();
+        const homeMatch = /^CMAKE_HOME_DIRECTORY:INTERNAL=(.+)$/m.exec(cacheText);
+        if (homeMatch && homeMatch[1].trim().replace(/\\/g, '/').toLowerCase() !== expectedDir) {
+            console.log('[nlk:build] 检测到工作区目录变更，正在清理旧 CMake 缓存...');
+            fs.rmSync(BUILD_DIR, { recursive: true, force: true });
+        }
+    }
     const { installerDir, vcvars, cmakeDir, ninjaDir } = resolveVisualStudioEnv();
     const extraPath = [installerDir, cmakeDir, ninjaDir].filter(p => fs.existsSync(p)).join(';');
 

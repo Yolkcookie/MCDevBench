@@ -27,17 +27,17 @@ final class ReadinessUi {
     static ReadinessUi of(String id) {
         switch (id) {
             case Readiness.RUNTIME:
-                return new ReadinessUi(R.drawable.ic_cube, "游戏运行时", "已确认使用手机上的 dev 版", "需要确认使用手机上的 dev 版");
+                return new ReadinessUi(R.drawable.ic_cube, "游戏运行时", "已检测到《我的世界测试版》", "需安装《我的世界测试版》");
             case Readiness.OVERLAY:
-                return new ReadinessUi(R.drawable.ic_layers, "后台启动游戏", "AI 可以随时启动游戏",
-                        "授予“显示在其他应用上层”，AI 才能在后台启动游戏");
+                return new ReadinessUi(R.drawable.ic_layers, "悬浮窗与后台启动", "允许在后台响应电脑端启动请求",
+                        "开启“显示在其他应用上层”以支持远程自动启动游戏");
             case Readiness.BATTERY:
-                return new ReadinessUi(R.drawable.ic_battery, "不受电池优化限制", "后台服务不会被省电策略清理",
-                        "允许后台运行，避免与电脑的连接被系统切断");
+                return new ReadinessUi(R.drawable.ic_battery, "忽略电池优化", "后台连接稳定运行",
+                        "允许后台无限制运行，防止锁屏或切后台时断连");
             case Readiness.NOTIFICATIONS:
-                return new ReadinessUi(R.drawable.ic_bell, "通知", "在通知栏显示连接与游戏状态", "用于显示后台服务状态和“停止游戏”按钮");
+                return new ReadinessUi(R.drawable.ic_bell, "状态栏通知", "显示实时连接状态", "开启通知以在状态栏显示连接与快捷停止按钮");
             case Readiness.SCREEN_LOCK:
-                return new ReadinessUi(R.drawable.ic_lock, "无锁屏", "游戏可以随时显示", "测试机建议关闭锁屏：游戏只有在屏幕上可见时才会运行");
+                return new ReadinessUi(R.drawable.ic_lock, "屏幕常亮", "游戏画面可随时显示", "测试时建议保持解锁状态");
             default:
                 return new ReadinessUi(R.drawable.ic_help, id, "", "");
         }

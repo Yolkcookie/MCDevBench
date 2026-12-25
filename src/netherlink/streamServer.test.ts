@@ -263,3 +263,146 @@ test('NetherLinkStreamServer bridges binary NLSV packets and upstream control me
         mockDaemon.close();
     }
 });
+
+test('NetherLinkStreamServer streams PC background window MJPEG NLSV frames and forwards silent input commands', async () => {
+    const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9]);
+    const forwardedInputs: Array<{ pid: number; cmd: Record<string, unknown> }> = [];
+    let observedMetaCodec = '';
+    let resolveClosed!: () => void;
+    const closedPromise = new Promise<void>(r => {
+        resolveClosed = r;
+    });
+
+    const streamServer = new NetherLinkStreamServer({
+        ensureStreamDaemon: async () => null,
+        onStreamMeta: (_devId, meta) => {
+            observedMetaCodec = meta.codec;
+        },
+        onStreamClosed: () => {
+            resolveClosed();
+        },
+        capturePcWindowFrame: async (pid, _maxHeight) => {
+            if (pid !== 4242) {
+                return null;
+            }
+            return {
+                jpeg: fakeJpeg,
+                width: 960,
+                height: 540,
+                fullWidth: 1920,
+                fullHeight: 1080,
+            };
+        },
+        postPcWindowInput: async (pid, cmd) => {
+            forwardedInputs.push({ pid, cmd });
+        },
+    });
+
+    try {
+        const endpoint = await streamServer.ensureStarted();
+        await new Promise<void>((resolve, reject) => {
+            const wsKey = crypto.randomBytes(16).toString('base64');
+            const clientSock = net.createConnection({ host: '127.0.0.1', port: endpoint.port }, () => {
+                clientSock.write(
+                    [
+                        `GET /?token=${endpoint.token}&device=pc:4242&fps=20 HTTP/1.1`,
+                        `Host: 127.0.0.1:${endpoint.port}`,
+                        'Upgrade: websocket',
+                        'Connection: Upgrade',
+                        `Sec-WebSocket-Key: ${wsKey}`,
+                        'Sec-WebSocket-Version: 13',
+                        '\r\n',
+                    ].join('\r\n')
+                );
+            });
+
+            let rawBuf = Buffer.alloc(0);
+            let httpDone = false;
+            let gotMeta = false;
+            let gotNlsv = false;
+
+            clientSock.on('data', chunk => {
+                rawBuf = Buffer.concat([rawBuf, chunk]);
+                if (!httpDone) {
+                    const idx = rawBuf.indexOf('\r\n\r\n');
+                    if (idx < 0) {
+                        return;
+                    }
+                    const headers = rawBuf.subarray(0, idx).toString('utf8');
+                    assert.ok(headers.includes('101 Switching Protocols'));
+                    rawBuf = rawBuf.subarray(idx + 4);
+                    httpDone = true;
+                }
+
+                while (rawBuf.length >= 2) {
+                    const opcode = rawBuf[0] & 0x0f;
+                    let len = rawBuf[1] & 0x7f;
+                    let offset = 2;
+                    if (len === 126) {
+                        if (rawBuf.length < 4) {
+                            break;
+                        }
+                        len = rawBuf.readUInt16BE(2);
+                        offset = 4;
+                    }
+                    if (rawBuf.length < offset + len) {
+                        break;
+                    }
+                    const payload = rawBuf.subarray(offset, offset + len);
+                    rawBuf = rawBuf.subarray(offset + len);
+
+                    if (opcode === 0x01) {
+                        const msg = JSON.parse(payload.toString('utf8')) as Record<string, unknown>;
+                        if (msg.type === 'meta') {
+                            gotMeta = true;
+                        }
+                    } else if (opcode === 0x02 && !gotNlsv) {
+                        assert.equal(payload.subarray(0, 4).toString('ascii'), 'NLSV');
+                        assert.equal(payload[4], 3); // CODEC_ID_MJPEG
+                        assert.equal(payload.readUInt16BE(6), 960);
+                        assert.equal(payload.readUInt16BE(8), 540);
+                        assert.equal(payload.readUInt16BE(10), 1920);
+                        assert.equal(payload.readUInt16BE(12), 1080);
+                        assert.equal(payload.readUInt32BE(20), fakeJpeg.length);
+                        assert.deepEqual(payload.subarray(24), fakeJpeg);
+                        gotNlsv = true;
+
+                        clientSock.write(
+                            encodeMaskedClientWsText(
+                                JSON.stringify({ op: 'touch', phase: 'down', x: 0.25, y: 0.75 })
+                            )
+                        );
+                        clientSock.write(
+                            encodeMaskedClientWsText(
+                                JSON.stringify({ op: 'key', key: 'w', action: 'down' })
+                            )
+                        );
+                        setTimeout(() => {
+                            clientSock.destroy();
+                            resolve();
+                        }, 60);
+                    }
+                }
+            });
+
+            clientSock.on('error', reject);
+            setTimeout(() => {
+                if (gotMeta && gotNlsv) {
+                    resolve();
+                } else {
+                    reject(new Error('Timed out waiting for PC stream frames'));
+                }
+            }, 3000).unref();
+        });
+
+        // 确定性等待服务端处理完 WebSocket 断开 cleanup 回调
+        await closedPromise;
+
+        assert.equal(observedMetaCodec, 'mjpeg');
+        assert.ok(forwardedInputs.some(i => i.pid === 4242 && i.cmd.op === 'touch' && i.cmd.phase === 'down'));
+        assert.ok(forwardedInputs.some(i => i.pid === 4242 && i.cmd.op === 'key' && i.cmd.key === 'w'));
+        assert.ok(forwardedInputs.some(i => i.pid === 4242 && i.cmd.op === 'touch' && i.cmd.phase === 'cancel'));
+    } finally {
+        streamServer.dispose();
+    }
+});

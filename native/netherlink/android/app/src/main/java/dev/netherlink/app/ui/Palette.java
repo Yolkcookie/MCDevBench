@@ -1,28 +1,52 @@
 package dev.netherlink.app.ui;
 
 import android.content.Context;
-import android.content.res.Configuration;
 import android.graphics.Color;
-import android.os.Build;
+
+import dev.netherlink.app.Appearance;
 
 /**
- * 界面配色。Android 12+ 默认使用系统动态取色（壁纸取色），与 PC 配对窗口跟随 Windows 主题色是同一个思路；
- * 用户在外观设置中选择"经典蓝"或系统不支持取色时，使用固定的中性配色加蓝色强调色。
- * 状态色（成功、警告、错误）固定，保证含义稳定。
+ * MCDevBench 手机端 VS Code Modern 同款明暗双色调色板。
+ * 1:1 对齐 VS Code Dark Modern (#181818 / #1F1F1F / #0078D4) 与 Light Modern (#F3F3F3 / #FFFFFF / #0078D4)。
  */
 public final class Palette {
     public final boolean dark;
+
+    // 页面与顶栏基底
     public final int background;
+    public final int headerBg;
+
+    // 卡片与控件细描边
+    public final int border;
+    public final int outline;
+
+    // 卡片面板与输入框底色
     public final int surface;
     public final int surfaceHigh;
-    public final int outline;
+    public final int surfaceInset;
+
+    // 文字层级
     public final int text;
     public final int textSecondary;
     public final int textTertiary;
+
+    // 主操作色（VS Code 经典蓝 #0078D4）
     public final int accent;
+    public final int accentPressed;
     public final int onAccent;
     public final int accentContainer;
     public final int onAccentContainer;
+
+    // 次级扁平按钮
+    public final int btnSurface;
+    public final int btnPressed;
+    public final int btnText;
+
+    // 危险操作按钮
+    public final int dangerBtn;
+    public final int dangerPressed;
+
+    // 语义状态色
     public final int success;
     public final int successContainer;
     public final int warning;
@@ -30,54 +54,53 @@ public final class Palette {
     public final int danger;
     public final int dangerContainer;
     public final int ripple;
-    public final int shadow;       // 卡片阴影色（浅色模式下带一点蓝灰，比纯黑柔和）
-    public final int cardStroke;   // 卡片描边：浅色模式极淡，深色模式靠它区分层级
+    public final int shadow;
+    public final int cardStroke;
 
     private Palette(Context context) {
-        dark = (context.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
-                == Configuration.UI_MODE_NIGHT_YES;
-        if (dev.netherlink.app.Appearance.useDynamicColor(context)) {
-            background = sys(context, dark ? android.R.color.system_neutral1_900 : android.R.color.system_neutral1_50);
-            surface = sys(context, dark ? android.R.color.system_neutral1_800 : android.R.color.system_neutral1_10);
-            surfaceHigh = sys(context, dark ? android.R.color.system_neutral2_700 : android.R.color.system_neutral2_50);
-            outline = sys(context, dark ? android.R.color.system_neutral2_700 : android.R.color.system_neutral2_100);
-            text = sys(context, dark ? android.R.color.system_neutral1_50 : android.R.color.system_neutral1_900);
-            textSecondary = sys(context, dark ? android.R.color.system_neutral2_200 : android.R.color.system_neutral2_700);
-            textTertiary = sys(context, dark ? android.R.color.system_neutral2_400 : android.R.color.system_neutral2_500);
-            accent = sys(context, dark ? android.R.color.system_accent1_200 : android.R.color.system_accent1_600);
-            onAccent = sys(context, dark ? android.R.color.system_accent1_800 : android.R.color.system_accent1_0);
-            accentContainer = sys(context, dark ? android.R.color.system_accent1_700 : android.R.color.system_accent1_100);
-            onAccentContainer = sys(context, dark ? android.R.color.system_accent1_100 : android.R.color.system_accent1_900);
-        } else {
-            background = dark ? 0xFF121316 : 0xFFF3F4F7;
-            surface = dark ? 0xFF1D1F23 : 0xFFFFFFFF;
-            surfaceHigh = dark ? 0xFF2A2D33 : 0xFFEEF0F4;
-            outline = dark ? 0xFF3A3D44 : 0xFFDDE0E6;
-            text = dark ? 0xFFE6E8EC : 0xFF1A1C20;
-            textSecondary = dark ? 0xFFB4B8C0 : 0xFF50545C;
-            textTertiary = dark ? 0xFF8A8F98 : 0xFF7A7F88;
-            accent = dark ? 0xFFA9C3FF : 0xFF2D5FD3;
-            onAccent = dark ? 0xFF002E6E : 0xFFFFFFFF;
-            accentContainer = dark ? 0xFF1E3F82 : 0xFFDCE6FF;
-            onAccentContainer = dark ? 0xFFDCE6FF : 0xFF0A2A63;
-        }
-        success = dark ? 0xFF7DD3A0 : 0xFF1B7F45;
-        successContainer = dark ? 0xFF1C3A2A : 0xFFDDF3E5;
-        warning = dark ? 0xFFF2C46B : 0xFF9A5B00;
-        warningContainer = dark ? 0xFF3D3016 : 0xFFFCEFD5;
-        danger = dark ? 0xFFF4A39C : 0xFFB3261E;
-        dangerContainer = dark ? 0xFF41201E : 0xFFFBE3E1;
-        ripple = dark ? 0x33FFFFFF : 0x1F000000;
-        shadow = dark ? 0xFF000000 : 0xFF1B2440;
-        cardStroke = dark ? 0x14FFFFFF : 0x0D1B2440;
+        dark = Appearance.isDark(context);
+
+        background = dark ? 0xFF181818 : 0xFFF3F3F3;
+        headerBg = dark ? 0xFF1F1F1F : 0xFFF8F8F8;
+
+        border = dark ? 0xFF2E2E2E : 0xFFE4E4E4;
+        outline = dark ? 0xFF3A3A3A : 0xFFD0D0D0;
+
+        surface = dark ? 0xFF222222 : 0xFFFFFFFF;
+        surfaceHigh = dark ? 0xFF2B2D2E : 0xFFEFEFEF;
+        surfaceInset = dark ? 0xFF1A1A1A : 0xFFFFFFFF;
+
+        text = dark ? 0xFFE6E6E6 : 0xFF1F1F1F;
+        textSecondary = dark ? 0xFF9D9D9D : 0xFF616161;
+        textTertiary = dark ? 0xFF757575 : 0xFF8A8A8A;
+
+        accent = 0xFF0078D4;
+        accentPressed = dark ? 0xFF026EC1 : 0xFF005FB8;
+        onAccent = 0xFFFFFFFF;
+        accentContainer = dark ? 0xFF132C44 : 0xFFE5F1FB;
+        onAccentContainer = dark ? 0xFF4DA3FF : 0xFF0066B8;
+
+        btnSurface = dark ? 0xFF2B2B2B : 0xFFF3F3F3;
+        btnPressed = dark ? 0xFF363636 : 0xFFE5E5E5;
+        btnText = dark ? 0xFFE0E0E0 : 0xFF242424;
+
+        dangerBtn = 0xFFC42B1C;
+        dangerPressed = 0xFFA82315;
+
+        success = dark ? 0xFF3FB950 : 0xFF1A7F37;
+        successContainer = dark ? 0xFF152C1B : 0xFFE4F6E8;
+        warning = dark ? 0xFFD29922 : 0xFF9A6700;
+        warningContainer = dark ? 0xFF2F2512 : 0xFFFFF4CE;
+        danger = dark ? 0xFFF85149 : 0xFFCF222E;
+        dangerContainer = dark ? 0xFF35191A : 0xFFFFECEB;
+
+        ripple = dark ? 0x1FFFFFFF : 0x14000000;
+        shadow = 0xFF000000;
+        cardStroke = border;
     }
 
     public static Palette of(Context context) {
         return new Palette(context);
-    }
-
-    private static int sys(Context context, int id) {
-        return context.getColor(id);
     }
 
     public static int alpha(int color, float alpha) {

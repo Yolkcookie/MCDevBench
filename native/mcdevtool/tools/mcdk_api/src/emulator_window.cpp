@@ -1,11 +1,17 @@
 #include "mcdk_api.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <cwctype>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 
 #ifdef _WIN32
@@ -16,6 +22,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <commctrl.h>
+#include <dwmapi.h>
 #include <objidl.h>
 #include <shobjidl.h>
 #include <tlhelp32.h>
@@ -24,6 +32,11 @@
 namespace {
 
 #ifdef _WIN32
+
+    constexpr UINT WM_EMU_OVERLAY_SYNC     = WM_APP + 1;
+    constexpr UINT WM_EMU_OVERLAY_SHUTDOWN = WM_APP + 2;
+    constexpr UINT_PTR OVERLAY_TIMER_ID    = 1;
+    constexpr wchar_t OVERLAY_CLASS_NAME[] = L"McdkEmuStopOverlayWnd";
 
     std::wstring utf8ToWideLowerNormalized(const char* utf8) {
         if (!utf8 || *utf8 == '\0') {
@@ -142,6 +155,851 @@ namespace {
         return len > 0 ? std::wstring(buf, static_cast<std::size_t>(len)) : std::wstring{};
     }
 
+    bool isChineseSystemLocale() {
+        const LANGID langId = GetUserDefaultUILanguage();
+        return PRIMARYLANGID(langId) == LANG_CHINESE;
+    }
+
+    double queryWindowDpiScale(HWND hwnd) {
+        UINT dpi = 96;
+        if (hwnd != nullptr && IsWindow(hwnd)) {
+            const UINT wndDpi = GetDpiForWindow(hwnd);
+            if (wndDpi >= 72) {
+                dpi = wndDpi;
+            }
+        }
+        return static_cast<double>(dpi) / 96.0;
+    }
+
+    /**
+     * 获取窗口在桌面上的真实可见边框（剔除 Win10/11 DWM 左右与底部的透明阴影扩展边）。
+     */
+    bool queryVisibleFrameRect(HWND hwnd, RECT& outRect) {
+        if (hwnd == nullptr || !IsWindow(hwnd)) {
+            return false;
+        }
+        RECT ext{};
+        if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &ext, sizeof(ext)))
+            && ext.right > ext.left && ext.bottom > ext.top) {
+            outRect = ext;
+            return true;
+        }
+        return GetWindowRect(hwnd, &outRect) != FALSE;
+    }
+
+    float signedDistRoundedBox(float px, float py, float x0, float y0, float x1, float y1, float r) {
+        const float cx = (x0 + x1) * 0.5f;
+        const float cy = (y0 + y1) * 0.5f;
+        const float hx = std::max(0.0f, (x1 - x0) * 0.5f - r);
+        const float hy = std::max(0.0f, (y1 - y0) * 0.5f - r);
+        const float dx = std::fabs(px - cx) - hx;
+        const float dy = std::fabs(py - cy) - hy;
+        const float ox = std::max(dx, 0.0f);
+        const float oy = std::max(dy, 0.0f);
+        const float outside = std::sqrt(ox * ox + oy * oy);
+        const float inside  = std::min(std::max(dx, dy), 0.0f);
+        return outside + inside - r;
+    }
+
+    /**
+     * 计算标准关机电源图标（⏻：上方开口圆弧 + 顶部居中竖线，均带圆头端点 Round Cap）的有向距离场（SDF）。
+     */
+    float signedDistPowerIcon(float px, float py, float cx, float cy, float radius, float halfStroke, float scale) {
+        const float dx = px - cx;
+        const float dy = py - cy;
+
+        // 1. 上方开口圆环（开口半角约 41°）
+        constexpr float kGapHalfAngle = 0.72f;
+        const float angleFromTop      = std::atan2(std::fabs(dx), -dy);
+        float distArcCenter           = 0.0f;
+        if (angleFromTop >= kGapHalfAngle) {
+            distArcCenter = std::fabs(std::hypot(dx, dy) - radius);
+        } else {
+            const float endX = radius * std::sin(kGapHalfAngle);
+            const float endY = -radius * std::cos(kGapHalfAngle);
+            distArcCenter    = std::hypot(std::fabs(dx) - endX, dy - endY);
+        }
+        const float distArc = distArcCenter - halfStroke;
+
+        // 2. 上方中央短竖线（从圆环上方略微探出至接近圆心）
+        const float stemTop = -radius - 1.35f * scale;
+        const float stemBot = -0.35f * scale;
+        const float clampedY = std::clamp(dy, stemTop, stemBot);
+        const float distStem = std::hypot(dx, dy - clampedY) - halfStroke;
+
+        return std::min(distArc, distStem);
+    }
+
+    void blendPremultiplied(uint32_t& dst, uint8_t sr, uint8_t sg, uint8_t sb, float alpha01) {
+        const float a = std::clamp(alpha01, 0.0f, 1.0f);
+        if (a <= 0.001f) {
+            return;
+        }
+        const float inv = 1.0f - a;
+        const float da  = static_cast<float>((dst >> 24) & 0xFF) / 255.0f;
+        const float dr  = static_cast<float>((dst >> 16) & 0xFF);
+        const float dg  = static_cast<float>((dst >> 8) & 0xFF);
+        const float db  = static_cast<float>(dst & 0xFF);
+
+        const float outA = a + da * inv;
+        const float outR = static_cast<float>(sr) * a + dr * inv;
+        const float outG = static_cast<float>(sg) * a + dg * inv;
+        const float outB = static_cast<float>(sb) * a + db * inv;
+
+        const uint8_t bA = static_cast<uint8_t>(std::clamp(std::lround(outA * 255.0f), 0L, 255L));
+        const uint8_t bR = static_cast<uint8_t>(std::clamp(std::lround(outR), 0L, 255L));
+        const uint8_t bG = static_cast<uint8_t>(std::clamp(std::lround(outG), 0L, 255L));
+        const uint8_t bB = static_cast<uint8_t>(std::clamp(std::lround(outB), 0L, 255L));
+        dst = (static_cast<uint32_t>(bA) << 24)
+            | (static_cast<uint32_t>(bR) << 16)
+            | (static_cast<uint32_t>(bG) << 8)
+            | static_cast<uint32_t>(bB);
+    }
+
+    /**
+     * 突破 Windows 前台锁，强制将目标模拟器窗口提升到 VS Code 之上并激活。
+     */
+    void raiseWindowAboveForeground(HWND targetHwnd, DWORD targetPid, const RECT* moveRect, bool activateFocus) {
+        if (targetHwnd == nullptr || !IsWindow(targetHwnd)) {
+            return;
+        }
+        HWND  fgHwnd   = GetForegroundWindow();
+        DWORD curTid   = GetCurrentThreadId();
+        DWORD fgTid    = (activateFocus && fgHwnd != nullptr) ? GetWindowThreadProcessId(fgHwnd, nullptr) : 0;
+        bool  attached = false;
+        if (activateFocus && fgTid != 0 && fgTid != curTid) {
+            attached = AttachThreadInput(curTid, fgTid, TRUE) != FALSE;
+        }
+        if (activateFocus && targetPid != 0) {
+            AllowSetForegroundWindow(targetPid);
+        }
+
+        if (activateFocus) {
+            if (IsIconic(targetHwnd)) {
+                ShowWindow(targetHwnd, SW_RESTORE);
+            } else {
+                ShowWindow(targetHwnd, SW_SHOW);
+            }
+        }
+
+        const UINT baseFlags = SWP_SHOWWINDOW | (activateFocus ? 0u : SWP_NOACTIVATE);
+        if (moveRect != nullptr) {
+            const int w = moveRect->right - moveRect->left;
+            const int h = moveRect->bottom - moveRect->top;
+            if (activateFocus) {
+                SetWindowPos(targetHwnd, HWND_TOPMOST, moveRect->left, moveRect->top, w, h, SWP_FRAMECHANGED | baseFlags);
+                SetWindowPos(targetHwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            } else {
+                SetWindowPos(targetHwnd, nullptr, moveRect->left, moveRect->top, w, h, SWP_NOZORDER | SWP_FRAMECHANGED | baseFlags);
+            }
+        } else if (activateFocus) {
+            SetWindowPos(targetHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | baseFlags);
+            SetWindowPos(targetHwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        }
+
+        if (activateFocus) {
+            BringWindowToTop(targetHwnd);
+            SetForegroundWindow(targetHwnd);
+            SetActiveWindow(targetHwnd);
+        }
+
+        if (attached) {
+            AttachThreadInput(curTid, fgTid, FALSE);
+        }
+    }
+
+    /**
+     * 悬浮嵌入在安卓模拟器窗口标题栏右侧空白区（右上角）的原生关机图标按钮（⏻）：
+     * - 通过 DWMWA_EXTENDED_FRAME_BOUNDS 与 ClientToScreen 精确对齐模拟器顶部深色标题栏右侧空白区域；
+     * - 常态背景全透明融入原生标题栏，仅展示锐利抗锯齿关机图标 ⏻，悬停亮起 Win11 警示红底与系统 Tooltip“停止模拟器”；
+     * - 点击后在标题栏右侧原位显示“正在停止...”并通知宿主优雅保存快速快照与关机。
+     */
+    class EmulatorStopOverlay {
+    public:
+        static EmulatorStopOverlay& instance() {
+            static EmulatorStopOverlay inst;
+            return inst;
+        }
+
+        void updateTarget(HWND emuHwnd, DWORD emuPid, bool shouldShow) {
+            bool needStartThread = false;
+            HWND notifyHwnd      = nullptr;
+            {
+                std::lock_guard lock(stateMutex_);
+                if (shuttingDown_) {
+                    return;
+                }
+                if (emuHwnd != targetEmuHwnd_ || emuPid != targetEmuPid_) {
+                    if (emuHwnd != nullptr && emuPid != 0 && emuPid != lastStoppingPid_) {
+                        stoppingUi_ = false;
+                    }
+                }
+                targetEmuHwnd_ = emuHwnd;
+                targetEmuPid_  = emuPid;
+                shouldShow_    = shouldShow && emuHwnd != nullptr && emuPid != 0;
+
+                if (shouldShow_ && !threadRunning_) {
+                    threadRunning_  = true;
+                    needStartThread = true;
+                } else {
+                    notifyHwnd = overlayHwnd_;
+                }
+            }
+
+            if (needStartThread) {
+                std::unique_lock tLock(threadLifecycleMutex_);
+                if (worker_.joinable()) {
+                    worker_.join();
+                }
+                worker_ = std::thread(&EmulatorStopOverlay::uiThreadMain, this);
+                readyCv_.wait_for(tLock, std::chrono::milliseconds(1500), [this]() {
+                    std::lock_guard sLock(stateMutex_);
+                    return overlayHwnd_ != nullptr || !threadRunning_;
+                });
+                std::lock_guard sLock(stateMutex_);
+                notifyHwnd = overlayHwnd_;
+            }
+
+            if (notifyHwnd != nullptr && IsWindow(notifyHwnd)) {
+                PostMessageW(notifyHwnd, WM_EMU_OVERLAY_SYNC, 0, 0);
+            }
+        }
+
+        bool consumeStopRequested() {
+            return stopRequested_.exchange(false);
+        }
+
+        void shutdown() {
+            HWND hwndToClose = nullptr;
+            {
+                std::lock_guard lock(stateMutex_);
+                shuttingDown_  = true;
+                shouldShow_    = false;
+                targetEmuHwnd_ = nullptr;
+                targetEmuPid_  = 0;
+                hwndToClose    = overlayHwnd_;
+            }
+            if (hwndToClose != nullptr && IsWindow(hwndToClose)) {
+                PostMessageW(hwndToClose, WM_EMU_OVERLAY_SHUTDOWN, 0, 0);
+            }
+            std::lock_guard tLock(threadLifecycleMutex_);
+            if (worker_.joinable()) {
+                worker_.join();
+            }
+            {
+                std::lock_guard lock(stateMutex_);
+                shuttingDown_ = false;
+            }
+        }
+
+    private:
+        EmulatorStopOverlay() = default;
+
+        static void CALLBACK winEventProc(
+            HWINEVENTHOOK /*hook*/,
+            DWORD event,
+            HWND  hwnd,
+            LONG  idObject,
+            LONG  idChild,
+            DWORD /*idEventThread*/,
+            DWORD /*dwmsEventTime*/
+        ) {
+            if (idObject != OBJID_WINDOW || idChild != CHILDID_SELF) {
+                return;
+            }
+            auto& self = instance();
+            HWND target = nullptr;
+            HWND ov     = nullptr;
+            {
+                std::lock_guard lock(self.stateMutex_);
+                target = self.targetEmuHwnd_;
+                ov     = self.overlayHwnd_;
+            }
+            if (ov == nullptr || hwnd == nullptr || hwnd != target) {
+                return;
+            }
+            if (event == EVENT_OBJECT_LOCATIONCHANGE
+                || event == EVENT_OBJECT_HIDE
+                || event == EVENT_OBJECT_SHOW
+                || event == EVENT_OBJECT_DESTROY
+                || event == EVENT_SYSTEM_MINIMIZESTART
+                || event == EVENT_SYSTEM_MINIMIZEEND
+                || event == EVENT_SYSTEM_MOVESIZEEND) {
+                self.syncOverlayOnUiThread();
+            }
+        }
+
+        static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+            auto& self = instance();
+            switch (msg) {
+                case WM_MOUSEACTIVATE:
+                    return MA_NOACTIVATE;
+                case WM_SETCURSOR:
+                    SetCursor(LoadCursorA(nullptr, self.stoppingUi_ ? IDC_ARROW : IDC_HAND));
+                    return TRUE;
+                case WM_MOUSEMOVE: {
+                    if (!self.trackingLeave_) {
+                        TRACKMOUSEEVENT tme{};
+                        tme.cbSize    = sizeof(tme);
+                        tme.dwFlags   = TME_LEAVE;
+                        tme.hwndTrack = hwnd;
+                        if (TrackMouseEvent(&tme)) {
+                            self.trackingLeave_ = true;
+                        }
+                    }
+                    if (!self.hovered_) {
+                        self.hovered_ = true;
+                        self.redrawLayered(hwnd);
+                    }
+                    return 0;
+                }
+                case WM_MOUSELEAVE: {
+                    self.trackingLeave_ = false;
+                    if (self.hovered_ || self.pressed_) {
+                        self.hovered_ = false;
+                        self.pressed_ = false;
+                        self.redrawLayered(hwnd);
+                    }
+                    return 0;
+                }
+                case WM_LBUTTONDOWN: {
+                    if (!self.stoppingUi_) {
+                        self.pressed_ = true;
+                        SetCapture(hwnd);
+                        self.redrawLayered(hwnd);
+                    }
+                    return 0;
+                }
+                case WM_LBUTTONUP: {
+                    const bool wasPressed = self.pressed_;
+                    self.pressed_ = false;
+                    if (GetCapture() == hwnd) {
+                        ReleaseCapture();
+                    }
+                    if (wasPressed && !self.stoppingUi_) {
+                        RECT rc{};
+                        POINT pt{};
+                        GetClientRect(hwnd, &rc);
+                        pt.x = static_cast<short>(LOWORD(lParam));
+                        pt.y = static_cast<short>(HIWORD(lParam));
+                        if (PtInRect(&rc, pt)) {
+                            {
+                                std::lock_guard lock(self.stateMutex_);
+                                self.stoppingUi_      = true;
+                                self.lastStoppingPid_ = self.targetEmuPid_;
+                                self.stopClickedTick_ = GetTickCount64();
+                            }
+                            self.stopRequested_.store(true);
+                            self.syncOverlayOnUiThread();
+                            return 0;
+                        }
+                    }
+                    self.redrawLayered(hwnd);
+                    return 0;
+                }
+                case WM_TIMER:
+                    if (wParam == OVERLAY_TIMER_ID) {
+                        self.syncOverlayOnUiThread();
+                    }
+                    return 0;
+                case WM_EMU_OVERLAY_SYNC:
+                    self.syncOverlayOnUiThread();
+                    return 0;
+                case WM_EMU_OVERLAY_SHUTDOWN:
+                    DestroyWindow(hwnd);
+                    return 0;
+                case WM_DESTROY:
+                    KillTimer(hwnd, OVERLAY_TIMER_ID);
+                    self.unhookEvents();
+                    if (self.tooltipHwnd_ != nullptr && IsWindow(self.tooltipHwnd_)) {
+                        DestroyWindow(self.tooltipHwnd_);
+                    }
+                    self.tooltipHwnd_ = nullptr;
+                    PostQuitMessage(0);
+                    return 0;
+                default:
+                    return DefWindowProcW(hwnd, msg, wParam, lParam);
+            }
+        }
+
+        void unhookEvents() {
+            if (locHook_ != nullptr) {
+                UnhookWinEvent(locHook_);
+                locHook_ = nullptr;
+            }
+            if (sysHook_ != nullptr) {
+                UnhookWinEvent(sysHook_);
+                sysHook_ = nullptr;
+            }
+            hookedPid_ = 0;
+        }
+
+        void ensureEventHooks(DWORD pid) {
+            if (pid == hookedPid_ && locHook_ != nullptr) {
+                return;
+            }
+            unhookEvents();
+            if (pid == 0) {
+                return;
+            }
+            locHook_ = SetWinEventHook(
+                EVENT_OBJECT_DESTROY,
+                EVENT_OBJECT_LOCATIONCHANGE,
+                nullptr,
+                &EmulatorStopOverlay::winEventProc,
+                pid,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+            );
+            sysHook_ = SetWinEventHook(
+                EVENT_SYSTEM_MOVESIZESTART,
+                EVENT_SYSTEM_MINIMIZEEND,
+                nullptr,
+                &EmulatorStopOverlay::winEventProc,
+                pid,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+            );
+            hookedPid_ = pid;
+        }
+
+        void initTooltip(HWND ownerHwnd, HINSTANCE hInst) {
+            INITCOMMONCONTROLSEX icc{};
+            icc.dwSize = sizeof(icc);
+            icc.dwICC  = ICC_WIN95_CLASSES;
+            InitCommonControlsEx(&icc);
+
+            HWND tt = CreateWindowExW(
+                WS_EX_TOPMOST,
+                TOOLTIPS_CLASSW,
+                nullptr,
+                WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                ownerHwnd,
+                nullptr,
+                hInst,
+                nullptr
+            );
+            if (tt == nullptr) {
+                return;
+            }
+            SetWindowPos(tt, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+
+            const wchar_t* tipText = isChineseSystemLocale() ? L"停止模拟器" : L"Stop Emulator";
+            TTTOOLINFOW ti{};
+            ti.cbSize   = sizeof(ti);
+            ti.uFlags   = TTF_SUBCLASS;
+            ti.hwnd     = ownerHwnd;
+            ti.hinst    = hInst;
+            ti.uId      = 1;
+            ti.lpszText = const_cast<LPWSTR>(tipText);
+            GetClientRect(ownerHwnd, &ti.rect);
+            SendMessageW(tt, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+            SendMessageW(tt, TTM_SETDELAYTIME, TTDT_INITIAL, 300);
+            tooltipHwnd_ = tt;
+        }
+
+        void updateTooltipRect(HWND ownerHwnd, int w, int h) {
+            if (tooltipHwnd_ == nullptr || !IsWindow(tooltipHwnd_)) {
+                return;
+            }
+            TTTOOLINFOW ti{};
+            ti.cbSize = sizeof(ti);
+            ti.hwnd   = ownerHwnd;
+            ti.uId    = 1;
+            ti.rect   = RECT{0, 0, w, h};
+            SendMessageW(tooltipHwnd_, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&ti));
+        }
+
+        void uiThreadMain() {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+            HINSTANCE hInst = GetModuleHandleW(nullptr);
+            WNDCLASSEXW wc{};
+            wc.cbSize        = sizeof(wc);
+            wc.lpfnWndProc   = &EmulatorStopOverlay::wndProc;
+            wc.hInstance     = hInst;
+            wc.hCursor       = LoadCursorA(nullptr, IDC_HAND);
+            wc.lpszClassName = OVERLAY_CLASS_NAME;
+            RegisterClassExW(&wc);
+
+            HWND hwnd = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                OVERLAY_CLASS_NAME,
+                L"",
+                WS_POPUP,
+                0,
+                0,
+                32,
+                24,
+                nullptr,
+                nullptr,
+                hInst,
+                nullptr
+            );
+
+            if (hwnd != nullptr) {
+                initTooltip(hwnd, hInst);
+            }
+
+            {
+                std::lock_guard lock(stateMutex_);
+                overlayHwnd_ = hwnd;
+                if (hwnd == nullptr) {
+                    threadRunning_ = false;
+                }
+            }
+            readyCv_.notify_all();
+
+            if (hwnd == nullptr) {
+                return;
+            }
+
+            SetTimer(hwnd, OVERLAY_TIMER_ID, 80, nullptr);
+            syncOverlayOnUiThread();
+
+            MSG msg{};
+            while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            unhookEvents();
+            {
+                std::lock_guard lock(stateMutex_);
+                overlayHwnd_   = nullptr;
+                threadRunning_ = false;
+            }
+            readyCv_.notify_all();
+        }
+
+        void hideOverlay(HWND ov) {
+            if (ov != nullptr && IsWindowVisible(ov)) {
+                ShowWindow(ov, SW_HIDE);
+            }
+            currentOwner_ = nullptr;
+        }
+
+        void syncOverlayOnUiThread() {
+            HWND  ov         = nullptr;
+            HWND  emuHwnd    = nullptr;
+            DWORD emuPid     = 0;
+            bool  shouldShow = false;
+            bool  stopping   = false;
+            {
+                std::lock_guard lock(stateMutex_);
+                ov         = overlayHwnd_;
+                emuHwnd    = targetEmuHwnd_;
+                emuPid     = targetEmuPid_;
+                shouldShow = shouldShow_;
+                if (stoppingUi_ && stopClickedTick_ > 0 && GetTickCount64() - stopClickedTick_ > 35000) {
+                    stoppingUi_ = false;
+                }
+                stopping = stoppingUi_;
+            }
+
+            if (ov == nullptr || !IsWindow(ov)) {
+                return;
+            }
+            if (!shouldShow || emuHwnd == nullptr || !IsWindow(emuHwnd) || !IsWindowVisible(emuHwnd) || IsIconic(emuHwnd)) {
+                if (emuHwnd == nullptr || !IsWindow(emuHwnd)) {
+                    std::lock_guard lock(stateMutex_);
+                    stoppingUi_ = false;
+                }
+                unhookEvents();
+                hideOverlay(ov);
+                return;
+            }
+
+            const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            const int vw = std::max(800, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+            RECT frameRect{};
+            if (!queryVisibleFrameRect(emuHwnd, frameRect) || frameRect.left >= (vx + vw + 40)) {
+                hideOverlay(ov);
+                return;
+            }
+
+            ensureEventHooks(emuPid);
+
+            const double scale = queryWindowDpiScale(emuHwnd);
+            const bool isZh    = isChineseSystemLocale();
+
+            // 测量模拟器顶部标题栏精确高度（从可见窗口上边框到安卓屏幕客户区顶部的物理像素高度）
+            POINT clientTopLeft{0, 0};
+            const bool hasClientOrigin = ClientToScreen(emuHwnd, &clientTopLeft) != FALSE;
+            const int rawTitleBarH     = hasClientOrigin ? static_cast<int>(clientTopLeft.y - frameRect.top) : 0;
+            const int minCaptionH      = static_cast<int>(std::lround(18.0 * scale));
+            const bool hasCaptionBar   = rawTitleBarH >= minCaptionH && rawTitleBarH <= static_cast<int>(std::lround(64.0 * scale));
+
+            const int btnW = stopping
+                               ? static_cast<int>(std::lround((isZh ? 84.0 : 92.0) * scale))
+                               : static_cast<int>(std::lround(36.0 * scale));
+            int btnH       = static_cast<int>(std::lround(24.0 * scale));
+            int targetX    = 0;
+            int targetY    = 0;
+
+            if (hasCaptionBar) {
+                // 直接悬浮嵌入在标题栏最右侧空白区（蓝色框框位置），上下右各留微小边距贴合窗口圆角边框
+                const int topBorder = std::max(1, static_cast<int>(std::lround(1.0 * scale)));
+                const int usableH   = std::max(minCaptionH, rawTitleBarH - topBorder);
+                const int vMargin   = static_cast<int>(std::lround(3.0 * scale));
+                btnH                = std::clamp(usableH - vMargin * 2, static_cast<int>(std::lround(18.0 * scale)), static_cast<int>(std::lround(28.0 * scale)));
+                const int rightPad  = static_cast<int>(std::lround(5.0 * scale));
+                targetX             = frameRect.right - rightPad - btnW;
+                targetY             = frameRect.top + topBorder + (usableH - btnH) / 2;
+            } else {
+                // 无标题栏回退：悬浮在右上角内侧
+                const int inset = static_cast<int>(std::lround(6.0 * scale));
+                targetX         = frameRect.right - inset - btnW;
+                targetY         = frameRect.top + inset;
+            }
+
+            if (currentOwner_ != emuHwnd) {
+                SetWindowLongPtrW(ov, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(emuHwnd));
+                currentOwner_ = emuHwnd;
+            }
+
+            const bool needRedraw = (btnW != currentW_
+                                     || btnH != currentH_
+                                     || std::fabs(scale - currentScale_) > 0.01
+                                     || stopping != lastDrawnStopping_
+                                     || hasCaptionBar != lastHasCaption_
+                                     || !hasDrawnOnce_);
+            const bool sizeChanged = (btnW != currentW_ || btnH != currentH_);
+            currentW_          = btnW;
+            currentH_          = btnH;
+            currentScale_      = scale;
+            lastHasCaption_    = hasCaptionBar;
+            lastDrawnStopping_ = stopping;
+
+            if (sizeChanged) {
+                updateTooltipRect(ov, btnW, btnH);
+            }
+
+            if (needRedraw) {
+                redrawLayered(ov, targetX, targetY);
+            } else {
+                SetWindowPos(
+                    ov,
+                    nullptr,
+                    targetX,
+                    targetY,
+                    btnW,
+                    btnH,
+                    SWP_NOZORDER | SWP_NOACTIVATE | (IsWindowVisible(ov) ? 0u : SWP_SHOWWINDOW)
+                );
+            }
+
+            if (!IsWindowVisible(ov)) {
+                ShowWindow(ov, SW_SHOWNOACTIVATE);
+            }
+        }
+
+        void redrawLayered(HWND ov, int explicitX = INT_MIN, int explicitY = INT_MIN) {
+            if (ov == nullptr || !IsWindow(ov) || currentW_ <= 4 || currentH_ <= 4) {
+                return;
+            }
+            const int w          = currentW_;
+            const int h          = currentH_;
+            const double scale   = currentScale_ > 0.25 ? currentScale_ : 1.0;
+            const auto fScale    = static_cast<float>(scale);
+
+            bool stopping = false;
+            {
+                std::lock_guard lock(stateMutex_);
+                stopping = stoppingUi_;
+            }
+
+            BITMAPINFO bmi{};
+            bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+            bmi.bmiHeader.biWidth       = w;
+            bmi.bmiHeader.biHeight      = -h; // top-down
+            bmi.bmiHeader.biPlanes      = 1;
+            bmi.bmiHeader.biBitCount    = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+
+            HDC screenDc = GetDC(nullptr);
+
+            // 若处于“正在停止...”状态，先在离屏位图渲染抗锯齿状态文字
+            HDC textDc        = nullptr;
+            HBITMAP textBmp   = nullptr;
+            HGDIOBJ oldTxtBmp = nullptr;
+            HFONT hFont       = nullptr;
+            HGDIOBJ oldFn     = nullptr;
+            void* textBitsRaw = nullptr;
+
+            if (stopping) {
+                const bool isZh      = isChineseSystemLocale();
+                const wchar_t* label = isZh ? L"正在停止..." : L"Stopping...";
+                textDc               = CreateCompatibleDC(screenDc);
+                textBmp              = CreateDIBSection(screenDc, &bmi, DIB_RGB_COLORS, &textBitsRaw, nullptr, 0);
+                if (textBmp != nullptr && textBitsRaw != nullptr) {
+                    oldTxtBmp = SelectObject(textDc, textBmp);
+                    std::memset(textBitsRaw, 0, static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4);
+
+                    LOGFONTW lf{};
+                    lf.lfHeight  = -static_cast<LONG>(std::lround(11.5 * scale));
+                    lf.lfWeight  = FW_SEMIBOLD;
+                    lf.lfCharSet = DEFAULT_CHARSET;
+                    lf.lfQuality = ANTIALIASED_QUALITY;
+                    wcscpy_s(lf.lfFaceName, isZh ? L"Microsoft YaHei UI" : L"Segoe UI");
+                    hFont = CreateFontIndirectW(&lf);
+                    oldFn = SelectObject(textDc, hFont);
+
+                    SetBkMode(textDc, TRANSPARENT);
+                    SetTextColor(textDc, RGB(255, 255, 255));
+                    RECT textRc{0, 0, w, h};
+                    DrawTextW(textDc, label, -1, &textRc, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+                    GdiFlush();
+                }
+            }
+
+            HDC layerDc        = CreateCompatibleDC(screenDc);
+            void* layerBitsRaw = nullptr;
+            HBITMAP layerBmp   = CreateDIBSection(screenDc, &bmi, DIB_RGB_COLORS, &layerBitsRaw, nullptr, 0);
+            if (layerBmp == nullptr || layerBitsRaw == nullptr) {
+                if (textDc) {
+                    if (hFont) { SelectObject(textDc, oldFn); DeleteObject(hFont); }
+                    if (textBmp) { SelectObject(textDc, oldTxtBmp); DeleteObject(textBmp); }
+                    DeleteDC(textDc);
+                }
+                if (layerBmp) DeleteObject(layerBmp);
+                DeleteDC(layerDc);
+                ReleaseDC(nullptr, screenDc);
+                return;
+            }
+            HGDIOBJ oldLayerBmp = SelectObject(layerDc, layerBmp);
+
+            auto* dstPixels  = static_cast<uint32_t*>(layerBitsRaw);
+            const auto* tPix = static_cast<const uint32_t*>(textBitsRaw);
+
+            // 背景与关机图标配色：
+            // - 标题栏内常态：近全透明热区（alpha=0.012 确保整块矩形均可响应鼠标悬停与点击）+ 柔和亮白关机图标 ⏻，与原生黑色标题栏浑然一体
+            // - 悬停态：Win11 标志性关闭红 (#c42b1c) + 纯白关机图标 ⏻
+            // - 按下态：深红 (#a62215) + 纯白关机图标 ⏻
+            uint8_t bgR = 255, bgG = 255, bgB = 255;
+            float   bgA = lastHasCaption_ ? 0.012f : 0.78f;
+            if (!lastHasCaption_) {
+                bgR = 30; bgG = 32; bgB = 38;
+            }
+            uint8_t icR = 216, icG = 220, icB = 228;
+
+            if (stopping) {
+                bgR = 45; bgG = 47; bgB = 54; bgA = 0.92f;
+            } else if (pressed_) {
+                bgR = 166; bgG = 34; bgB = 21; bgA = 0.98f;
+                icR = 255; icG = 255; icB = 255;
+            } else if (hovered_) {
+                bgR = 196; bgG = 43; bgB = 28; bgA = 0.98f;
+                icR = 255; icG = 255; icB = 255;
+            }
+
+            const float cornerR    = static_cast<float>(4.5 * scale);
+            const float cx         = static_cast<float>(w) * 0.5f;
+            const float cy         = static_cast<float>(h) * 0.5f + 0.3f * fScale;
+            const float iconRadius = std::min(static_cast<float>(h) * 0.27f, 6.1f * fScale);
+            const float halfStroke = std::max(0.72f, 0.82f * fScale);
+
+            for (int y = 0; y < h; ++y) {
+                for (int x = 0; x < w; ++x) {
+                    const float px = static_cast<float>(x) + 0.5f;
+                    const float py = static_cast<float>(y) + 0.5f;
+
+                    uint32_t out = 0;
+                    const float boxDist = signedDistRoundedBox(
+                        px, py, 0.5f, 0.5f, static_cast<float>(w) - 0.5f, static_cast<float>(h) - 0.5f, cornerR
+                    );
+                    const float boxCov = std::clamp(0.5f - boxDist, 0.0f, 1.0f);
+                    if (boxCov > 0.001f) {
+                        blendPremultiplied(out, bgR, bgG, bgB, boxCov * bgA);
+
+                        if (!stopping) {
+                            const float pDist = signedDistPowerIcon(px, py, cx, cy, iconRadius, halfStroke, fScale);
+                            const float pCov  = std::clamp(0.5f - pDist, 0.0f, 1.0f);
+                            if (pCov > 0.001f) {
+                                blendPremultiplied(out, icR, icG, icB, pCov);
+                            }
+                        } else if (tPix != nullptr) {
+                            const uint32_t tp = tPix[y * w + x];
+                            const uint8_t lum = static_cast<uint8_t>(
+                                std::max({(tp >> 16) & 0xFFu, (tp >> 8) & 0xFFu, tp & 0xFFu})
+                            );
+                            if (lum > 0) {
+                                const float tAlpha = std::pow(static_cast<float>(lum) / 255.0f, 0.85f);
+                                blendPremultiplied(out, 236, 194, 98, tAlpha);
+                            }
+                        }
+                    }
+
+                    dstPixels[y * w + x] = out;
+                }
+            }
+
+            RECT curOvRc{};
+            GetWindowRect(ov, &curOvRc);
+            POINT dstPt{
+                explicitX != INT_MIN ? explicitX : curOvRc.left,
+                explicitY != INT_MIN ? explicitY : curOvRc.top
+            };
+            SIZE wndSize{w, h};
+            POINT srcPt{0, 0};
+            BLENDFUNCTION bf{};
+            bf.BlendOp             = AC_SRC_OVER;
+            bf.BlendFlags          = 0;
+            bf.SourceConstantAlpha = 255;
+            bf.AlphaFormat         = AC_SRC_ALPHA;
+
+            UpdateLayeredWindow(ov, screenDc, &dstPt, &wndSize, layerDc, &srcPt, 0, &bf, ULW_ALPHA);
+            hasDrawnOnce_ = true;
+
+            SelectObject(layerDc, oldLayerBmp);
+            DeleteObject(layerBmp);
+            DeleteDC(layerDc);
+
+            if (textDc) {
+                if (hFont) { SelectObject(textDc, oldFn); DeleteObject(hFont); }
+                if (textBmp) { SelectObject(textDc, oldTxtBmp); DeleteObject(textBmp); }
+                DeleteDC(textDc);
+            }
+
+            ReleaseDC(nullptr, screenDc);
+        }
+
+        std::mutex              stateMutex_;
+        std::mutex              threadLifecycleMutex_;
+        std::condition_variable readyCv_;
+        std::thread             worker_;
+        bool                    threadRunning_   = false;
+        bool                    shuttingDown_    = false;
+        HWND                    overlayHwnd_     = nullptr;
+        HWND                    tooltipHwnd_     = nullptr;
+        HWND                    targetEmuHwnd_   = nullptr;
+        DWORD                   targetEmuPid_    = 0;
+        bool                    shouldShow_      = false;
+        bool                    stoppingUi_      = false;
+        DWORD                   lastStoppingPid_ = 0;
+        ULONGLONG               stopClickedTick_ = 0;
+        std::atomic<bool>       stopRequested_{false};
+
+        // 以下字段仅由 UI 线程读写
+        HWND          currentOwner_      = nullptr;
+        int           currentW_          = 0;
+        int           currentH_          = 0;
+        double        currentScale_      = 1.0;
+        bool          hasDrawnOnce_      = false;
+        bool          lastHasCaption_    = true;
+        bool          lastDrawnStopping_ = false;
+        bool          hovered_           = false;
+        bool          pressed_           = false;
+        bool          trackingLeave_     = false;
+        HWINEVENTHOOK locHook_           = nullptr;
+        HWINEVENTHOOK sysHook_           = nullptr;
+        DWORD         hookedPid_         = 0;
+    };
+
     class EmulatorWindowController {
     public:
         static EmulatorWindowController& instance() {
@@ -149,7 +1007,7 @@ namespace {
             return inst;
         }
 
-        std::string manageWindowsJson(const char* runtimeRootUtf8, bool hideMainWindow) {
+        std::string manageWindowsJson(const char* runtimeRootUtf8, bool hideMainWindow, bool focusWhenShown) {
             const std::wstring scopePrefix = utf8ToWideLowerNormalized(runtimeRootUtf8);
             if (scopePrefix.empty()) {
                 return "{\"ok\":false,\"error\":\"empty_scope\"}";
@@ -286,7 +1144,17 @@ namespace {
                     if (taskbar != nullptr) {
                         taskbar->DeleteTab(emuHwnd);
                     }
-                    if (!currentlyOffscreen || !IsWindowVisible(emuHwnd)) {
+                    if (!currentlyOffscreen || !IsWindowVisible(emuHwnd)
+                        || (GetWindowLongPtrW(emuHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) {
+                        SetWindowPos(
+                            emuHwnd,
+                            HWND_NOTOPMOST,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+                        );
                         SetWindowPos(
                             emuHwnd,
                             HWND_BOTTOM,
@@ -309,33 +1177,41 @@ namespace {
                     if (taskbar != nullptr) {
                         taskbar->AddTab(emuHwnd);
                     }
-                    if (IsIconic(emuHwnd)) {
-                        ShowWindow(emuHwnd, SW_RESTORE);
-                    }
                     if (currentlyOffscreen || !IsWindowVisible(emuHwnd)) {
                         RECT workArea{0, 0, 1920, 1040};
-                        SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
+                        HWND fgHwnd = GetForegroundWindow();
+                        HMONITOR hMon = MonitorFromWindow(fgHwnd != nullptr ? fgHwnd : emuHwnd, MONITOR_DEFAULTTONEAREST);
+                        MONITORINFO mi{};
+                        mi.cbSize = sizeof(mi);
+                        if (hMon != nullptr && GetMonitorInfoW(hMon, &mi)) {
+                            workArea = mi.rcWork;
+                        } else {
+                            SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
+                        }
                         const int targetW = savedWidth_ > 240 ? savedWidth_ : curW;
                         const int targetH = savedHeight_ > 240 ? savedHeight_ : curH;
                         const int workW   = static_cast<int>(workArea.right - workArea.left);
                         const int workH   = static_cast<int>(workArea.bottom - workArea.top);
                         const int centerX = static_cast<int>(workArea.left) + std::max<int>(0, (workW - targetW) / 2);
                         const int centerY = static_cast<int>(workArea.top) + std::max<int>(0, (workH - targetH) / 2);
-                        ShowWindow(emuHwnd, SW_SHOWNORMAL);
-                        SetWindowPos(
-                            emuHwnd,
-                            HWND_TOP,
-                            centerX,
-                            centerY,
-                            targetW,
-                            targetH,
-                            SWP_FRAMECHANGED | SWP_SHOWWINDOW
-                        );
-                        SetForegroundWindow(emuHwnd);
+                        const RECT targetRect{centerX, centerY, centerX + targetW, centerY + targetH};
+                        raiseWindowAboveForeground(emuHwnd, ctx.bestEmuPid, &targetRect, true);
+                    } else if (focusWhenShown) {
+                        raiseWindowAboveForeground(emuHwnd, ctx.bestEmuPid, nullptr, true);
+                    } else if (!IsIconic(emuHwnd) && (GetWindowLongPtrW(emuHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
+                        raiseWindowAboveForeground(emuHwnd, ctx.bestEmuPid, nullptr, false);
                     }
                     parkedNow = false;
                 }
             }
+
+            // 同步更新或隐藏模拟器标题栏右侧的悬浮关机图标按钮
+            EmulatorStopOverlay::instance().updateTarget(
+                ctx.bestEmuHwnd,
+                ctx.bestEmuPid,
+                !hideMainWindow && ctx.bestEmuHwnd != nullptr && !parkedNow
+            );
+            const bool stopRequested = EmulatorStopOverlay::instance().consumeStopRequested();
 
             if (taskbar != nullptr) {
                 taskbar->Release();
@@ -345,7 +1221,7 @@ namespace {
             }
 
             std::string json;
-            json.reserve(160);
+            json.reserve(192);
             json.append("{\"ok\":true,\"emuHwnd\":");
             json.append(std::to_string(reinterpret_cast<uintptr_t>(ctx.bestEmuHwnd)));
             json.append(",\"qemuPid\":");
@@ -356,6 +1232,8 @@ namespace {
             json.append(std::to_string(ctx.hiddenTools));
             json.append(",\"parked\":");
             json.append(parkedNow ? "true" : "false");
+            json.append(",\"stopRequested\":");
+            json.append(stopRequested ? "true" : "false");
             json.push_back('}');
             return json;
         }
@@ -379,7 +1257,8 @@ extern "C" const char* mcdk_api_emu_manage_windows_json(
 #ifdef _WIN32
         tlsJson = EmulatorWindowController::instance().manageWindowsJson(
             runtime_root_utf8,
-            hide_main_window != 0
+            hide_main_window > 0,
+            hide_main_window < 0
         );
 #else
         (void)runtime_root_utf8;
@@ -390,4 +1269,13 @@ extern "C" const char* mcdk_api_emu_manage_windows_json(
         tlsJson = "{\"ok\":false,\"error\":\"exception\"}";
     }
     return tlsJson.c_str();
+}
+
+extern "C" void mcdk_api_emu_shutdown(void) noexcept {
+    try {
+#ifdef _WIN32
+        EmulatorStopOverlay::instance().shutdown();
+#endif
+    } catch (...) {
+    }
 }

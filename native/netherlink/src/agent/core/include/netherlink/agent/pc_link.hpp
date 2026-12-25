@@ -37,6 +37,7 @@ struct PcLinkOptions {
     std::string               token;
     std::string               deviceId;
     std::string               deviceName;
+    std::string               devicePlatform; // 可选：如 "windows_pc"，空表示默认 Android 设备
     std::string               agentVersion;
     std::chrono::milliseconds minBackoff{1'000};
     // 上限 10 秒：daemon 重新拉起后，需要设备的命令最多等 15 秒让手机重新拨入（design.md §4.7）
@@ -47,7 +48,9 @@ struct PcLinkOptions {
     std::chrono::milliseconds usbProbeInterval{5'000}; // 0 表示不试
     link::MuxSessionOptions   mux;
     link::ChannelAcceptor     acceptChannel; // PC 打开的数据通道（例如 Mod 上传）；为空时全部拒绝
+    std::function<void()>     onOnline;      // 每次握手上线后触发
     std::function<void()>     onOffline;     // 在线链路断开时立即撤销仍在执行的输入
+    std::function<void(const std::string& token, const nlohmann::json& pc)> onPaired; // 首次配对拿到长期凭据时触发
 };
 
 class PcLink {

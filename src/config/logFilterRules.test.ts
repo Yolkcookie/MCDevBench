@@ -336,16 +336,25 @@ test('package.json default logFilter.rules stays strictly in sync with DEFAULT_G
             configuration: {
                 properties: {
                     'mcdev-tools': {
-                        properties: {
-                            'logFilter.rules': { default: LogFilterRule[] };
-                        };
+                        patternProperties: Record<
+                            string,
+                            {
+                                properties: {
+                                    'logFilter.rules': { default: LogFilterRule[] };
+                                };
+                            }
+                        >;
                     };
                 };
             };
         };
     };
+    const patternSchemas = Object.values(
+        pkg.contributes.configuration.properties['mcdev-tools'].patternProperties
+    );
+    assert.equal(patternSchemas.length, 1);
     assert.deepEqual(
-        pkg.contributes.configuration.properties['mcdev-tools'].properties['logFilter.rules'].default,
+        patternSchemas[0].properties['logFilter.rules'].default,
         DEFAULT_GLOBAL_LOG_FILTER_RULES
     );
 

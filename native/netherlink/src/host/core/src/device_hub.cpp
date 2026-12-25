@@ -56,23 +56,96 @@ struct Connection {
     bool               rejected      = false;
     std::string        id;
     std::string        name;
+    std::string        platform;
     std::string        agentVersion;
-    std::string        route; // usb | lan；旧版 agent 不报告时为空
+    std::string        route; // usb | lan | remote；旧版 agent 不报告时为空
     Clock::time_point  since{};
 };
 
-// 设备在 link.hello 里报告它拨的端点：回环地址是 adb reverse 转来的 USB 路线。
-// 不能看连接的来源地址：模拟器经 10.0.2.2 连进来时来源也是 127.0.0.1。
-std::string routeOf(const std::string& endpointUri) {
-    if (endpointUri.empty()) {
+std::string stripPortFromEndpointText(std::string_view raw) {
+    if (raw.empty()) {
         return {};
     }
-    const auto endpoint = link::parseEndpoint(endpointUri);
-    if (!endpoint) {
-        return {};
+    if (raw.front() == '[') {
+        const auto close = raw.find(']');
+        if (close != std::string_view::npos) {
+            return std::string(raw.substr(1, close - 1));
+        }
     }
-    const auto& host = endpoint.value().host;
-    return host == "127.0.0.1" || host == "localhost" || host == "::1" ? "usb" : "lan";
+    const auto firstColon = raw.find(':');
+    const auto lastColon  = raw.rfind(':');
+    if (firstColon != std::string_view::npos && firstColon == lastColon) {
+        return std::string(raw.substr(0, firstColon));
+    }
+    return std::string(raw);
+}
+
+bool isLoopbackOrPrivateLanHost(const std::string& rawHost) {
+    if (rawHost.empty()) {
+        return true;
+    }
+    if (rawHost == "localhost" || rawHost == "::1") {
+        return true;
+    }
+    asio::error_code ec;
+    const auto       addr = asio::ip::make_address(rawHost, ec);
+    if (ec) {
+        // 域名（非 localhost）通常为公网 DDNS / 穿透域名，归为远程
+        return false;
+    }
+    if (addr.is_v4()) {
+        const auto v = addr.to_v4().to_uint();
+        const auto a = (v >> 24U) & 0xFFU;
+        const auto b = (v >> 16U) & 0xFFU;
+        if (a == 127U || (a == 169U && b == 254U)) {
+            return true;
+        }
+        // RFC1918 私网局域网段：10.0.0.0/8、172.16.0.0/12、192.168.0.0/16
+        if (a == 10U || (a == 172U && b >= 16U && b <= 31U) || (a == 192U && b == 168U)) {
+            return true;
+        }
+        // 100.64.0.0/10 (Tailscale / CGNAT) 及其他公网 IPv4 均属于跨网远程连接
+        return false;
+    }
+    const auto v6 = addr.to_v6();
+    if (v6.is_loopback() || v6.is_link_local()) {
+        return true;
+    }
+    if (v6.is_v4_mapped()) {
+        const auto v4 = asio::ip::make_address_v4(asio::ip::v4_mapped, v6);
+        return isLoopbackOrPrivateLanHost(v4.to_string());
+    }
+    const auto bytes = v6.to_bytes();
+    // fc00::/7 IPv6 ULA 局域网段（注意 ZeroTier/Tailscale IPv6 ULA fd7a:115c:a1e0::/48 为 Tailscale 专用前缀）
+    if (bytes[0] == 0xfd && bytes[1] == 0x7a && bytes[2] == 0x11 && bytes[3] == 0x5c) {
+        return false;
+    }
+    if ((bytes[0] & 0xfeU) == 0xfcU) {
+        return true;
+    }
+    return false;
+}
+
+// 设备在 link.hello 里报告它拨的端点：回环地址是 adb reverse 转来的 USB 路线；
+// CGNAT（100.64.0.0/10 如 Tailscale）或公网地址归类为 remote，私网归类为 lan。
+std::string routeOf(const std::string& endpointUri, const std::string& remoteAddress) {
+    std::string dialedHost;
+    if (!endpointUri.empty()) {
+        if (const auto endpoint = link::parseEndpoint(endpointUri)) {
+            dialedHost = endpoint.value().host;
+        }
+    }
+    if (dialedHost == "127.0.0.1" || dialedHost == "localhost" || dialedHost == "::1") {
+        return "usb";
+    }
+    if (!dialedHost.empty() && !isLoopbackOrPrivateLanHost(dialedHost)) {
+        return "remote";
+    }
+    const std::string peerIp = stripPortFromEndpointText(remoteAddress);
+    if (!peerIp.empty() && !isLoopbackOrPrivateLanHost(peerIp)) {
+        return "remote";
+    }
+    return dialedHost.empty() && peerIp.empty() ? std::string{} : std::string{"lan"};
 }
 
 class DeviceHubImpl final : public DeviceHub, public std::enable_shared_from_this<DeviceHubImpl> {
@@ -279,7 +352,7 @@ private:
 
     static json describe(const Connection& connection) {
         const auto stats = connection.link.mux->stats();
-        return {
+        json info = {
             {"id", connection.id},
             {"name", connection.name},
             {"agent_version", connection.agentVersion},
@@ -288,6 +361,10 @@ private:
             {"connected_ms", std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - connection.since).count()},
             {"rtt_ms", stats.rtt ? json(stats.rtt->count()) : json(nullptr)},
         };
+        if (!connection.platform.empty()) {
+            info["platform"] = connection.platform;
+        }
+        return info;
     }
 
     Result<std::shared_ptr<Connection>> resolve(const std::string_view device) const {
@@ -423,8 +500,12 @@ private:
         if (connection.name.empty()) {
             connection.name = connection.id;
         }
+        connection.platform     = stringField(device, "platform");
         connection.agentVersion = stringField(params, "agent_version");
-        connection.route        = routeOf(stringField(params, "endpoint"));
+        connection.route        = routeOf(
+            stringField(params, "endpoint"),
+            connection.link.mux ? connection.link.mux->info().remoteAddress : std::string{}
+        );
         connection.since        = Clock::now();
 
         if (const auto previous = online_.find(connection.id); previous != online_.end() && previous->second != serial) {

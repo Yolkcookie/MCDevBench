@@ -24,7 +24,7 @@ export class McDevToolsDebugConfigurationProvider implements vscode.DebugConfigu
             return {
                 type: 'mcdev-tools',
                 request: 'launch',
-                name: 'MC Dev Tools Debug',
+                name: 'MCDevBench Debug',
                 dapConfig: {
                     justMyCode: false
                 }

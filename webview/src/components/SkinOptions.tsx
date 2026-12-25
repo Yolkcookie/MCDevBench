@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { I18nText } from '../i18n';
 import { usePersistedBoolean } from '../hooks/usePersistedBoolean';
 import { McdevData } from '../types';
@@ -34,6 +34,11 @@ export const SkinOptions: React.FC<Props> = ({
   onSkinInfoChange,
 }) => {
   const [expanded, setExpanded] = usePersistedBoolean('section.userSettings', false);
+  const [imgBroken, setImgBroken] = useState(false);
+
+  useEffect(() => {
+    setImgBroken(false);
+  }, [previewUrl]);
 
   const effectiveSkin = skinInfo?.skin ?? DEFAULT_VALUES.skin;
   const effectiveSlim = skinInfo?.slim ?? DEFAULT_VALUES.slim;
@@ -110,7 +115,7 @@ export const SkinOptions: React.FC<Props> = ({
           </div>
         </div>
 
-        {previewUrl && (
+        {previewUrl && !imgBroken && (
           <div className="control-group">
             <label>{t.currentSkin}</label>
             <div className="skin-preview-container">
@@ -118,6 +123,7 @@ export const SkinOptions: React.FC<Props> = ({
                 className="skin-preview"
                 src={previewUrl}
                 alt={t.skinPath}
+                onError={() => setImgBroken(true)}
               />
             </div>
           </div>

@@ -1,6 +1,5 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { HostBridgeManager } from './manager';
 import {
     buildPythonProfilerCleanupCode,
     buildPythonProfilerCollectCode,
@@ -17,7 +16,7 @@ import {
     writePythonProfilerReport
 } from './pythonProfilerReport';
 import { openPythonProfilerSource } from './pythonProfilerNavigation';
-import { HostBridgeSnapshot } from './types';
+import { GameSessionBridgeLike, HostBridgeSnapshot } from './types';
 
 interface PythonProfilerRuntime {
     key: string;
@@ -51,7 +50,7 @@ export class PythonProfilerController implements vscode.Disposable {
     private disposePromise?: Promise<void>;
     private disposed = false;
 
-    constructor(private readonly hostBridgeManager: HostBridgeManager) {}
+    constructor(private readonly hostBridgeManager: GameSessionBridgeLike) {}
 
     public async handleMessage(webview: vscode.Webview, message: any): Promise<boolean> {
         if (typeof message?.type !== 'string' || !message.type.startsWith('pythonProfiler')) {
@@ -107,6 +106,14 @@ export class PythonProfilerController implements vscode.Disposable {
                 case 'pythonProfilerOpenFunction':
                     await this.openFunction(key, sessionId, message.functionId);
                     return true;
+                case 'pythonProfilerClearError': {
+                    const completed = this.completed.get(key);
+                    if (completed?.reportError !== undefined) {
+                        completed.reportError = undefined;
+                        await this.postState(webview, requestId, sessionId, connectionGeneration);
+                    }
+                    return true;
+                }
             }
         } catch (error) {
             await this.postState(

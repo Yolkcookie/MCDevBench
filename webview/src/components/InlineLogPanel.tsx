@@ -1,18 +1,18 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { I18nText } from '../i18n';
 import { usePersistedBoolean } from '../hooks/usePersistedBoolean';
-import { InlineLogLine, ManagedRuntimeSession } from '../types';
+import { InlineLogLine, ManagedRuntimeSession, RuntimeSessionPlatform } from '../types';
 import { vscode } from '../vscode';
+import { EmulatorMobileIcon } from './PlatformIcons';
 
 interface Props {
   t: I18nText;
   sessions: ManagedRuntimeSession[];
+  initialLogsSnapshot?: { seq: number; logs: Record<string, InlineLogLine[]> } | null;
   activeSessionId: string | null;
-  logsBySession: Record<string, InlineLogLine[]>;
   autoExpandSignal: number;
   hideSystemLogs: boolean;
   logFilterEnabled: boolean;
-  isViewportTabMode: boolean;
   onToggleHideSystemLogs: (next: boolean) => void;
   onToggleLogFilter: (next: boolean) => void;
   onSelectSession: (sessionId: string) => void;
@@ -22,6 +22,44 @@ const HEIGHT_STORAGE_KEY = 'mcdev.inlineLogCustomHeight.v2';
 const MIN_HEIGHT = 160;
 const MAX_HEIGHT = 2000;
 const VIEWPORT_BOTTOM_GAP = 16;
+
+function trimFrontendLogBuffer(lines: InlineLogLine[], maxLines = 5000): InlineLogLine[] {
+  if (lines.length <= maxLines) {
+    return lines;
+  }
+  let excess = lines.length - maxLines;
+  const kept: InlineLogLine[] = [];
+  for (const line of lines) {
+    if (excess > 0 && line.filtered) {
+      excess -= 1;
+      continue;
+    }
+    kept.push(line);
+  }
+  return kept.length > maxLines ? kept.slice(kept.length - maxLines) : kept;
+}
+
+function resolveSessionPlatform(session: ManagedRuntimeSession): RuntimeSessionPlatform {
+  if (
+    session.platform === 'emulator' ||
+    session.platform === 'phone' ||
+    session.platform === 'remote_pc' ||
+    session.platform === 'pc'
+  ) {
+    return session.platform;
+  }
+  return session.id.startsWith('netherlink-') ? 'phone' : 'pc';
+}
+
+function getPlatformIconClass(platform: RuntimeSessionPlatform): string {
+  if (platform === 'emulator') {
+    return 'codicon-vm';
+  }
+  if (platform === 'phone') {
+    return 'codicon-device-mobile';
+  }
+  return 'codicon-device-desktop';
+}
 
 function readInitialCustomHeight(): number | null {
   try {
@@ -38,15 +76,14 @@ function readInitialCustomHeight(): number | null {
   return null;
 }
 
-export const InlineLogPanel: React.FC<Props> = ({
+const InlineLogPanelComponent: React.FC<Props> = ({
   t,
   sessions,
+  initialLogsSnapshot = null,
   activeSessionId,
-  logsBySession,
   autoExpandSignal,
   hideSystemLogs,
   logFilterEnabled,
-  isViewportTabMode,
   onToggleHideSystemLogs,
   onToggleLogFilter,
   onSelectSession,
@@ -55,12 +92,108 @@ export const InlineLogPanel: React.FC<Props> = ({
   const [customHeight, setCustomHeight] = useState<number | null>(readInitialCustomHeight);
   const [searchQuery, setSearchQuery] = useState('');
   const [errorsOnly, setErrorsOnly] = useState(false);
-  const [autoScroll, setAutoScroll] = usePersistedBoolean('inlineLog.autoScroll', true);
+  // 自动滚动到底部默认始终开启，无日志或新启动时保持常亮
+  const [autoScroll, setAutoScroll] = useState<boolean>(true);
   const [copied, setCopied] = useState(false);
   const [autoFillHeight, setAutoFillHeight] = useState<number | null>(null);
+  const [logVersion, setLogVersion] = useState(0);
+
+  const logsStoreRef = useRef<Record<string, InlineLogLine[]>>({});
+  const rafFlushRef = useRef<number | null>(null);
+  const expandedRef = useRef(expanded);
+  expandedRef.current = expanded;
+
   const boxRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const lastSignalRef = useRef(0);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+
+  const scheduleLogRender = useCallback(() => {
+    if (!expandedRef.current) {
+      return;
+    }
+    if (rafFlushRef.current !== null) {
+      return;
+    }
+    rafFlushRef.current = window.requestAnimationFrame(() => {
+      rafFlushRef.current = null;
+      setLogVersion((v) => v + 1);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (initialLogsSnapshot?.logs) {
+      logsStoreRef.current = { ...initialLogsSnapshot.logs };
+      scheduleLogRender();
+    }
+  }, [initialLogsSnapshot, scheduleLogRender]);
+
+  useEffect(() => {
+    return () => {
+      resizeCleanupRef.current?.();
+    };
+  }, []);
+
+  const activeSession = useMemo(
+    () => sessions.find((s) => s.id === activeSessionId) ?? sessions[sessions.length - 1] ?? null,
+    [sessions, activeSessionId],
+  );
+  const activeSessionIdRef = useRef<string | null>(activeSession?.id ?? null);
+  activeSessionIdRef.current = activeSession?.id ?? null;
+
+  // 独立在运行日志组件内部消费高频日志消息，彻底隔离顶层配置面板重渲染
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      const msg = event.data;
+      if (!msg || typeof msg.type !== 'string') {
+        return;
+      }
+      if (msg.type === 'runtimeSessions') {
+        if (msg.initialLogs && typeof msg.initialLogs === 'object') {
+          logsStoreRef.current = { ...(msg.initialLogs as Record<string, InlineLogLine[]>) };
+          scheduleLogRender();
+        }
+        return;
+      }
+      if (msg.type === 'runtimeLogAppend') {
+        const sid = msg.sessionId;
+        const appended: InlineLogLine[] = Array.isArray(msg.lines) ? msg.lines : [];
+        if (typeof sid === 'string' && appended.length > 0) {
+          const existing = logsStoreRef.current[sid] ?? [];
+          logsStoreRef.current[sid] = trimFrontendLogBuffer(existing.concat(appended), 5000);
+          if (sid === activeSessionIdRef.current) {
+            scheduleLogRender();
+          }
+        }
+        return;
+      }
+      if (msg.type === 'runtimeLogCleared') {
+        const sid = msg.sessionId;
+        if (typeof sid === 'string') {
+          delete logsStoreRef.current[sid];
+          if (sid === activeSessionIdRef.current) {
+            scheduleLogRender();
+          }
+        }
+      }
+    };
+
+    window.addEventListener('message', onMessage);
+    return () => {
+      window.removeEventListener('message', onMessage);
+      if (rafFlushRef.current !== null) {
+        window.cancelAnimationFrame(rafFlushRef.current);
+        rafFlushRef.current = null;
+      }
+    };
+  }, [scheduleLogRender]);
+
+  // 展开面板或切换会话时立即同步最新缓存日志
+  useEffect(() => {
+    if (expanded) {
+      setLogVersion((v) => v + 1);
+    }
+  }, [expanded, activeSession?.id]);
 
   const recomputeAutoFillHeight = useCallback(() => {
     const boxEl = boxRef.current;
@@ -101,19 +234,24 @@ export const InlineLogPanel: React.FC<Props> = ({
     }
   }, [autoExpandSignal, setExpanded]);
 
-  const activeSession = useMemo(
-    () => sessions.find((s) => s.id === activeSessionId) ?? sessions[sessions.length - 1] ?? null,
-    [sessions, activeSessionId],
-  );
+  const activePlatform: RuntimeSessionPlatform = activeSession
+    ? resolveSessionPlatform(activeSession)
+    : 'pc';
+  const isRunningSession = activeSession?.state === 'running';
+  const isCurrentDocked = Boolean(isRunningSession && activeSession?.docked);
 
-  const isCrossPlatformSession = Boolean(activeSession?.id.startsWith('netherlink-'));
-  const crossPlatformDeviceId = isCrossPlatformSession
-    ? activeSession!.id.slice('netherlink-'.length)
-    : undefined;
-
-  const rawLines = activeSession ? logsBySession[activeSession.id] ?? [] : [];
+  const rawLines = useMemo(() => {
+    void logVersion;
+    if (!expanded || !activeSession) {
+      return [];
+    }
+    return logsStoreRef.current[activeSession.id] ?? [];
+  }, [expanded, activeSession, logVersion]);
 
   const filteredLines = useMemo(() => {
+    if (!expanded || rawLines.length === 0) {
+      return rawLines;
+    }
     const needle = searchQuery.trim().toLowerCase();
     if (!needle && !errorsOnly && !hideSystemLogs && !logFilterEnabled) {
       return rawLines;
@@ -133,7 +271,7 @@ export const InlineLogPanel: React.FC<Props> = ({
       }
       return true;
     });
-  }, [rawLines, searchQuery, errorsOnly, hideSystemLogs, logFilterEnabled]);
+  }, [expanded, rawLines, searchQuery, errorsOnly, hideSystemLogs, logFilterEnabled]);
 
   useEffect(() => {
     if (!expanded || !autoScroll) {
@@ -146,8 +284,11 @@ export const InlineLogPanel: React.FC<Props> = ({
   }, [filteredLines, expanded, autoScroll]);
 
   const handleScroll = () => {
+    if (filteredLines.length === 0) {
+      return;
+    }
     const el = viewportRef.current;
-    if (!el || el.scrollHeight <= el.clientHeight + 2) {
+    if (!el || el.scrollHeight <= el.clientHeight + 6) {
       return;
     }
     const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 24;
@@ -171,6 +312,9 @@ export const InlineLogPanel: React.FC<Props> = ({
     if (!activeSession) {
       return;
     }
+    if (filteredLines.length > 0 && !autoScroll) {
+      setAutoScroll(true);
+    }
     vscode.postMessage({
       type: 'clearRuntimeLogs',
       sessionId: activeSession.id,
@@ -180,6 +324,7 @@ export const InlineLogPanel: React.FC<Props> = ({
 
   const handleResizeStart = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
+    resizeCleanupRef.current?.();
     const startY = e.clientY;
     const startH = viewportRef.current?.getBoundingClientRect().height ?? 420;
 
@@ -196,10 +341,18 @@ export const InlineLogPanel: React.FC<Props> = ({
     const onUp = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      window.removeEventListener('blur', onUp);
+      if (resizeCleanupRef.current === onUp) {
+        resizeCleanupRef.current = null;
+      }
     };
 
+    resizeCleanupRef.current = onUp;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+    window.addEventListener('blur', onUp);
   };
 
   const handleResetFillHeight = () => {
@@ -210,6 +363,13 @@ export const InlineLogPanel: React.FC<Props> = ({
       // ignore
     }
   };
+
+  const popOutTooltip =
+    activePlatform === 'emulator'
+      ? t.runtimeLogsPopOutEmulatorViewport
+      : activePlatform === 'phone'
+        ? t.runtimeLogsPopOutPhoneViewport
+        : t.runtimeLogsPopOutViewport;
 
   return (
     <div className={`section inline-log-section ${expanded ? '' : 'collapsed'}`}>
@@ -237,7 +397,7 @@ export const InlineLogPanel: React.FC<Props> = ({
         {sessions.length > 0 && (
           <div className="inline-log-session-tabs" role="tablist">
             {sessions.map((s) => {
-              const isMobile = s.id.startsWith('netherlink-');
+              const sPlatform = resolveSessionPlatform(s);
               return (
                 <div
                   key={s.id}
@@ -253,11 +413,19 @@ export const InlineLogPanel: React.FC<Props> = ({
                     }
                   }}
                 >
-                  <span
-                    className={`codicon ${
-                      isMobile ? 'codicon-device-mobile' : 'codicon-device-desktop'
-                    } inline-log-platform-icon ${s.state === 'running' ? 'running' : 'exited'}`}
-                  />
+                  {sPlatform === 'emulator' ? (
+                    <EmulatorMobileIcon
+                      className={`inline-log-platform-icon ${
+                        s.state === 'running' ? 'running' : 'exited'
+                      }`}
+                    />
+                  ) : (
+                    <span
+                      className={`codicon ${getPlatformIconClass(sPlatform)} inline-log-platform-icon ${
+                        s.state === 'running' ? 'running' : 'exited'
+                      }`}
+                    />
+                  )}
                   <span className="inline-log-tab-label">{s.label}</span>
                   <button
                     type="button"
@@ -279,7 +447,9 @@ export const InlineLogPanel: React.FC<Props> = ({
                       }
                     }}
                   >
-                    <span className="codicon codicon-close"></span>
+                    <span
+                      className={`codicon ${s.state === 'running' ? 'codicon-close' : 'codicon-trash'}`}
+                    ></span>
                   </button>
                 </div>
               );
@@ -319,9 +489,45 @@ export const InlineLogPanel: React.FC<Props> = ({
                   viewportRef.current.scrollTop = viewportRef.current.scrollHeight;
                 }
               }}
-              title={t.runtimeLogsAutoScroll}
+              title={autoScroll ? t.runtimeLogsAutoScrollEnabled : t.runtimeLogsAutoScrollDisabled}
+              aria-pressed={autoScroll}
             >
-              <span className="codicon codicon-arrow-down"></span>
+              {autoScroll ? (
+                <svg
+                  width="15"
+                  height="15"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <path
+                    d="M6.2 2H9.8V6.6H12.7L8 11.5L3.3 6.6H6.2V2Z"
+                    fill="currentColor"
+                  />
+                  <rect x="3" y="13" width="10" height="1.6" rx="0.7" fill="currentColor" />
+                </svg>
+              ) : (
+                <svg
+                  width="15"
+                  height="15"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <path
+                    d="M6.35 2.35H9.65V6.75H12.3L8 11.2L3.7 6.75H6.35V2.35Z"
+                    stroke="currentColor"
+                    strokeWidth="1.15"
+                    strokeLinejoin="round"
+                  />
+                  <path
+                    d="M3.3 13.75H12.7"
+                    stroke="currentColor"
+                    strokeWidth="1.2"
+                    strokeLinecap="round"
+                  />
+                </svg>
+              )}
             </button>
 
             <button
@@ -456,81 +662,35 @@ export const InlineLogPanel: React.FC<Props> = ({
               <span className="codicon codicon-clear-all"></span>
             </button>
 
-            {isCrossPlatformSession ? (
+            {isCurrentDocked ? (
               <button
                 type="button"
                 className="btn-icon inline-log-tool-btn is-blue"
-                disabled={activeSession?.state !== 'running'}
-                onClick={() =>
-                  vscode.postMessage({
-                    type: 'netherlinkAction',
-                    action: 'manualCapture',
-                    deviceId: crossPlatformDeviceId,
-                  })
-                }
-                title={t.netherlinkRefreshNowBtn}
+                onClick={() => {
+                  if (activeSession) {
+                    vscode.postMessage({
+                      type: 'popOutGameSession',
+                      sessionId: activeSession.id,
+                    });
+                  }
+                }}
+                title={popOutTooltip}
               >
-                <svg
-                  width="15"
-                  height="15"
-                  viewBox="0 0 16 16"
-                  fill="none"
-                  aria-hidden="true"
-                >
-                  <rect
-                    x="1.5"
-                    y="2.5"
-                    width="13"
-                    height="11"
-                    rx="1.6"
-                    stroke="currentColor"
-                    strokeWidth="1.25"
-                  />
-                  <path
-                    d="M10.4 7.3A2.5 2.5 0 0 0 5.9 6.5M5.6 8.7a2.5 2.5 0 0 0 4.5.8"
-                    stroke="currentColor"
-                    strokeWidth="1.2"
-                    strokeLinecap="round"
-                  />
-                  <path
-                    d="M10.6 5.4v2h-2M5.4 10.6v-2h2"
-                    stroke="currentColor"
-                    strokeWidth="1.2"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  />
-                </svg>
+                <span className="codicon codicon-link-external"></span>
               </button>
-            ) : isViewportTabMode ? (
-              <>
-                <button
-                  type="button"
-                  className="btn-icon inline-log-tool-btn is-blue"
-                  onClick={() => vscode.postMessage({ type: 'popOutAllGameViewports' })}
-                  title={t.runtimeLogsPopOutViewport}
-                >
-                  <span className="codicon codicon-link-external"></span>
-                </button>
-
-                <button
-                  type="button"
-                  className="btn-icon inline-log-tool-btn is-blue"
-                  onClick={() => vscode.postMessage({ type: 'calibrateGameViewport' })}
-                  title={t.runtimeLogsCalibrateViewport}
-                >
-                  <span className="codicon codicon-target"></span>
-                </button>
-              </>
             ) : (
               <button
                 type="button"
                 className="btn-icon inline-log-tool-btn is-blue"
-                onClick={() =>
-                  vscode.postMessage({
-                    type: 'dockAllGameViewports',
-                    sessionId: activeSession?.id,
-                  })
-                }
+                disabled={!isRunningSession}
+                onClick={() => {
+                  if (activeSession && isRunningSession) {
+                    vscode.postMessage({
+                      type: 'dockGameSession',
+                      sessionId: activeSession.id,
+                    });
+                  }
+                }}
                 title={t.runtimeLogsOpenViewport}
               >
                 <span className="codicon codicon-window"></span>
@@ -540,7 +700,7 @@ export const InlineLogPanel: React.FC<Props> = ({
             <button
               type="button"
               className="btn-icon inline-log-tool-btn is-blue"
-              disabled={!activeSession || activeSession.state !== 'running'}
+              disabled={!activeSession || !isRunningSession}
               onClick={() => {
                 if (activeSession) {
                   vscode.postMessage({
@@ -572,8 +732,14 @@ export const InlineLogPanel: React.FC<Props> = ({
           >
             {filteredLines.length === 0 ? (
               <div className="inline-log-empty">
-                {(hideSystemLogs || logFilterEnabled) && rawLines.length > 0 && !errorsOnly && !searchQuery.trim()
-                  ? t.runtimeLogsHiddenSystemHint
+                {rawLines.length > 0
+                  ? searchQuery.trim()
+                    ? t.runtimeLogsFilteredBySearch.replace('{count}', String(rawLines.length))
+                    : errorsOnly
+                      ? t.runtimeLogsFilteredByErrorsOnly.replace('{count}', String(rawLines.length))
+                      : (hideSystemLogs || logFilterEnabled)
+                        ? t.runtimeLogsHiddenSystemHint.replace('{count}', String(rawLines.length))
+                        : t.runtimeLogsEmpty
                   : t.runtimeLogsEmpty}
               </div>
             ) : (
@@ -598,3 +764,5 @@ export const InlineLogPanel: React.FC<Props> = ({
     </div>
   );
 };
+
+export const InlineLogPanel = memo(InlineLogPanelComponent);

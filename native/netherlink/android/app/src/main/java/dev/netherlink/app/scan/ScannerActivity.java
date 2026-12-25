@@ -3,7 +3,6 @@ package dev.netherlink.app.scan;
 import android.Manifest;
 import android.animation.ValueAnimator;
 import android.annotation.SuppressLint;
-import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -56,13 +55,11 @@ import dev.netherlink.app.ui.Palette;
 import dev.netherlink.app.ui.Ui;
 
 /**
- * 扫描 PC 配对窗口中的二维码。返回 RESULT_OK + EXTRA_RESULT（配对 URI）；用户选择输入配对码时返回 RESULT_MANUAL。
- * 相机用平台的 Camera2，解码器见 QrDecoderLoader（不引入 AndroidX，不把 zxing 放进主 dex）。
+ * 配对二维码扫描器：现代扁平取景框与低延迟识别。
  */
 public final class ScannerActivity extends dev.netherlink.app.NlActivity {
     public static final String EXTRA_RESULT = "pairing_uri";
     public static final int RESULT_MANUAL = RESULT_FIRST_USER + 1;
-    /** 仅 debug：解码指定图片文件代替相机（模拟器上验证解码与 URI 处理）。 */
     public static final String EXTRA_DEBUG_IMAGE = "debug_image";
 
     private static final int REQUEST_CAMERA = 1;
@@ -97,7 +94,7 @@ public final class ScannerActivity extends dev.netherlink.app.NlActivity {
         Window window = getWindow();
         window.setStatusBarColor(Color.BLACK);
         window.setNavigationBarColor(Color.BLACK);
-        window.getDecorView().setSystemUiVisibility(0); // 黑底上使用浅色状态栏图标
+        window.getDecorView().setSystemUiVisibility(0);
         setContentView(buildLayout());
         try {
             decoder = QrDecoderLoader.create(this);
@@ -146,8 +143,6 @@ public final class ScannerActivity extends dev.netherlink.app.NlActivity {
         }
     }
 
-    // ---- 布局 ----------------------------------------------------------------
-
     private View buildLayout() {
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
@@ -157,79 +152,67 @@ public final class ScannerActivity extends dev.netherlink.app.NlActivity {
         viewfinder = new Viewfinder(this, ui);
         root.addView(viewfinder, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // 顶栏
+        // 相机顶栏
         LinearLayout bar = ui.row();
-        bar.setPadding(ui.dp(4), ui.dp(36), ui.dp(16), 0);
-        FrameLayout close = ui.iconButton(R.drawable.ic_close, "关闭", v -> finish());
-        ((android.widget.ImageView) close.getChildAt(0)).setImageTintList(android.content.res.ColorStateList.valueOf(Color.WHITE));
+        bar.setPadding(ui.dp(14), ui.dp(34), ui.dp(16), 0);
+        FrameLayout close = ui.iconButton(R.drawable.ic_close, "关闭", true, v -> finish());
         bar.addView(close);
         TextView title = ui.text("扫码连接电脑", 18, Color.WHITE, true);
-        bar.addView(title, ui.start(Ui.wrap(), 4));
+        bar.addView(title, ui.start(Ui.wrap(), 12));
         root.addView(bar, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP));
 
-        // 底部：提示与操作
+        // 底部控制面板
         LinearLayout bottom = ui.column();
         bottom.setGravity(Gravity.CENTER_HORIZONTAL);
-        bottom.setPadding(ui.dp(24), 0, ui.dp(24), ui.dp(48));
-        hint = ui.text("对准电脑上配对窗口里的二维码", 15, 0xE6FFFFFF, false);
+        bottom.setPadding(ui.dp(20), 0, ui.dp(20), ui.dp(42));
+        hint = ui.text("对准 VS Code 侧边栏中的配对二维码", 14.5f, 0xF2FFFFFF, true);
         hint.setGravity(Gravity.CENTER);
         bottom.addView(hint, Ui.fill());
         LinearLayout actions = ui.row();
         actions.setGravity(Gravity.CENTER);
-        torchButton = chip(R.drawable.ic_flash, "手电筒", v -> toggleTorch());
+        torchButton = oreCameraBtn(R.drawable.ic_flash, "手电筒", v -> toggleTorch());
         actions.addView(torchButton);
-        TextView manual = chip(R.drawable.ic_keyboard, "输入配对码", v -> {
+        TextView manual = oreCameraBtn(R.drawable.ic_keyboard, "输入配对码", v -> {
             setResult(RESULT_MANUAL);
             finish();
         });
         actions.addView(manual, ui.start(Ui.wrap(), 12));
-        bottom.addView(actions, ui.top(Ui.wrap(), 24));
+        bottom.addView(actions, ui.top(Ui.wrap(), 20));
         root.addView(bottom, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
 
-        // 没有相机权限时的说明
         permissionPanel = ui.column();
         permissionPanel.setGravity(Gravity.CENTER);
-        permissionPanel.setPadding(ui.dp(32), 0, ui.dp(32), 0);
-        permissionPanel.setBackgroundColor(Color.BLACK);
-        TextView needTitle = ui.text("需要相机权限", 20, Color.WHITE, true);
+        permissionPanel.setPadding(ui.dp(28), 0, ui.dp(28), 0);
+        permissionPanel.setBackgroundColor(ui.palette.background);
+        LinearLayout permCard = ui.card();
+        permCard.setGravity(Gravity.CENTER_HORIZONTAL);
+        TextView needTitle = ui.text("需要相机权限", 19, ui.palette.text, true);
         needTitle.setGravity(Gravity.CENTER);
-        permissionPanel.addView(needTitle, Ui.fill());
-        TextView needBody = ui.text("扫码只用于读取电脑配对窗口里的二维码，不会拍照或保存图像。", 15, 0xB3FFFFFF, false);
+        permCard.addView(needTitle, Ui.fill());
+        TextView needBody = ui.body("扫码仅用于识别电脑 VS Code 配对面板中的二维码，不会拍照或存储任何图像。");
         needBody.setGravity(Gravity.CENTER);
-        needBody.setLineSpacing(0, 1.3f);
-        permissionPanel.addView(needBody, ui.top(Ui.fill(), 12));
-        TextView settings = ui.button("去设置", Ui.ButtonStyle.FILLED, v -> startActivity(
+        permCard.addView(needBody, ui.top(Ui.fill(), 10));
+        TextView settings = ui.button("前往权限设置", Ui.ButtonStyle.FILLED, v -> startActivity(
                 new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName()))));
-        permissionPanel.addView(settings, ui.top(Ui.wrap(), 24));
+        permCard.addView(settings, ui.top(Ui.fill(), 18));
+        permissionPanel.addView(permCard, Ui.fill());
         permissionPanel.setVisibility(View.GONE);
         root.addView(permissionPanel, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         return root;
     }
 
-    /** 半透明深色胶囊按钮（相机画面之上）。 */
-    private TextView chip(int icon, String label, View.OnClickListener onClick) {
-        TextView view = ui.text(label, 14, Color.WHITE, true);
+    private TextView oreCameraBtn(int icon, String label, View.OnClickListener onClick) {
+        TextView view = ui.button(label, Ui.ButtonStyle.TONAL, onClick);
         android.graphics.drawable.Drawable drawable = getDrawable(icon);
         if (drawable != null) {
             drawable = drawable.mutate();
-            drawable.setTint(Color.WHITE);
-            drawable.setBounds(0, 0, ui.dp(18), ui.dp(18));
+            drawable.setTint(ui.palette.btnText);
+            drawable.setBounds(0, 0, ui.dp(17), ui.dp(17));
             view.setCompoundDrawables(drawable, null, null, null);
-            view.setCompoundDrawablePadding(ui.dp(8));
+            view.setCompoundDrawablePadding(ui.dp(7));
         }
-        view.setGravity(Gravity.CENTER);
-        view.setMinHeight(ui.dp(44));
-        view.setPadding(ui.dp(18), 0, ui.dp(20), 0);
-        android.graphics.drawable.GradientDrawable background = ui.rounded(0x59000000, 100);
-        background.setStroke(ui.dp(1), 0x33FFFFFF);
-        view.setBackground(new android.graphics.drawable.RippleDrawable(
-                android.content.res.ColorStateList.valueOf(0x33FFFFFF), background, ui.rounded(0xFFFFFFFF, 100)));
-        view.setClickable(true);
-        view.setOnClickListener(onClick);
         return view;
     }
-
-    // ---- 相机 ----------------------------------------------------------------
 
     @SuppressLint("MissingPermission")
     private void startCamera() {
@@ -259,7 +242,7 @@ public final class ScannerActivity extends dev.netherlink.app.NlActivity {
                 cameraId = manager.getCameraIdList()[0];
             }
             if (cameraId == null) {
-                hint.setText("这部手机没有可用的相机，请输入配对码");
+                hint.setText("当前设备无可用相机，请点击下方输入配对码");
                 return;
             }
             CameraCharacteristics characteristics = manager.getCameraCharacteristics(cameraId);
@@ -291,7 +274,7 @@ public final class ScannerActivity extends dev.netherlink.app.NlActivity {
                 public void onError(CameraDevice device, int error) {
                     device.close();
                     camera = null;
-                    main.post(() -> hint.setText("相机被占用或出错，请稍后重试，或输入配对码"));
+                    main.post(() -> hint.setText("相机被占用或出错，请稍后重试或输入配对码"));
                 }
             }, cameraHandler);
         } catch (CameraAccessException | SecurityException error) {
@@ -347,7 +330,7 @@ public final class ScannerActivity extends dev.netherlink.app.NlActivity {
         try {
             session.setRepeatingRequest(request.build(), null, cameraHandler);
         } catch (CameraAccessException | IllegalStateException ignored) {
-            // 会话已经关闭
+            // 会话已关闭
         }
     }
 
@@ -362,7 +345,6 @@ public final class ScannerActivity extends dev.netherlink.app.NlActivity {
         }
     }
 
-    /** 竖屏下传感器画面旋转 90°：按旋转后的宽高居中裁剪铺满预览区域。 */
     private void applyTransform() {
         if (previewSize == null || preview.getWidth() == 0) {
             return;
@@ -431,17 +413,13 @@ public final class ScannerActivity extends dev.netherlink.app.NlActivity {
         }
     }
 
-    // ---- 结果 ----------------------------------------------------------------
-
     private void onDecoded(String text) {
         if (finished) {
             return;
         }
         PairingUri pairing = PairingUri.parse(text);
-        android.util.Log.i("NetherLink", "scan_decoded valid=" + (pairing != null)
-                + (pairing != null ? " endpoint=" + pairing.displayAddress() : ""));
         if (pairing == null) {
-            hint.setText("这不是 NetherLink 的配对二维码");
+            hint.setText("这不是 MCDevBench 的配对二维码");
             return;
         }
         finished = true;
@@ -451,7 +429,7 @@ public final class ScannerActivity extends dev.netherlink.app.NlActivity {
         main.postDelayed(() -> {
             setResult(RESULT_OK, new Intent().putExtra(EXTRA_RESULT, text));
             finish();
-        }, 350);
+        }, 320);
     }
 
     private void decodeDebugImage(String path) {
@@ -470,12 +448,15 @@ public final class ScannerActivity extends dev.netherlink.app.NlActivity {
         }
     }
 
-    // ---- 取景框 --------------------------------------------------------------
-
-    /** 取景框：四周压暗，圆角方框四角描边，一条扫描线上下移动；识别成功后描边变为成功色。 */
+    /** VS Code 现代扁平配对取景框（细描边 + #0078D4 / #3794FF 蓝色折角瞄准线与扫描光带）。 */
     private static final class Viewfinder extends View {
+        private static final int SCAN_ACCENT = 0xFF3794FF;
+        private static final int SCAN_SUCCESS = 0xFF3FB950;
+        private static final int SCAN_TRANSPARENT = 0x003794FF;
+
         private final Ui ui;
-        private final Paint dim = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint dim = new Paint();
+        private final Paint frameBorder = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint corner = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint line = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path mask = new Path();
@@ -487,11 +468,15 @@ public final class ScannerActivity extends dev.netherlink.app.NlActivity {
         Viewfinder(Context context, Ui ui) {
             super(context);
             this.ui = ui;
-            dim.setColor(0x8C000000);
+            dim.setColor(0x99000000);
+            frameBorder.setStyle(Paint.Style.STROKE);
+            frameBorder.setStrokeWidth(ui.dp(1));
+            frameBorder.setColor(0x33FFFFFF);
+
             corner.setStyle(Paint.Style.STROKE);
-            corner.setStrokeWidth(ui.dp(4));
-            corner.setStrokeCap(Paint.Cap.ROUND);
-            corner.setColor(Color.WHITE);
+            corner.setStrokeWidth(ui.dp(3.5f));
+            corner.setStrokeCap(Paint.Cap.SQUARE);
+            corner.setColor(SCAN_ACCENT);
         }
 
         void start() {
@@ -499,7 +484,7 @@ public final class ScannerActivity extends dev.netherlink.app.NlActivity {
                 return;
             }
             animator = ValueAnimator.ofFloat(0f, 1f);
-            animator.setDuration(2200);
+            animator.setDuration(2000);
             animator.setRepeatCount(ValueAnimator.INFINITE);
             animator.setRepeatMode(ValueAnimator.RESTART);
             animator.setInterpolator(new LinearInterpolator());
@@ -520,7 +505,7 @@ public final class ScannerActivity extends dev.netherlink.app.NlActivity {
         void success() {
             succeeded = true;
             stop();
-            corner.setColor(ui.palette.dark ? 0xFF7DD3A0 : 0xFF34C27A);
+            corner.setColor(SCAN_SUCCESS);
             invalidate();
         }
 
@@ -528,51 +513,40 @@ public final class ScannerActivity extends dev.netherlink.app.NlActivity {
         protected void onDraw(Canvas canvas) {
             float size = Math.min(getWidth(), getHeight()) * 0.68f;
             float left = (getWidth() - size) / 2f;
-            float top = (getHeight() - size) / 2f - ui.dp(24);
+            float top = (getHeight() - size) / 2f - ui.dp(22);
             frame.set(left, top, left + size, top + size);
-            float radius = ui.dp(24);
 
             mask.reset();
             mask.setFillType(Path.FillType.EVEN_ODD);
             mask.addRect(0, 0, getWidth(), getHeight(), Path.Direction.CW);
-            mask.addRoundRect(frame, radius, radius, Path.Direction.CW);
+            mask.addRect(frame, Path.Direction.CW);
             canvas.drawPath(mask, dim);
 
-            // 四角：圆角弧加两条短边
-            float length = radius + ui.dp(18);
-            float inset = corner.getStrokeWidth() / 2f;
-            RectF arc = new RectF();
-            float d = radius * 2;
-            arc.set(frame.left + inset, frame.top + inset, frame.left + inset + d, frame.top + inset + d);
-            drawCorner(canvas, arc, 180, frame.left + inset, frame.top + inset + radius, frame.left + inset, frame.top + inset + radius + length - radius,
-                    frame.left + inset + radius, frame.top + inset, frame.left + inset + length, frame.top + inset);
-            arc.set(frame.right - inset - d, frame.top + inset, frame.right - inset, frame.top + inset + d);
-            drawCorner(canvas, arc, 270, frame.right - inset - radius, frame.top + inset, frame.right - inset - length, frame.top + inset,
-                    frame.right - inset, frame.top + inset + radius, frame.right - inset, frame.top + inset + length);
-            arc.set(frame.right - inset - d, frame.bottom - inset - d, frame.right - inset, frame.bottom - inset);
-            drawCorner(canvas, arc, 0, frame.right - inset, frame.bottom - inset - radius, frame.right - inset, frame.bottom - inset - length,
-                    frame.right - inset - radius, frame.bottom - inset, frame.right - inset - length, frame.bottom - inset);
-            arc.set(frame.left + inset, frame.bottom - inset - d, frame.left + inset + d, frame.bottom - inset);
-            drawCorner(canvas, arc, 90, frame.left + inset + radius, frame.bottom - inset, frame.left + inset + length, frame.bottom - inset,
-                    frame.left + inset, frame.bottom - inset - radius, frame.left + inset, frame.bottom - inset - length);
+            canvas.drawRect(frame, frameBorder);
+
+            float len = ui.dp(28);
+            // 左上直角
+            canvas.drawLine(frame.left, frame.top, frame.left + len, frame.top, corner);
+            canvas.drawLine(frame.left, frame.top, frame.left, frame.top + len, corner);
+            // 右上直角
+            canvas.drawLine(frame.right - len, frame.top, frame.right, frame.top, corner);
+            canvas.drawLine(frame.right, frame.top, frame.right, frame.top + len, corner);
+            // 右下直角
+            canvas.drawLine(frame.right - len, frame.bottom, frame.right, frame.bottom, corner);
+            canvas.drawLine(frame.right, frame.bottom - len, frame.right, frame.bottom, corner);
+            // 左下直角
+            canvas.drawLine(frame.left, frame.bottom, frame.left + len, frame.bottom, corner);
+            canvas.drawLine(frame.left, frame.bottom - len, frame.left, frame.bottom, corner);
 
             if (!succeeded) {
-                // 扫描线：两端渐隐的亮线
-                float y = frame.top + ui.dp(12) + (frame.height() - ui.dp(24)) * progress;
+                float y = frame.top + ui.dp(10) + (frame.height() - ui.dp(20)) * progress;
                 float alpha = progress < 0.1f ? progress / 0.1f : progress > 0.9f ? (1f - progress) / 0.1f : 1f;
-                int color = Color.argb(Math.round(220 * alpha), 255, 255, 255);
+                int color = Color.argb(Math.round(235 * alpha), 55, 148, 255);
                 line.setShader(new LinearGradient(frame.left, 0, frame.right, 0,
-                        new int[]{0x00FFFFFF, color, 0x00FFFFFF}, null, Shader.TileMode.CLAMP));
-                line.setStrokeWidth(ui.dp(2));
-                canvas.drawLine(frame.left + ui.dp(16), y, frame.right - ui.dp(16), y, line);
+                        new int[]{SCAN_TRANSPARENT, color, SCAN_TRANSPARENT}, null, Shader.TileMode.CLAMP));
+                line.setStrokeWidth(ui.dp(2.5f));
+                canvas.drawLine(frame.left + ui.dp(8), y, frame.right - ui.dp(8), y, line);
             }
-        }
-
-        private void drawCorner(Canvas canvas, RectF arc, float startAngle, float ax, float ay, float bx, float by,
-                                float cx, float cy, float dx, float dy) {
-            canvas.drawArc(arc, startAngle, 90, false, corner);
-            canvas.drawLine(ax, ay, bx, by, corner);
-            canvas.drawLine(cx, cy, dx, dy, corner);
         }
     }
 }

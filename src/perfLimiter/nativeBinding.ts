@@ -1,6 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { dynamicLibraryManager } from '../native/dynamicLibraryManager';
+import { dynamicLibraryManager, invokeKoffiAsync } from '../native/dynamicLibraryManager';
 import {
     PerfLimitApplyResult,
     PerfLimitUpdateInput,
@@ -9,6 +9,31 @@ import {
 } from './types';
 
 export const isPerfLimiterSupported = process.platform === 'win32' && process.arch === 'x64';
+
+interface PerfLimiterLibBindings {
+    readonly scanProcesses: any;
+    readonly setLimit: any;
+    readonly removeLimit: any;
+    readonly shutdown: any;
+}
+
+const perfBindingsCache = new WeakMap<object, PerfLimiterLibBindings>();
+
+function getPerfBindings(library: any): PerfLimiterLibBindings {
+    let cached = perfBindingsCache.get(library);
+    if (!cached) {
+        cached = {
+            scanProcesses: library.func('const char* mcdk_api_perf_scan_processes_json(void)'),
+            setLimit: library.func(
+                'const char* mcdk_api_perf_set_limit_json(unsigned int pid, int cpu_pct, int gpu_pct, long long mem_mb, int io_low)'
+            ),
+            removeLimit: library.func('int mcdk_api_perf_remove_limit(unsigned int pid)'),
+            shutdown: library.func('void mcdk_api_perf_shutdown(void)'),
+        };
+        perfBindingsCache.set(library, cached);
+    }
+    return cached;
+}
 
 function resolveMcdkApiPath(extensionPath: string): string {
     return path.join(extensionPath, 'bin', 'native', 'windows', 'x64', 'mcdk-api.dll');
@@ -39,8 +64,8 @@ export async function scanNativePerfProcesses(extensionPath: string): Promise<Pe
 
     try {
         const rawJson = await dynamicLibraryManager.run(libPath, library => {
-            const fn = library.func('const char* mcdk_api_perf_scan_processes_json(void)');
-            return fn() as string | null;
+            const { scanProcesses } = getPerfBindings(library);
+            return invokeKoffiAsync<string | null>(scanProcesses);
         });
         if (!rawJson) {
             throw new Error('Empty JSON from mcdk_api_perf_scan_processes_json');
@@ -121,10 +146,8 @@ export async function setNativePerfLimit(
 
     try {
         const rawJson = await dynamicLibraryManager.run(libPath, library => {
-            const fn = library.func(
-                'const char* mcdk_api_perf_set_limit_json(unsigned int pid, int cpu_pct, int gpu_pct, long long mem_mb, int io_low)'
-            );
-            return fn(input.pid, cpuArg, gpuArg, memArg, ioArg) as string | null;
+            const { setLimit } = getPerfBindings(library);
+            return invokeKoffiAsync<string | null>(setLimit, input.pid, cpuArg, gpuArg, memArg, ioArg);
         });
         const parsed = rawJson ? JSON.parse(rawJson) : null;
         return {
@@ -158,9 +181,10 @@ export async function removeNativePerfLimit(extensionPath: string, pid: number):
         return false;
     }
     return dynamicLibraryManager
-        .run(libPath, library => {
-            const fn = library.func('int mcdk_api_perf_remove_limit(unsigned int pid)');
-            return fn(pid) === 1;
+        .run(libPath, async library => {
+            const { removeLimit } = getPerfBindings(library);
+            const res = await invokeKoffiAsync<number>(removeLimit, pid);
+            return res === 1;
         })
         .catch(() => false);
 }
@@ -174,9 +198,9 @@ export async function shutdownNativePerfLimiter(extensionPath: string): Promise<
         return;
     }
     await dynamicLibraryManager
-        .run(libPath, library => {
-            const fn = library.func('void mcdk_api_perf_shutdown(void)');
-            fn();
+        .run(libPath, async library => {
+            const { shutdown } = getPerfBindings(library);
+            await invokeKoffiAsync<void>(shutdown);
         })
         .catch(() => undefined);
 }

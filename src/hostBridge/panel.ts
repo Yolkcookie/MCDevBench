@@ -5,11 +5,21 @@ import {
     DebugFunctionService,
     validateSavedFunction
 } from '../debugFunctions';
+import {
+    formatNlkExecOutput,
+    isNlkGamePhaseLive,
+    NetherLinkManager
+} from '../netherlink';
 import { getNonce } from '../utils';
 import { HostBridgeManager } from './manager';
 import { LatestOperationQueue } from './latestOperationQueue';
 import { HostBridgeRpcError } from './server';
-import { DisposableLike } from './types';
+import {
+    DisposableLike,
+    GameSessionBridgeLike,
+    HostBridgeSessionSummary,
+    HostBridgeSnapshot
+} from './types';
 import { PythonProfilerController } from './pythonProfilerController';
 import { PythonMemoryProfilerController } from './pythonMemoryProfilerController';
 import { NativeProfilerController } from './nativeProfilerController';
@@ -32,6 +42,16 @@ import {
     UI_DEBUGGER_PAGE_SIZE
 } from './uiDebugger';
 
+const NETHERLINK_SESSION_PREFIX = 'netherlink-';
+
+function extractNetherLinkDeviceId(sessionId: string): string | undefined {
+    if (sessionId.startsWith(NETHERLINK_SESSION_PREFIX)) {
+        const id = sessionId.slice(NETHERLINK_SESSION_PREFIX.length);
+        return id || undefined;
+    }
+    return undefined;
+}
+
 interface UiPickerRuntime {
     connectionGeneration: number;
     timer: NodeJS.Timeout;
@@ -44,6 +64,7 @@ interface UiPickerRuntime {
 export class GameDebuggerPanel implements vscode.Disposable {
     private panel?: vscode.WebviewPanel;
     private bridgeSubscription?: DisposableLike;
+    private netherLinkSubscription?: vscode.Disposable;
     private messageSubscription?: vscode.Disposable;
     private panelDisposeSubscription?: vscode.Disposable;
     private panelViewStateSubscription?: vscode.Disposable;
@@ -58,10 +79,112 @@ export class GameDebuggerPanel implements vscode.Disposable {
     private pendingToolId?: string;
     private releasePromise: Promise<void> = Promise.resolve();
 
+    private readonly sessionBridge: GameSessionBridgeLike = {
+        getSnapshot: () => this.buildCombinedSnapshot(),
+        executeCode: (sessionId, code, isClient = true) => this.executeSessionCode(sessionId, code, isClient, false),
+    };
+
     constructor(
         private readonly extensionUri: vscode.Uri,
-        private readonly hostBridgeManager: HostBridgeManager
+        private readonly hostBridgeManager: HostBridgeManager,
+        private readonly netherLinkManager?: NetherLinkManager
     ) {}
+
+    private buildCombinedSnapshot(pcBase?: HostBridgeSnapshot): HostBridgeSnapshot {
+        const base = pcBase ?? this.hostBridgeManager.getSnapshot();
+        const pcSessions: HostBridgeSessionSummary[] = base.sessions.map(s => ({
+            ...s,
+            platform: 'pc',
+        }));
+        if (!this.netherLinkManager) {
+            return {
+                ...base,
+                sessions: pcSessions,
+            };
+        }
+
+        const nlkSnap = this.netherLinkManager.getSnapshot();
+        const workspacePath = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '';
+        const peSessions: HostBridgeSessionSummary[] = [];
+        for (const dev of nlkSnap.devices) {
+            if (!dev.online || !isNlkGamePhaseLive(dev.game?.phase)) {
+                continue;
+            }
+            const inWorld = dev.game?.phase === 'in_world';
+            const generation = typeof dev.game?.world_epoch === 'number' && dev.game.world_epoch > 0
+                ? dev.game.world_epoch
+                : 1;
+            peSessions.push({
+                id: `${NETHERLINK_SESSION_PREFIX}${dev.id}`,
+                registrationId: `${NETHERLINK_SESSION_PREFIX}${dev.id}`,
+                platform: dev.isRemotePc ? 'remote_pc' : dev.isEmulator ? 'emulator' : 'phone',
+                deviceLabel: dev.name,
+                connected: true,
+                state: inWorld ? 'game_ready' : 'process_started',
+                stateSequence: generation,
+                connectionGeneration: generation,
+                startedAt: typeof dev.game?.started_at === 'number' && dev.game.started_at > 0
+                    ? new Date(dev.game.started_at).toISOString()
+                    : undefined,
+                minecraftPid: typeof dev.game?.pid === 'number' && dev.game.pid > 0 ? dev.game.pid : undefined,
+                projectRoot: workspacePath,
+                worldName: dev.game?.world_name || dev.name,
+                worldFolderName: dev.game?.world_id ?? undefined,
+                gameIpcConnected: inWorld,
+                debugCapabilityEnabled: true,
+                methods: [
+                    {
+                        name: 'game/code/execute',
+                        modes: ['request'],
+                        gameAvailability: 'ready',
+                    },
+                ],
+            });
+        }
+
+        return {
+            status: base.status === 'idle' && peSessions.length > 0 ? 'listening' : base.status,
+            port: base.port,
+            error: base.error,
+            sessions: [...pcSessions, ...peSessions],
+        };
+    }
+
+    private async executeSessionCode(
+        sessionId: string,
+        code: string,
+        isClient: boolean,
+        formatInteractiveOutput: boolean
+    ): Promise<unknown> {
+        const deviceId = extractNetherLinkDeviceId(sessionId);
+        if (!deviceId) {
+            return this.hostBridgeManager.executeCode(sessionId, code, isClient);
+        }
+        if (!this.netherLinkManager) {
+            throw new Error('Cross-platform connector is unavailable');
+        }
+        const execRes = await this.netherLinkManager.executePython(
+            isClient ? 'client' : 'server',
+            code,
+            deviceId
+        );
+        if (!execRes.ok || execRes.exception) {
+            const detail =
+                execRes.exception?.traceback ||
+                (execRes.exception ? `${execRes.exception.type}: ${execRes.exception.message}` : 'Python execution failed');
+            const prefix = execRes.stdout && execRes.stdout.trim() ? `${execRes.stdout.trim()}\n` : '';
+            throw new Error(`${prefix}${detail}`);
+        }
+        if (formatInteractiveOutput) {
+            const hasPrintOut = Boolean(
+                (execRes.stdout && execRes.stdout.trim()) || (execRes.stderr && execRes.stderr.trim())
+            );
+            if (hasPrintOut) {
+                return formatNlkExecOutput(execRes);
+            }
+        }
+        return execRes.value;
+    }
 
     public show(initialToolId?: string): void {
         if (initialToolId) {
@@ -79,7 +202,7 @@ export class GameDebuggerPanel implements vscode.Disposable {
 
         const panel = vscode.window.createWebviewPanel(
             'mcdev-tools.gameDebugger',
-            'MC Dev Tools - 游戏调试',
+            'MCDevBench - 游戏调试',
             vscode.ViewColumn.Active,
             {
                 enableScripts: true,
@@ -89,24 +212,41 @@ export class GameDebuggerPanel implements vscode.Disposable {
             }
         );
         this.panel = panel;
-        this.pythonProfilerController = new PythonProfilerController(this.hostBridgeManager);
-        panel.iconPath = vscode.Uri.joinPath(this.extensionUri, 'images', 'icon.png');
+        this.pythonProfilerController = new PythonProfilerController(this.sessionBridge);
+        panel.iconPath = {
+            light: vscode.Uri.joinPath(this.extensionUri, 'images', 'mcdb-tab-light.svg'),
+            dark: vscode.Uri.joinPath(this.extensionUri, 'images', 'mcdb-tab-dark.svg'),
+        };
         panel.webview.html = this.getHtml(panel.webview);
+        this.netherLinkManager?.setPollingActive('game-debugger', panel.visible);
 
-        this.messageSubscription = panel.webview.onDidReceiveMessage(message => {
-            void this.handleMessage(panel.webview, message);
-        });
-        this.bridgeSubscription = this.hostBridgeManager.onDidChange(snapshot => {
+        const pushCombinedSnapshot = (pcBase?: HostBridgeSnapshot) => {
+            const snapshot = this.buildCombinedSnapshot(pcBase);
             this.reconcileUiPickers(snapshot);
             this.pythonProfilerController?.reconcile(snapshot);
             this.pythonMemoryProfilerController?.reconcile(snapshot);
             this.nativeProfilerController?.reconcile(snapshot);
             void panel.webview.postMessage({ type: 'hostBridgeState', snapshot });
+        };
+
+        this.messageSubscription = panel.webview.onDidReceiveMessage(message => {
+            void this.handleMessage(panel.webview, message);
         });
+        this.bridgeSubscription = this.hostBridgeManager.onDidChange(pcSnapshot => {
+            pushCombinedSnapshot(pcSnapshot);
+        });
+        if (this.netherLinkManager) {
+            this.netherLinkSubscription = this.netherLinkManager.onDidChangeState(() => {
+                pushCombinedSnapshot();
+            });
+        }
         this.panelDisposeSubscription = panel.onDidDispose(() => this.releasePanel());
         this.panelViewStateSubscription = panel.onDidChangeViewState(event => {
-            this.nativeProfilerController?.setPanelVisible(event.webviewPanel.visible);
-            this.perfLimiterController?.setPanelVisible(event.webviewPanel.visible);
+            const visible = event.webviewPanel.visible;
+            this.netherLinkManager?.setPollingActive('game-debugger', visible);
+            this.nativeProfilerController?.setPanelVisible(visible);
+            this.perfLimiterController?.setPanelVisible(visible);
+            void panel.webview.postMessage({ type: 'debuggerPanelVisibility', visible });
         });
     }
 
@@ -125,6 +265,7 @@ export class GameDebuggerPanel implements vscode.Disposable {
     }
 
     private releasePanel(): Promise<void> {
+        this.netherLinkManager?.setPollingActive('game-debugger', false);
         const pickerCleanup = this.disposeUiPickersAsync();
         const pythonProfilerController = this.pythonProfilerController;
         const pythonMemoryProfilerController = this.pythonMemoryProfilerController;
@@ -139,6 +280,8 @@ export class GameDebuggerPanel implements vscode.Disposable {
         this.messageSubscription = undefined;
         this.bridgeSubscription?.dispose();
         this.bridgeSubscription = undefined;
+        this.netherLinkSubscription?.dispose();
+        this.netherLinkSubscription = undefined;
         this.panelDisposeSubscription?.dispose();
         this.panelDisposeSubscription = undefined;
         this.panelViewStateSubscription?.dispose();
@@ -170,7 +313,10 @@ export class GameDebuggerPanel implements vscode.Disposable {
             return;
         }
         if (message?.type === 'hostBridgeRefresh') {
-            await this.hostBridgeManager.refreshSessions();
+            await Promise.all([
+                this.hostBridgeManager.refreshSessions(),
+                this.netherLinkManager?.refreshStatus(false).catch(() => undefined),
+            ]);
             await this.postState(webview);
             return;
         }
@@ -188,7 +334,7 @@ export class GameDebuggerPanel implements vscode.Disposable {
         }
         if (typeof message?.type === 'string' && message.type.startsWith('pythonMemoryProfiler')) {
             const controller = this.pythonMemoryProfilerController ??= new PythonMemoryProfilerController(
-                this.hostBridgeManager
+                this.sessionBridge
             );
             await controller.handleMessage(webview, message);
             return;
@@ -227,7 +373,7 @@ export class GameDebuggerPanel implements vscode.Disposable {
         }
 
         try {
-            const result = await this.hostBridgeManager.executeCode(sessionId, code, isClient);
+            const result = await this.executeSessionCode(sessionId, code, isClient, true);
             await webview.postMessage({
                 type: 'hostBridgeExecutionResult',
                 requestId,
@@ -263,7 +409,7 @@ export class GameDebuggerPanel implements vscode.Disposable {
             return;
         }
 
-        const session = this.hostBridgeManager.getSnapshot().sessions.find(item => item.id === sessionId);
+        const session = this.sessionBridge.getSnapshot().sessions.find(item => item.id === sessionId);
         if (!session || session.connectionGeneration !== connectionGeneration) {
             await this.postUiDebuggerError(
                 webview, requestId, message.type, sessionId, connectionGeneration,
@@ -275,7 +421,7 @@ export class GameDebuggerPanel implements vscode.Disposable {
         try {
             switch (message.type) {
                 case 'uiDebuggerScreens': {
-                    const result = await this.hostBridgeManager.executeCode(
+                    const result = await this.sessionBridge.executeCode(
                         sessionId, buildUiDebuggerScreensCode(), true
                     );
                     await webview.postMessage({
@@ -294,7 +440,7 @@ export class GameDebuggerPanel implements vscode.Disposable {
                     const code = buildUiDebuggerChildrenCode(
                         screen, parentPath, offset, UI_DEBUGGER_PAGE_SIZE
                     );
-                    const result = await this.hostBridgeManager.executeCode(sessionId, code, true);
+                    const result = await this.sessionBridge.executeCode(sessionId, code, true);
                     await webview.postMessage({
                         type: 'uiDebuggerChildrenResult', requestId, sessionId, connectionGeneration,
                         screen, parentPath,
@@ -308,7 +454,7 @@ export class GameDebuggerPanel implements vscode.Disposable {
                     if (!screen || !nodePath) {
                         throw new Error('Invalid UI node path');
                     }
-                    const result = await this.hostBridgeManager.executeCode(
+                    const result = await this.sessionBridge.executeCode(
                         sessionId, buildUiDebuggerNodeCode(screen, nodePath), true
                     );
                     await webview.postMessage({
@@ -323,7 +469,7 @@ export class GameDebuggerPanel implements vscode.Disposable {
                     if (!screen || !nodePath || typeof message.visible !== 'boolean') {
                         throw new Error('Invalid UI visibility update');
                     }
-                    const result = await this.hostBridgeManager.executeCode(
+                    const result = await this.sessionBridge.executeCode(
                         sessionId,
                         buildUiDebuggerVisibilityCode(screen, nodePath, message.visible),
                         true
@@ -348,7 +494,7 @@ export class GameDebuggerPanel implements vscode.Disposable {
                     let value: unknown;
                     await this.uiPropertyQueue.runLatest(queueKey, async () => {
                         this.assertUiDebuggerSession(sessionId, connectionGeneration);
-                        value = await this.hostBridgeManager.executeCode(sessionId, code, true);
+                        value = await this.sessionBridge.executeCode(sessionId, code, true);
                     });
                     await webview.postMessage({
                         type: 'uiDebuggerPropertyResult', requestId, sessionId, connectionGeneration,
@@ -360,12 +506,15 @@ export class GameDebuggerPanel implements vscode.Disposable {
                     const mode = message.mode === 'select' || message.mode === 'layout'
                         ? message.mode
                         : 'off';
+                    if (mode !== 'off' && extractNetherLinkDeviceId(sessionId)) {
+                        throw new Error('The native UI overlay picker is only supported on Windows PC sessions');
+                    }
                     this.uiPickerQueue.invalidateLatest(sessionId);
                     await this.uiPickerQueue.run(sessionId, async () => {
                         try {
                             this.assertUiDebuggerSession(sessionId, connectionGeneration);
                             if (mode !== 'off') {
-                                const result = await this.hostBridgeManager.executeCode(
+                                const result = await this.sessionBridge.executeCode(
                                     sessionId, buildUiDebuggerPickerEnableCode(mode === 'layout'), true
                                 );
                                 if (result !== true) {
@@ -399,7 +548,7 @@ export class GameDebuggerPanel implements vscode.Disposable {
                         if (picker?.connectionGeneration !== connectionGeneration) {
                             throw new Error('Enable the native UI picker before selecting a node');
                         }
-                        await this.hostBridgeManager.executeCode(
+                        await this.sessionBridge.executeCode(
                             sessionId,
                             buildUiDebuggerPickerSelectCode(screen, nodePath),
                             true
@@ -417,7 +566,7 @@ export class GameDebuggerPanel implements vscode.Disposable {
                     if (!screen || !nodePath) {
                         throw new Error('Invalid UI reveal path');
                     }
-                    const result = await this.hostBridgeManager.executeCode(
+                    const result = await this.sessionBridge.executeCode(
                         sessionId,
                         buildUiDebuggerRevealCode(screen, nodePath),
                         true
@@ -468,7 +617,7 @@ export class GameDebuggerPanel implements vscode.Disposable {
         try {
             picker.polls += 1;
             const includeScreens = picker.polls % 8 === 0;
-            const result = await this.hostBridgeManager.executeCode(
+            const result = await this.sessionBridge.executeCode(
                 sessionId, buildUiDebuggerPickerPollCode(includeScreens), true
             );
             picker.failures = 0;
@@ -531,8 +680,8 @@ export class GameDebuggerPanel implements vscode.Disposable {
             clearInterval(picker.timer);
             this.uiPickers.delete(sessionId);
         }
-        if (cleanupGame) {
-            const cleanup = this.hostBridgeManager.executeCode(
+        if (cleanupGame && !extractNetherLinkDeviceId(sessionId)) {
+            const cleanup = this.sessionBridge.executeCode(
                 sessionId, buildUiDebuggerPickerDisableCode(), true
             );
             if (suppressCleanupError) {
@@ -543,7 +692,7 @@ export class GameDebuggerPanel implements vscode.Disposable {
         }
     }
 
-    private reconcileUiPickers(snapshot: ReturnType<HostBridgeManager['getSnapshot']>): void {
+    private reconcileUiPickers(snapshot: HostBridgeSnapshot): void {
         for (const [sessionId, picker] of this.uiPickers) {
             const session = snapshot.sessions.find(item => item.id === sessionId);
             if (
@@ -554,19 +703,15 @@ export class GameDebuggerPanel implements vscode.Disposable {
                 clearInterval(picker.timer);
                 this.uiPickers.delete(sessionId);
                 this.uiPickerQueue.invalidateLatest(sessionId);
-                if (session?.connected) {
+                if (session?.connected && !extractNetherLinkDeviceId(sessionId)) {
                     void this.uiPickerQueue.run(sessionId, async () => {
-                        await this.hostBridgeManager.executeCode(
+                        await this.sessionBridge.executeCode(
                             sessionId, buildUiDebuggerPickerDisableCode(), true
                         ).catch(() => undefined);
                     });
                 }
             }
         }
-    }
-
-    private disposeUiPickers(): void {
-        void this.disposeUiPickersAsync();
     }
 
     private async disposeUiPickersAsync(): Promise<void> {
@@ -582,17 +727,19 @@ export class GameDebuggerPanel implements vscode.Disposable {
                 clearInterval(picker.timer);
                 this.uiPickers.delete(sessionId);
             }
-            cleanups.push(this.uiPickerQueue.run(sessionId, async () => {
-                await this.hostBridgeManager.executeCode(
-                    sessionId, buildUiDebuggerPickerDisableCode(), true
-                ).catch(() => undefined);
-            }));
+            if (!extractNetherLinkDeviceId(sessionId)) {
+                cleanups.push(this.uiPickerQueue.run(sessionId, async () => {
+                    await this.sessionBridge.executeCode(
+                        sessionId, buildUiDebuggerPickerDisableCode(), true
+                    ).catch(() => undefined);
+                }));
+            }
         }
         await Promise.all(cleanups);
     }
 
     private assertUiDebuggerSession(sessionId: string, connectionGeneration: number): void {
-        const session = this.hostBridgeManager.getSnapshot().sessions.find(item => item.id === sessionId);
+        const session = this.sessionBridge.getSnapshot().sessions.find(item => item.id === sessionId);
         if (
             !session?.connected
             || session.state !== 'game_ready'
@@ -672,10 +819,11 @@ export class GameDebuggerPanel implements vscode.Disposable {
                         ? message.runtimeArguments
                         : {};
                     const code = buildDebugFunctionInvocation(saved, runtimeArguments);
-                    const result = await this.hostBridgeManager.executeCode(
+                    const result = await this.executeSessionCode(
                         sessionId,
                         code,
-                        saved.target === 'client'
+                        saved.target === 'client',
+                        true
                     );
                     await webview.postMessage({
                         type: 'debugFunctionExecutionResult',
@@ -725,7 +873,7 @@ export class GameDebuggerPanel implements vscode.Disposable {
 
     private resolveWorkspacePath(sessionId: string): string | undefined {
         if (sessionId) {
-            const session = this.hostBridgeManager.getSnapshot().sessions.find(item => item.id === sessionId);
+            const session = this.sessionBridge.getSnapshot().sessions.find(item => item.id === sessionId);
             if (session?.projectRoot) {
                 return path.resolve(session.projectRoot);
             }
@@ -765,7 +913,11 @@ export class GameDebuggerPanel implements vscode.Disposable {
     private async postState(webview: vscode.Webview): Promise<void> {
         await webview.postMessage({
             type: 'hostBridgeState',
-            snapshot: this.hostBridgeManager.getSnapshot()
+            snapshot: this.buildCombinedSnapshot()
+        });
+        await webview.postMessage({
+            type: 'debuggerPanelVisibility',
+            visible: this.panel?.visible ?? true
         });
         if (this.pendingToolId) {
             const toolId = this.pendingToolId;
@@ -788,7 +940,7 @@ export class GameDebuggerPanel implements vscode.Disposable {
     <meta charset="utf-8" />
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}'; style-src ${webview.cspSource} 'unsafe-inline'; font-src ${webview.cspSource}; img-src ${webview.cspSource} data:;">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>MC Dev Tools - Game Debugger</title>
+    <title>MCDevBench - Game Debugger</title>
     <link href="${codiconsUri}" rel="stylesheet" />
     <link href="${styleUri}" rel="stylesheet" />
 </head>

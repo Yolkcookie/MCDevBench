@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { I18nText } from '../i18n';
 import { usePersistedBoolean } from '../hooks/usePersistedBoolean';
 import { ColorPicker } from './ColorPicker';
@@ -40,6 +40,63 @@ export const WindowStyle: React.FC<Props> = ({
 }) => {
   const [clusterOpen, setClusterOpen] = usePersistedBoolean('cluster.windowStyle', false);
 
+  const extW = windowStyle?.fixed_size?.[0] != null ? String(windowStyle.fixed_size[0]) : '';
+  const extH = windowStyle?.fixed_size?.[1] != null ? String(windowStyle.fixed_size[1]) : '';
+  const extX = windowStyle?.fixed_position?.[0] != null ? String(windowStyle.fixed_position[0]) : '';
+  const extY = windowStyle?.fixed_position?.[1] != null ? String(windowStyle.fixed_position[1]) : '';
+
+  const [sizeWText, setSizeWText] = useState(extW);
+  const [sizeHText, setSizeHText] = useState(extH);
+  const [posXText, setPosXText] = useState(extX);
+  const [posYText, setPosYText] = useState(extY);
+
+  useEffect(() => {
+    setSizeWText(extW);
+    setSizeHText(extH);
+  }, [extW, extH]);
+
+  useEffect(() => {
+    setPosXText(extX);
+    setPosYText(extY);
+  }, [extX, extY]);
+
+  const commitFixedSize = (wRaw: string, hRaw: string) => {
+    const wt = wRaw.trim();
+    const ht = hRaw.trim();
+    if (wt === '' && ht === '') {
+      onWindowStyleChange('fixed_size', null);
+      return;
+    }
+    const wn = wt === '' ? null : Number(wt);
+    const hn = ht === '' ? null : Number(ht);
+    if ((wn !== null && (!Number.isFinite(wn) || wn <= 0)) || (hn !== null && (!Number.isFinite(hn) || hn <= 0))) {
+      return;
+    }
+    if (wn !== null && hn !== null) {
+      onWindowStyleChange('fixed_size', [Math.trunc(wn), Math.trunc(hn)]);
+    }
+  };
+
+  const commitFixedPosition = (xRaw: string, yRaw: string) => {
+    const xt = xRaw.trim();
+    const yt = yRaw.trim();
+    if (xt === '' && yt === '') {
+      onWindowStyleChange('fixed_position', null);
+      return;
+    }
+    if (xt === '-' || yt === '-' || xt === '+' || yt === '+') {
+      return;
+    }
+    const xn = xt === '' ? null : Number(xt);
+    const yn = yt === '' ? null : Number(yt);
+    if ((xn !== null && !Number.isFinite(xn)) || (yn !== null && !Number.isFinite(yn))) {
+      return;
+    }
+    if (xn !== null && yn !== null) {
+      onWindowStyleChange('fixed_position', [Math.trunc(xn), Math.trunc(yn)]);
+    }
+  };
+
   const configuredCount = [
     Boolean(windowStyle?.fixed_size),
     Boolean(windowStyle?.fixed_position),
@@ -51,17 +108,17 @@ export const WindowStyle: React.FC<Props> = ({
     windowStyle?.hide_taskbar_icon === true,
   ].filter(Boolean).length;
 
-  const opacity = windowStyle?.opacity ?? null;
-  const opacityEnabled = opacity !== null;
-  const opacityValue = opacity ?? 255;
-  const opacityProgress = `${(opacityValue / 255) * 100}%`;
-  const opacityStageColor = opacityValue < 64
-    ? '#89919d'
-    : opacityValue < 128
-      ? '#8296b0'
-      : opacityValue < 192
-        ? '#739bc4'
-        : '#62a3df';
+  const rawOpacity = windowStyle?.opacity ?? null;
+  const opacityEnabled = rawOpacity !== null && rawOpacity !== undefined;
+  // 兼容旧配置中的 0..255 字节值，统一转换为 0..100 百分比区间展示与调节
+  const normalizedOpacity =
+    rawOpacity === null || rawOpacity === undefined
+      ? 100
+      : rawOpacity > 100
+        ? Math.round((Math.min(255, rawOpacity) / 255) * 100)
+        : Math.max(0, Math.min(100, Math.round(rawOpacity)));
+  const opacityValue = opacityEnabled ? normalizedOpacity : 100;
+  const opacityProgress = `${opacityValue}%`;
 
   return (
     <details
@@ -95,57 +152,50 @@ export const WindowStyle: React.FC<Props> = ({
             <input
               type="text"
               id="ws_fixed_size_width"
-              value={windowStyle?.fixed_size?.[0] ?? ''}
+              value={sizeWText}
               onChange={(e) => {
-                const val = e.target.value.trim();
-                const width = val === '' ? null : Number(val);
-                if (val !== '' && (isNaN(width!) || width! < 0)) return;
-                const height = windowStyle?.fixed_size?.[1] ?? null;
-                onWindowStyleChange('fixed_size', width !== null || height !== null ? [width ?? 0, height ?? 0] : null);
+                const val = e.target.value;
+                if (val.trim() !== '' && !/^\d{1,5}$/.test(val.trim())) return;
+                setSizeWText(val);
+                commitFixedSize(val, sizeHText);
+              }}
+              onBlur={() => {
+                if (sizeWText.trim() === '' || sizeHText.trim() === '') {
+                  setSizeWText('');
+                  setSizeHText('');
+                  onWindowStyleChange('fixed_size', null);
+                }
               }}
               placeholder={t.width}
             />
             <input
               type="text"
               id="ws_fixed_size_height"
-              value={windowStyle?.fixed_size?.[1] ?? ''}
+              value={sizeHText}
               onChange={(e) => {
-                const val = e.target.value.trim();
-                const height = val === '' ? null : Number(val);
-                if (val !== '' && (isNaN(height!) || height! < 0)) return;
-                const width = windowStyle?.fixed_size?.[0] ?? null;
-                onWindowStyleChange('fixed_size', width !== null || height !== null ? [width ?? 0, height ?? 0] : null);
+                const val = e.target.value;
+                if (val.trim() !== '' && !/^\d{1,5}$/.test(val.trim())) return;
+                setSizeHText(val);
+                commitFixedSize(sizeWText, val);
+              }}
+              onBlur={() => {
+                if (sizeWText.trim() === '' || sizeHText.trim() === '') {
+                  setSizeWText('');
+                  setSizeHText('');
+                  onWindowStyleChange('fixed_size', null);
+                }
               }}
               placeholder={t.height}
             />
             <span
               className="codicon codicon-close clear-btn"
               title={t.clear}
-              onClick={() => onWindowStyleChange('fixed_size', null)}
+              onClick={() => {
+                setSizeWText('');
+                setSizeHText('');
+                onWindowStyleChange('fixed_size', null);
+              }}
             />
-          </div>
-          <div className="nl-preset-chips">
-            {[
-              { label: t.windowPresetPhone195, size: [1170, 540] },
-              { label: t.windowPresetPhone20, size: [1200, 540] },
-              { label: t.windowPreset720p, size: [1280, 720] },
-              { label: t.windowPreset1080p, size: [1920, 1080] },
-            ].map((preset) => {
-              const active =
-                windowStyle?.fixed_size?.[0] === preset.size[0] &&
-                windowStyle?.fixed_size?.[1] === preset.size[1];
-              return (
-                <button
-                  key={preset.label}
-                  type="button"
-                  className={`nl-preset-chip${active ? ' active' : ''}`}
-                  onClick={() => onWindowStyleChange('fixed_size', preset.size)}
-                  title={`${preset.size[0]} × ${preset.size[1]}`}
-                >
-                  {preset.label}
-                </button>
-              );
-            })}
           </div>
         </div>
 
@@ -155,33 +205,53 @@ export const WindowStyle: React.FC<Props> = ({
             <input
               type="text"
               id="ws_fixed_position_x"
-              value={windowStyle?.fixed_position?.[0] ?? ''}
+              value={posXText}
               onChange={(e) => {
-                const val = e.target.value.trim();
-                const x = val === '' ? null : Number(val);
-                if (val !== '' && isNaN(x!)) return;
-                const y = windowStyle?.fixed_position?.[1] ?? null;
-                onWindowStyleChange('fixed_position', x !== null || y !== null ? [x ?? 0, y ?? 0] : null);
+                const val = e.target.value;
+                if (val.trim() !== '' && val.trim() !== '-' && !/^-?\d{1,6}$/.test(val.trim())) return;
+                setPosXText(val);
+                commitFixedPosition(val, posYText);
+              }}
+              onBlur={() => {
+                const xt = posXText.trim();
+                const yt = posYText.trim();
+                if (!xt || !yt || xt === '-' || yt === '-') {
+                  setPosXText('');
+                  setPosYText('');
+                  onWindowStyleChange('fixed_position', null);
+                }
               }}
               placeholder={t.positionX}
             />
             <input
               type="text"
               id="ws_fixed_position_y"
-              value={windowStyle?.fixed_position?.[1] ?? ''}
+              value={posYText}
               onChange={(e) => {
-                const val = e.target.value.trim();
-                const y = val === '' ? null : Number(val);
-                if (val !== '' && isNaN(y!)) return;
-                const x = windowStyle?.fixed_position?.[0] ?? null;
-                onWindowStyleChange('fixed_position', x !== null || y !== null ? [x ?? 0, y ?? 0] : null);
+                const val = e.target.value;
+                if (val.trim() !== '' && val.trim() !== '-' && !/^-?\d{1,6}$/.test(val.trim())) return;
+                setPosYText(val);
+                commitFixedPosition(posXText, val);
+              }}
+              onBlur={() => {
+                const xt = posXText.trim();
+                const yt = posYText.trim();
+                if (!xt || !yt || xt === '-' || yt === '-') {
+                  setPosXText('');
+                  setPosYText('');
+                  onWindowStyleChange('fixed_position', null);
+                }
               }}
               placeholder={t.positionY}
             />
             <span
               className="codicon codicon-close clear-btn"
               title={t.clear}
-              onClick={() => onWindowStyleChange('fixed_position', null)}
+              onClick={() => {
+                setPosXText('');
+                setPosYText('');
+                onWindowStyleChange('fixed_position', null);
+              }}
             />
           </div>
         </div>
@@ -224,7 +294,7 @@ export const WindowStyle: React.FC<Props> = ({
                 type="checkbox"
                 checked={opacityEnabled}
                 onChange={(e) =>
-                  onWindowStyleChange('opacity', e.target.checked ? 255 : null)
+                  onWindowStyleChange('opacity', e.target.checked ? 100 : null)
                 }
                 aria-label={t.windowOpacity}
               />
@@ -237,31 +307,21 @@ export const WindowStyle: React.FC<Props> = ({
             className={`opacity-slider-row${opacityEnabled ? '' : ' disabled'}`}
             style={{
               '--range-progress': opacityProgress,
-              '--range-color': opacityStageColor,
             } as React.CSSProperties}
           >
-            <div className="opacity-range-control">
+            <div className="opacity-range-simple">
               <input
                 type="range"
                 id="ws_opacity"
                 min="0"
-                max="255"
+                max="100"
                 step="1"
                 value={opacityValue}
                 disabled={!opacityEnabled}
                 onChange={(e) => onWindowStyleChange('opacity', Number(e.target.value))}
               />
-              <div className="opacity-range-visual" aria-hidden="true">
-                <div className="opacity-range-track">
-                  <span className="opacity-range-fill" />
-                  <span className="opacity-range-marker marker-25" />
-                  <span className="opacity-range-marker marker-50" />
-                  <span className="opacity-range-marker marker-75" />
-                </div>
-                <span className="opacity-range-thumb" />
-              </div>
             </div>
-            <output htmlFor="ws_opacity">
+            <output htmlFor="ws_opacity" className="opacity-range-value">
               {opacityEnabled ? opacityValue : t.opacityNotSet}
             </output>
           </div>

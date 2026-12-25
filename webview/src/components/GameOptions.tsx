@@ -1,8 +1,15 @@
-import { useEffect, useRef, type FC } from 'react';
+import { memo, useEffect, useRef, type FC } from 'react';
 import { I18nText } from '../i18n';
 import { usePersistedBoolean } from '../hooks/usePersistedBoolean';
 import { vscode } from '../vscode';
-import { McdevData, McdevDebugKeybindings, ModDir, NetherLinkStateSnapshot } from '../types';
+import {
+  DeviceManagementRevealRequest,
+  McdevData,
+  McdevDebugKeybindings,
+  McpDeploySnapshot,
+  ModDir,
+  NetherLinkStateSnapshot,
+} from '../types';
 import { McpServerConfig } from './McpServerConfig';
 import { WindowStyle } from './WindowStyle';
 import { NumberSelect } from './NumberSelect';
@@ -26,7 +33,8 @@ interface Props {
   debugOptions?: McdevDebugKeybindings;
   modDirs: ModDir[];
   netherLinkSnapshot: NetherLinkStateSnapshot | null;
-  openPairSignal?: number;
+  mcpDeploySnapshot?: McpDeploySnapshot | null;
+  revealRequest?: DeviceManagementRevealRequest | null;
   crossPlatformAutoSync: boolean;
   onCrossPlatformAutoSyncChange: (enabled: boolean) => void;
   onDataChange: (field: string, value: any) => void;
@@ -35,6 +43,8 @@ interface Props {
   activeKeyListener: string | null;
   setActiveKeyListener: (key: string | null) => void;
   onDebugOptionChange: (field: string, value: any) => void;
+  onLaunchGameDebugger?: () => void;
+  onStartBreakpointDebug?: () => void;
   getKeyName: (code?: string) => string;
   markInitialized?: (componentId: string) => void;
 }
@@ -49,13 +59,14 @@ const DEFAULT_VALUES: Partial<McdevData> = {
   auto_hot_reload_particles: true,
 };
 
-export const GameOptions: FC<Props> = ({
+const GameOptionsComponent: FC<Props> = ({
   t,
   data,
   debugOptions: globalDebugOptions,
   modDirs,
   netherLinkSnapshot,
-  openPairSignal = 0,
+  mcpDeploySnapshot = null,
+  revealRequest = null,
   crossPlatformAutoSync,
   onCrossPlatformAutoSyncChange,
   onDataChange,
@@ -64,20 +75,22 @@ export const GameOptions: FC<Props> = ({
   activeKeyListener,
   setActiveKeyListener,
   onDebugOptionChange,
+  onLaunchGameDebugger,
+  onStartBreakpointDebug,
   getKeyName,
   markInitialized,
 }) => {
   const [expanded, setExpanded] = usePersistedBoolean('section.devDebug', false);
   const [gameDebuggerOpen, setGameDebuggerOpen] = usePersistedBoolean('cluster.gameDebugger', false);
   const [hotReloadOpen, setHotReloadOpen] = usePersistedBoolean('cluster.hotReload', false);
-  const lastPairSignalRef = useRef(0);
+  const lastRevealSeqRef = useRef(0);
 
   useEffect(() => {
-    if (openPairSignal > lastPairSignalRef.current) {
-      lastPairSignalRef.current = openPairSignal;
+    if (revealRequest && revealRequest.seq > lastRevealSeqRef.current) {
+      lastRevealSeqRef.current = revealRequest.seq;
       setExpanded(true);
     }
-  }, [openPairSignal, setExpanded]);
+  }, [revealRequest, setExpanded]);
 
   const enabledHotReloadCount = [
     data.auto_hot_reload_mods ?? DEFAULT_VALUES.auto_hot_reload_mods,
@@ -113,7 +126,7 @@ export const GameOptions: FC<Props> = ({
         <div className="keybind-row">
           <div
             className={`keybind-display ${isListening ? 'listening' : ''}`}
-            onClick={() => setActiveKeyListener(key)}
+            onClick={() => setActiveKeyListener(isListening ? null : key)}
           >
             {isListening ? (
               <span className="keybind-listening-text">{t.pressAnyKey}</span>
@@ -121,7 +134,6 @@ export const GameOptions: FC<Props> = ({
               <>
                 <span className="keybind-value-group">
                   <span className="keybind-name">{getKeyName(keyValue)}</span>
-                  <span className="keybind-code">({keyValue})</span>
                 </span>
                 <span
                   className="codicon codicon-close clear-btn"
@@ -220,7 +232,7 @@ export const GameOptions: FC<Props> = ({
             <button
               type="button"
               className="btn-secondary cluster-action-btn"
-              onClick={() => vscode.postMessage({ type: 'launchGameDebugger' })}
+              onClick={() => (onLaunchGameDebugger ? onLaunchGameDebugger() : vscode.postMessage({ type: 'launchGameDebugger' }))}
               title={t.launchGameDebuggerTooltip}
             >
               <span className="codicon codicon-debug-console"></span>
@@ -230,7 +242,7 @@ export const GameOptions: FC<Props> = ({
             <button
               type="button"
               className="btn-secondary cluster-action-btn"
-              onClick={() => vscode.postMessage({ type: 'startDebug' })}
+              onClick={() => (onStartBreakpointDebug ? onStartBreakpointDebug() : vscode.postMessage({ type: 'startDebug' }))}
               title={t.startDebugTooltip}
             >
               <span className="codicon codicon-debug-alt"></span>
@@ -242,7 +254,7 @@ export const GameOptions: FC<Props> = ({
         </div>
       </details>
 
-      <NetherLinkSection t={t} snapshot={netherLinkSnapshot} openPairSignal={openPairSignal} />
+      <NetherLinkSection t={t} snapshot={netherLinkSnapshot} revealRequest={revealRequest} />
 
       <details
         className="settings-cluster"
@@ -403,6 +415,7 @@ export const GameOptions: FC<Props> = ({
       <McpServerConfig
         t={t}
         mcpServerConfig={data.mcp_server_config}
+        mcpDeploySnapshot={mcpDeploySnapshot}
         onMcpServerConfigChange={onMcpServerConfigChange}
         markInitialized={markInitialized}
       />
@@ -417,3 +430,5 @@ export const GameOptions: FC<Props> = ({
     </div>
   );
 };
+
+export const GameOptions = memo(GameOptionsComponent);

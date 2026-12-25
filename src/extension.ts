@@ -2,9 +2,12 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
 import {
-    disposeTrackedMcdkTerminals,
     resolveMcdkLaunchArgs
 } from './utils';
+import {
+    clearMcdkTempCacheAndLogs,
+    formatFreedBytes
+} from './utils/tempCacheCleaner';
 import { prepareWorldGameRulesForLaunch } from './world/levelDatGameRules';
 import { McDevToolsSidebarProvider } from './sidebar';
 import { dynamicLibraryManager } from './native/dynamicLibraryManager';
@@ -19,12 +22,19 @@ import {
 } from './config';
 import { McdkProcessManager } from './runtime';
 import { GameViewportPanel } from './viewport/gameViewportPanel';
-import { NetherLinkManager } from './netherlink';
+import { NetherLinkManager, isNlkGamePhaseLive } from './netherlink';
 import { BuiltinEmulatorManager } from './emulator';
+import { shutdownEmulatorWindowsNative } from './emulator/nativeWindow';
+import { McpDeployManager } from './mcp/mcpDeployManager';
 import { shutdownNativePerfLimiter } from './perfLimiter';
+import {
+    checkAndNotifyLegacyUpgradeOnActivate,
+    openGearMenuQuickPick,
+} from './update/aboutAndSettings';
 import { 
     McDevToolsDebugConfigurationProvider,
     McdbgDebugConfigurationProvider,
+    cleanupAllSessions as cleanupAllMcdbgSessions,
     ptvsd
 } from './debugger';
 
@@ -36,26 +46,29 @@ let mcdkProcessManager: McdkProcessManager | undefined;
 let gameViewportPanel: GameViewportPanel | undefined;
 let netherLinkManager: NetherLinkManager | undefined;
 let builtinEmulatorManager: BuiltinEmulatorManager | undefined;
+let mcpDeployManager: McpDeployManager | undefined;
 let activeSidebarProvider: McDevToolsSidebarProvider | undefined;
+let pcLaunchChain: Promise<void> = Promise.resolve();
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
-    console.log('Minecraft ModPC Debug 插件已激活');
+    console.log('MCDevBench 扩展已激活');
     extensionContext = context;
 
-    // 1. 优先校验 VS Code 用户全局 settings.json 中的 "mcdev-tools" 版本指纹（异常时归档为 mcdev-tools_old）
-    await verifyAndReconcileGlobalSettingsFingerprint(context);
+    // 1. 优先校验 VS Code 用户全局 settings.json 中的 "mcdev-tools" 版本指纹块（自动清理旧版 v0.2.4 数据并升级当前分支指纹键）
+    const globalReconcile = await verifyAndReconcileGlobalSettingsFingerprint(context);
 
     void migrateLegacyGlobalLogFilterRules().catch((err) => {
         console.warn('迁移旧版全局日志过滤规则失败:', err);
     });
 
     mcdevConfigStore = new McdevConfigStore();
-    // 2. 启动时立即校验当前已打开工作区的 .mcdev.json 版本指纹（异常时归档为 .mcdev_old.json）
+    // 2. 启动时立即校验当前已打开工作区的 .mcdev.json 版本指纹块（自动清理旧版 v0.2.4 数据并升级当前分支指纹键）
     for (const folder of vscode.workspace.workspaceFolders ?? []) {
         void mcdevConfigStore.getSnapshot(folder.uri.fsPath).catch(() => undefined);
     }
     mcdkProcessManager = new McdkProcessManager(context.extensionPath);
     builtinEmulatorManager = new BuiltinEmulatorManager(context);
+    mcpDeployManager = new McpDeployManager(context);
     netherLinkManager = new NetherLinkManager(context, mcdkProcessManager);
     netherLinkManager.attachBuiltinEmulator(builtinEmulatorManager);
     gameViewportPanel = new GameViewportPanel(
@@ -70,6 +83,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         mcdevConfigStore,
         mcdkProcessManager,
         builtinEmulatorManager,
+        mcpDeployManager,
         netherLinkManager,
         gameViewportPanel
     );
@@ -82,8 +96,25 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         gameViewportPanel,
         netherLinkManager,
         undefined,
-        builtinEmulatorManager
+        builtinEmulatorManager,
+        mcpDeployManager
     );
+    sidebarProvider.setLaunchCallbacks({
+        onRunPcGame: () => runMcdk(),
+        onLaunchGameDebugger: async () => {
+            const hasConnectedPcSession = (hostBridgeManager?.getSnapshot().sessions ?? []).some(
+                s => s.connected && (s.state === 'game_ready' || s.state === 'process_started' || s.state === 'starting')
+            );
+            const hasLivePeSession = (netherLinkManager?.getSnapshot().devices ?? []).some(
+                d => d.online && isNlkGamePhaseLive(d.game?.phase)
+            );
+            if (!hasConnectedPcSession && !hasLivePeSession) {
+                await runMcdk({ forceHostBridge: true });
+            }
+            gameDebuggerPanel?.show();
+        },
+        onStartBreakpointDebug: () => startDebugSession(),
+    });
     activeSidebarProvider = sidebarProvider;
     const sidebarDisp = vscode.window.registerWebviewViewProvider(
         'mcdev-tools.sidebar',
@@ -99,11 +130,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     // 初始化 ptvsd 持久化存储
     ptvsd.initStorage(context);
 
-    // 只要已打开工作区或用户显式启用插件，即启用快捷键等上下文（无需强制存在 .mcdev.json）
+    // 只要已打开工作区即启用快捷键等上下文
     const updateEnabledContext = (): void => {
         const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
-        const userEnabled = getMcdevSetting<boolean>('enable', false);
-        const pluginEnabled = Boolean(workspaceFolder) || userEnabled;
+        const pluginEnabled = Boolean(workspaceFolder);
         void vscode.commands.executeCommand('setContext', 'mcdev-tools:enabled', pluginEnabled);
         void vscode.commands.executeCommand('setContext', 'mcdev-tools:showSidebar', true);
     };
@@ -128,107 +158,94 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     hostBridgeManager = await HostBridgeManager.create(context, mcdevConfigStore);
     context.subscriptions.push(hostBridgeManager);
     sidebarProvider.setHostBridgeManager(hostBridgeManager);
-    gameDebuggerPanel = new GameDebuggerPanel(context.extensionUri, hostBridgeManager);
+    gameDebuggerPanel = new GameDebuggerPanel(context.extensionUri, hostBridgeManager, netherLinkManager);
     context.subscriptions.push(gameDebuggerPanel);
 
-    // 注册命令
+    // 注册保留的核心命令（顶栏按钮与 Ctrl+F5 快捷键）
     registerCommands(context);
     
-    // 注册调试配置提供者
+    // 注册调试配置提供者（ptvsd 与 mcdbg.exe）
     registerDebugProviders(context);
     
     // 监听调试会话结束事件
     registerDebugSessionListener(context);
+
+    // 检测旧版升级或冲突扩展并提示更新至新版 MCDevBench
+    void checkAndNotifyLegacyUpgradeOnActivate({
+        context,
+        globalReconcile,
+        netherLinkManager,
+        configStore: mcdevConfigStore,
+    });
 }
 
 /**
- * 注册所有命令
+ * 注册必需的核心命令（侧边栏标题栏按钮及 Ctrl+F5 快捷启动）
  */
 function registerCommands(context: vscode.ExtensionContext): void {
-    // 启动调试命令
-    const startDebugCmd = vscode.commands.registerCommand('mcdev-tools.startDebug', async () => {
-        await startDebugSession();
-    });
-
-    // 侧边栏面板回退命令
-    const panelCmd = vscode.commands.registerCommand('mcdev-tools.showSidebarPanel', async () => {
-        await showSidebarPanel(context);
-    });
-
-    // 运行游戏命令 (Ctrl+F5)
     const runCmd = vscode.commands.registerCommand('mcdev-tools.runGame', async () => {
         await runMcdk();
     });
 
-    const openGameDebuggerCmd = vscode.commands.registerCommand('mcdev-tools.openGameDebugger', () => {
-        gameDebuggerPanel?.show();
+    const openPluginSettingsCmd = vscode.commands.registerCommand('mcdev-tools.openPluginSettings', async () => {
+        await openGearMenuQuickPick(context, mcdevConfigStore, netherLinkManager);
     });
 
-    const openPerfLimiterCmd = vscode.commands.registerCommand('mcdev-tools.openPerfLimiter', () => {
-        gameDebuggerPanel?.show('perf-limiter');
-    });
-
-    const launchGameDebuggerCmd = vscode.commands.registerCommand('mcdev-tools.launchGameDebugger', async () => {
-        await runMcdk({ forceHostBridge: true });
-        gameDebuggerPanel?.show();
-    });
-
-    const openGameViewportCmd = vscode.commands.registerCommand('mcdev-tools.openGameViewport', () => {
-        gameViewportPanel?.dockAllAndOpenTab();
-    });
-
-    const stopAllGamesCmd = vscode.commands.registerCommand('mcdev-tools.stopAllGames', async () => {
-        await stopAllGameProcesses();
-    });
-
-    const netherlinkPairCmd = vscode.commands.registerCommand('mcdev-tools.netherlinkPair', async () => {
-        try {
-            await netherLinkManager?.startPairing();
-        } catch (err) {
-            vscode.window.showErrorMessage(`跨端测试配对失败: ${err instanceof Error ? err.message : String(err)}`);
+    const clearTempCacheCmd = vscode.commands.registerCommand('mcdev-tools.clearTempCache', async () => {
+        const isZh = vscode.env.language.toLowerCase().startsWith('zh');
+        const confirmLabel = isZh ? '确认删除' : 'Delete';
+        const picked = await vscode.window.showWarningMessage(
+            isZh ? '确定要清空 MCDB 缓存日志与临时文件吗？' : 'Clear MCDB temporary caches and logs?',
+            {
+                modal: true,
+                detail: isZh
+                    ? '将清除 MCDB 运行产生的临时配置文件、历史会话日志、诊断与性能采样缓存及临时截图（不会影响项目 .mcdev.json、已配对设备与安卓模拟器）。'
+                    : 'This removes temporary runtime configs, session logs, review/profiler caches, and screenshots. Project .mcdev.json, paired devices, and the Android emulator will not be affected.',
+            },
+            confirmLabel
+        );
+        if (picked !== confirmLabel) {
+            return;
         }
-    });
-
-    const netherlinkLaunchCmd = vscode.commands.registerCommand('mcdev-tools.netherlinkLaunch', async () => {
         try {
-            await netherLinkManager?.launchGame();
-        } catch (err) {
-            vscode.window.showErrorMessage(`跨端测试启动失败: ${err instanceof Error ? err.message : String(err)}`);
-        }
-    });
-
-    const netherlinkSyncCmd = vscode.commands.registerCommand('mcdev-tools.netherlinkSync', async () => {
-        try {
-            const summary = await netherLinkManager?.syncMods('auto');
-            if (summary) {
-                vscode.window.showInformationMessage(`跨端测试: ${summary}`);
+            const workspaceRoots = (vscode.workspace.workspaceFolders ?? []).map(f => f.uri.fsPath);
+            const hasRunningPcGames = (mcdkProcessManager?.getSessions() ?? []).some(
+                s => s.state === 'running' && s.platform === 'pc'
+            );
+            const clearedMemoryCount = mcdkProcessManager?.clearAllLogsAndExitedSessions() ?? 0;
+            const stats = await clearMcdkTempCacheAndLogs({
+                workspaceRoots,
+                hasRunningPcGames,
+            });
+            const totalItems = stats.removedFiles + stats.removedDirs;
+            if (totalItems > 0) {
+                vscode.window.showInformationMessage(
+                    isZh
+                        ? `已清空 MCDB 缓存日志与临时文件（清理 ${stats.removedFiles} 个文件，释放 ${formatFreedBytes(stats.freedBytes)}）`
+                        : `Cleared MCDB temp caches and logs (${stats.removedFiles} files, ${formatFreedBytes(stats.freedBytes)} freed)`
+                );
+            } else if (clearedMemoryCount > 0) {
+                vscode.window.showInformationMessage(
+                    isZh ? '已清空运行日志缓存' : 'Cleared runtime log buffer'
+                );
+            } else {
+                vscode.window.showInformationMessage(
+                    isZh ? '当前没有需要清理的 MCDB 临时缓存文件' : 'No MCDB temporary cache files to clean'
+                );
             }
         } catch (err) {
-            vscode.window.showErrorMessage(`跨端测试同步失败: ${err instanceof Error ? err.message : String(err)}`);
-        }
-    });
-
-    const netherlinkApkCmd = vscode.commands.registerCommand('mcdev-tools.netherlinkApk', async () => {
-        try {
-            await netherLinkManager?.installOrExportApk();
-        } catch (err) {
-            vscode.window.showErrorMessage(`APK 操作失败: ${err instanceof Error ? err.message : String(err)}`);
+            vscode.window.showErrorMessage(
+                isZh
+                    ? `清空缓存日志失败: ${err instanceof Error ? err.message : String(err)}`
+                    : `Failed to clear temp caches: ${err instanceof Error ? err.message : String(err)}`
+            );
         }
     });
 
     context.subscriptions.push(
-        startDebugCmd,
-        panelCmd,
         runCmd,
-        openGameDebuggerCmd,
-        openPerfLimiterCmd,
-        launchGameDebuggerCmd,
-        openGameViewportCmd,
-        stopAllGamesCmd,
-        netherlinkPairCmd,
-        netherlinkLaunchCmd,
-        netherlinkSyncCmd,
-        netherlinkApkCmd
+        openPluginSettingsCmd,
+        clearTempCacheCmd
     );
 }
 
@@ -236,7 +253,6 @@ function registerCommands(context: vscode.ExtensionContext): void {
  * 注册调试配置提供者
  */
 function registerDebugProviders(context: vscode.ExtensionContext): void {
-    // ptvsd 模式 provider（推荐）
     if (!hostBridgeManager) {
         throw new Error('Host Bridge manager is not initialized');
     }
@@ -280,18 +296,18 @@ function registerDebugProviders(context: vscode.ExtensionContext): void {
  * 注册调试会话监听器
  */
 function registerDebugSessionListener(context: vscode.ExtensionContext): void {
-    // 监听调试会话结束，清理 ptvsd 会话
     const debugEndDisposable = vscode.debug.onDidTerminateDebugSession((session) => {
-        // ptvsd 会话会在进程退出时自动清理
-        console.log(`调试会话结束: ${session.name}`);
+        const port = session.configuration?.connect?.port;
+        if (typeof port === 'number' && port > 0) {
+            ptvsd.notifyDapDisconnected(port);
+        }
     });
 
     context.subscriptions.push(debugEndDisposable);
 }
 
 /**
- * 启动调试会话（从 GUI 按钮调用）
- * 总是启动新实例，不检查重新附加
+ * 启动断点调试会话（从侧边栏 GUI 按钮调用）
  */
 async function startDebugSession(): Promise<void> {
     const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
@@ -300,7 +316,6 @@ async function startDebugSession(): Promise<void> {
         return;
     }
 
-    // 使用 launchNewInstance 直接启动，不走 provider 的重新附加逻辑
     if (!hostBridgeManager) {
         throw new Error('Host Bridge manager is not initialized');
     }
@@ -312,60 +327,15 @@ async function startDebugSession(): Promise<void> {
 }
 
 /**
- * 一键关闭所有运行中的游戏进程
+ * 运行 mcdk.exe（串行化准备流程，防止快速连点覆写会话与配置）
  */
-async function stopAllGameProcesses(): Promise<void> {
-    mcdkProcessManager?.stopAllRunningSessions();
-    const killedCount = await ptvsd.killAllModpcProcesses();
-    ptvsd.cleanupAllSessions();
-    if (vscode.debug.activeDebugSession) {
-        void vscode.debug.stopDebugging();
-    }
-    disposeTrackedMcdkTerminals();
-
-    await activeSidebarProvider?.refreshRunningGameCount(true);
-    activeSidebarProvider?.scheduleGameCountRefresh();
-
-    if (killedCount > 0) {
-        vscode.window.showInformationMessage(`已关闭 ${killedCount} 个游戏进程`);
-    } else {
-        vscode.window.showInformationMessage('当前没有正在运行的游戏进程');
-    }
+function runMcdk(options?: { forceHostBridge?: boolean }): Promise<void> {
+    const task = pcLaunchChain.then(() => runMcdkInternal(options));
+    pcLaunchChain = task.catch(() => undefined);
+    return task;
 }
 
-/**
- * 显示侧边栏面板（回退方案）
- */
-async function showSidebarPanel(context: vscode.ExtensionContext): Promise<void> {
-    const panel = vscode.window.createWebviewPanel(
-        'mcdevSidebarPanel', 
-        'Minecraft (.mcdev.json)', 
-        vscode.ViewColumn.One, 
-        { enableScripts: true, retainContextWhenHidden: true }
-    );
-    
-    if (!hostBridgeManager) {
-        throw new Error('Host Bridge manager is not initialized');
-    }
-    if (!mcdevConfigStore) {
-        throw new Error('.mcdev.json configuration store is not initialized');
-    }
-    const provider = new McDevToolsSidebarProvider(
-        context.extensionUri,
-        mcdevConfigStore,
-        mcdkProcessManager,
-        gameViewportPanel,
-        netherLinkManager,
-        hostBridgeManager
-    );
-    provider.resolveWebviewPanel(panel);
-    context.subscriptions.push(provider);
-}
-
-/**
- * 运行 mcdk.exe（无断点调试模式，Ctrl+F5；可通过 options.forceHostBridge 自动启用游戏调试桥接）
- */
-async function runMcdk(options?: { forceHostBridge?: boolean }): Promise<void> {
+async function runMcdkInternal(options?: { forceHostBridge?: boolean }): Promise<void> {
     const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
     if (!workspaceFolder) {
         vscode.window.showErrorMessage('请先打开工作区');
@@ -385,10 +355,12 @@ async function runMcdk(options?: { forceHostBridge?: boolean }): Promise<void> {
         return;
     }
 
-    // 检查是否已有前台用户启动的 Minecraft 进程在运行（忽略 AI 后台 --background 自动化测试实例）
-    const mcRunning = await ptvsd.isForegroundModpcRunning();
+    // 同时检查托管中的活跃 PC 会话与系统前台 Minecraft 进程（强制刷新缓存），杜绝首实例尚在创建存档时二次启动撞死在 default 会话锁
+    const hasManagedRunningPc = (mcdkProcessManager?.getSessions() ?? []).some(
+        s => s.state === 'running' && s.platform === 'pc'
+    );
+    const mcRunning = hasManagedRunningPc || (await ptvsd.isForegroundModpcRunning(true));
 
-    // 不设置 ptvsd 环境变量，正常启动（无调试）
     const env: NodeJS.ProcessEnv = { 
         ...process.env,
         MCDEV_IS_PLUGIN_ENV: '1',
@@ -410,7 +382,6 @@ async function runMcdk(options?: { forceHostBridge?: boolean }): Promise<void> {
         }
     }
 
-    // 如果已有 Minecraft 进程，启用子进程模式
     if (mcRunning) {
         console.log('检测到已存在的 Minecraft 进程，启用子进程模式');
         env['MCDEV_IS_SUBPROCESS_MODE'] = '1';
@@ -491,6 +462,7 @@ export async function deactivate(): Promise<void> {
 
     try {
         ptvsd.cleanupAllSessions();
+        cleanupAllMcdbgSessions();
         vscode.commands.executeCommand('setContext', 'mcdev-tools:enabled', false);
         vscode.commands.executeCommand('setContext', 'mcdev-tools:showSidebar', false);
         try {
@@ -509,6 +481,7 @@ export async function deactivate(): Promise<void> {
             console.error('Failed to dispose the game viewport panel', error);
         }
         try {
+            // 重载窗口或停用扩展时保持运行中的 PC/PE 游戏继续运行（内嵌窗口已由 viewport.disposeAsync 恢复为独立窗口）
             procManager?.dispose();
         } catch (error) {
             console.error('Failed to dispose the MCDK process manager', error);
@@ -533,6 +506,11 @@ export async function deactivate(): Promise<void> {
             await shutdownNativePerfLimiter(extensionContext.extensionPath);
         } catch (error) {
             console.error('Failed to shut down native perf limiter', error);
+        }
+        try {
+            await shutdownEmulatorWindowsNative(extensionContext.extensionPath);
+        } catch (error) {
+            console.error('Failed to shut down native emulator window overlay', error);
         }
         try {
             await shutdownAllNativeProfilerCaptures(extensionContext.extensionPath);

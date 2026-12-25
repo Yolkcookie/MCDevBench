@@ -8,6 +8,63 @@ body[data-view="game-debugger"] #root {
   overflow: hidden;
 }
 
+.debug-workbench :not(.ui-runtime-boolean) > input[type="checkbox"] {
+  margin: 0;
+  cursor: pointer;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+  -webkit-appearance: none;
+  -moz-appearance: none;
+  appearance: none;
+  background-color: var(--vscode-checkbox-background, var(--vscode-input-background));
+  border: 1px solid var(--control-border);
+  border-radius: 4px;
+  outline: none;
+  position: relative;
+  transition: border-color 120ms ease, background-color 120ms ease, box-shadow 120ms ease;
+}
+
+.debug-workbench :not(.ui-runtime-boolean) > input[type="checkbox"]:hover:not(:disabled) {
+  border-color: var(--control-border-hover);
+}
+
+.debug-workbench :not(.ui-runtime-boolean) > input[type="checkbox"]:focus-visible {
+  border-color: var(--mcdb-accent);
+  box-shadow: var(--control-focus-ring);
+}
+
+.debug-workbench :not(.ui-runtime-boolean) > input[type="checkbox"]:checked {
+  background-color: var(--vscode-button-background, #0078d4);
+  border-color: var(--vscode-button-background, #0078d4);
+}
+
+.debug-workbench :not(.ui-runtime-boolean) > input[type="checkbox"]:checked::before {
+  content: "";
+  position: absolute;
+  left: 4.5px;
+  top: 1.5px;
+  width: 4px;
+  height: 8px;
+  border: solid var(--vscode-button-foreground, #ffffff);
+  border-width: 0 1.8px 1.8px 0;
+  transform: rotate(45deg);
+}
+
+.debug-workbench select,
+.debug-workbench input[type="text"],
+.debug-workbench input[type="number"] {
+  border-color: var(--control-border);
+}
+
+.debug-workbench select:focus,
+.debug-workbench input[type="text"]:focus,
+.debug-workbench input[type="number"]:focus {
+  outline: none;
+  border-color: var(--mcdb-accent);
+  box-shadow: var(--control-focus-ring);
+}
+
 .debug-workbench {
   height: 100%;
   min-height: 0;
@@ -89,7 +146,7 @@ body[data-view="game-debugger"] #root {
   gap: 8px;
   padding: 0 9px;
   overflow: hidden;
-  border: 1px solid var(--vscode-dropdown-border, var(--vscode-input-border));
+  border: 1px solid var(--control-border);
   border-radius: var(--panel-radius);
   color: var(--vscode-dropdown-foreground, var(--vscode-foreground));
   background-color: var(--vscode-dropdown-background, var(--vscode-input-background));
@@ -101,15 +158,15 @@ body[data-view="game-debugger"] #root {
 }
 
 .session-picker-trigger:hover:not(:disabled) {
-  border-color: color-mix(in srgb, var(--vscode-focusBorder) 58%, var(--vscode-dropdown-border));
+  border-color: var(--control-border-hover);
   background-color: color-mix(in srgb, var(--vscode-dropdown-background) 88%, var(--vscode-list-hoverBackground));
 }
 
 .session-picker.open .session-picker-trigger,
 .session-picker-trigger:focus-visible {
   outline: none;
-  border-color: var(--vscode-focusBorder);
-  box-shadow: 0 0 0 1px var(--vscode-focusBorder);
+  border-color: var(--mcdb-accent);
+  box-shadow: var(--control-focus-ring);
 }
 
 .session-picker-trigger:disabled {
@@ -172,7 +229,7 @@ body[data-view="game-debugger"] #root {
   overflow-x: hidden;
   overflow-y: auto;
   padding: 4px;
-  border: 1px solid var(--vscode-dropdown-border, var(--panel-border));
+  border: 1px solid var(--control-border);
   border-radius: var(--panel-radius);
   color: var(--vscode-dropdown-foreground, var(--vscode-foreground));
   background-color: var(--vscode-dropdown-background, var(--vscode-editorWidget-background));
@@ -2800,6 +2857,9 @@ body[data-view="game-debugger"] #root {
 .debug-function-error {
   margin: 10px 14px 0;
   padding: 7px 9px;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
   border-left: 2px solid var(--vscode-errorForeground);
   color: var(--vscode-errorForeground);
   background-color: color-mix(in srgb, var(--vscode-errorForeground) 7%, transparent);
@@ -3950,11 +4010,46 @@ body[data-view="game-debugger"] #root {
 
 .ui-debugger-error {
   flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
   padding: 6px 12px;
   border-bottom: 1px solid var(--vscode-inputValidation-errorBorder);
   color: var(--vscode-inputValidation-errorForeground, var(--vscode-errorForeground));
   background-color: var(--vscode-inputValidation-errorBackground);
   font-size: 10px;
+}
+
+.debug-error-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.debug-error-dismiss {
+  flex: 0 0 auto;
+  margin-left: auto;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: inherit;
+  opacity: 0.78;
+  cursor: pointer;
+}
+
+.debug-error-dismiss:hover {
+  opacity: 1;
+  background-color: color-mix(in srgb, currentColor 15%, transparent);
+}
+
+.debug-error-dismiss .codicon {
+  font-size: 12px;
 }
 
 .ui-debugger-layout {

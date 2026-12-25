@@ -47,8 +47,8 @@ function isSystemLogLine(cleanText: string): boolean {
         return false;
     }
 
-    // 1. MCDK / HotReload / Plugin 宿主顶层系统提示（排除真正的 [MCDK] 错误/警告）
-    if (/^\[(?:MCDK|HotReload|Plugin)\]/i.test(trimmed)) {
+    // 1. MCDB / MCDK / HotReload / Plugin 宿主顶层系统提示（排除真正的错误/警告）
+    if (/^\[(?:MCDB|MCDK|HotReload|Plugin)\]/i.test(trimmed)) {
         if (/\[ERROR\]|\[WARN/i.test(trimmed)) {
             return false;
         }

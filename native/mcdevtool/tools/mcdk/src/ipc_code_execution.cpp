@@ -46,9 +46,21 @@ namespace mcdk::ipc_code_execution {
             auto returnValue = std::move((*resultValue)["return_value"]);
             if (returnValue.is_string()) {
                 const auto& serialized = returnValue.get_ref<const std::string&>();
-                auto nested = nlohmann::json::parse(serialized, nullptr, false);
-                if (!nested.is_discarded()) {
-                    return nested;
+                std::size_t first = 0;
+                while (first < serialized.size() && static_cast<unsigned char>(serialized[first]) <= 0x20) {
+                    ++first;
+                }
+                std::size_t last = serialized.size();
+                while (last > first && static_cast<unsigned char>(serialized[last - 1]) <= 0x20) {
+                    --last;
+                }
+                if (last > first &&
+                    ((serialized[first] == '{' && serialized[last - 1] == '}') ||
+                     (serialized[first] == '[' && serialized[last - 1] == ']'))) {
+                    auto nested = nlohmann::json::parse(serialized, nullptr, false);
+                    if (!nested.is_discarded()) {
+                        return nested;
+                    }
                 }
             }
             return returnValue;

@@ -87,10 +87,10 @@ final class Format {
     static String linkDetail(JSONObject link) {
         String state = link.optString("state");
         if ("timed_out".equals(state)) {
-            return "15 秒内未能连接。请检查网络和电脑地址，运行 nlk pair 后重新配对。";
+            return "连接超时，请检查网络并在 VS Code 中刷新二维码重新配对";
         }
         if ("backoff".equals(state)) {
-            return "请检查网络和电脑上的 nlk 服务 · 已尝试 " + link.optInt("attempts") + " 次";
+            return "等待电脑端 MCDevBench 上线 · 已重试 " + link.optInt("attempts") + " 次";
         }
         String address = "usb".equals(link.optString("route")) ? "USB 数据线"
                 : link.optString("endpoint").replace("nl+tcp://", "");

@@ -283,3 +283,8 @@ add_executable(game_lifecycle_test game_lifecycle_test.cpp)
 target_compile_features(game_lifecycle_test PRIVATE cxx_std_23)
 target_link_libraries(game_lifecycle_test PRIVATE mcdk_runtime)
 add_test(NAME game-lifecycle COMMAND game_lifecycle_test)
+
+add_executable(mcp_remote_security_and_stream_test mcp_remote_security_and_stream_test.cpp)
+target_compile_features(mcp_remote_security_and_stream_test PRIVATE cxx_std_23)
+target_link_libraries(mcp_remote_security_and_stream_test PRIVATE mcdk_runtime mcdk_mcp_tools mcp)
+add_test(NAME mcp-remote-security-and-stream COMMAND mcp_remote_security_and_stream_test)

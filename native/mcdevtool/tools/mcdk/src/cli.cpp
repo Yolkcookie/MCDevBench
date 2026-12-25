@@ -7,6 +7,7 @@
 
 #include <mcdk/application.hpp>
 #include <mcdk/config.hpp>
+#include <mcdk/host_daemon.hpp>
 #include <mcdk/lane.hpp>
 #include <mcdk/mcp_http_client.hpp>
 #include <mcdk/mcp_tool_definitions.hpp>
@@ -104,7 +105,7 @@ namespace {
         "  这些都由调用方（通常是 AI）按需执行，mcdk 不会自动删除任何数据。\n"
         "\n"
         "Lane 目录（--lane-root）：\n"
-        "  默认 %LOCALAPPDATA%\\mcdk\\projects\\<工程>\\lanes\\<会话名>（不污染工程目录，过期自动安全回收）。\n"
+        "  默认 %LOCALAPPDATA%\\MCDevBench\\projects\\<工程>\\lanes\\<会话名>（不污染工程目录，过期自动安全回收）。\n"
         "  addons、worlds 级别里有指向真实游戏数据的目录联接，删除 Lane 请用 mcdk lane remove，\n"
         "  不要手动删除，部分工具（如 Windows PowerShell 5.1 的 Remove-Item -Recurse）会顺着联接删到真实数据。\n"
         "\n";
@@ -913,13 +914,24 @@ namespace {
         return arguments;
     }
 
+    std::string normalizeLocalConnectHost(const std::string& host) {
+        if (host.empty() || host == "0.0.0.0") {
+            return "127.0.0.1";
+        }
+        if (host == "::" || host == "[::]") {
+            return "::1";
+        }
+        return host;
+    }
+
     // 一次命令内复用的 MCP 连接。析构时关闭服务端会话，否则每次调用都留下一个要闲置一小时才回收的会话。
     class SessionConnection {
     public:
         SessionConnection(const mcdk::SessionRecord& record, int timeoutSeconds)
         : mClient({
-              .host                  = record.mcpHost,
+              .host                  = normalizeLocalConnectHost(record.mcpHost),
               .port                  = record.mcpPort,
+              .authToken             = record.mcpAuthToken,
               .clientName            = "mcdk-cli",
               .clientVersion         = "1",
               .requestTimeoutSeconds = timeoutSeconds,
@@ -1515,6 +1527,17 @@ namespace mcdk::cli {
         call->add_option("--image", callImage, "把结果里的图片解码保存为文件，例如截图存成 .jpg")->type_name("FILE");
         call->add_option("--timeout", callOptions.timeoutSeconds, "超时秒数（默认 60）");
 
+        mcdk::HostDaemonOptions  daemonOptions;
+        std::vector<std::string> daemonAllowRoots;
+        auto* hostDaemon = app.add_subcommand("host-daemon", "启动受 Token 与目录白名单保护的远端静默会话守护服务");
+        hostDaemon->add_option("--host", daemonOptions.host, "监听地址（默认 127.0.0.1）");
+        hostDaemon->add_option("--port", daemonOptions.port, "监听端口（默认 19134）")->check(CLI::Range(1, 65535));
+        hostDaemon->add_option("--token", daemonOptions.authToken, "Bearer 鉴权令牌（也可由环境变量 MCDK_MCP_TOKEN 指定）");
+        hostDaemon->add_option("--allow-root", daemonAllowRoots, "允许启动会话的工程根目录白名单（可多次指定）")
+            ->type_name("DIR");
+        hostDaemon->add_option("--idle-timeout", daemonOptions.defaultIdleTimeout, "后台会话无操作自动退出秒数（默认 1800）")
+            ->check(CLI::Range(0, 86400));
+
         // CLI11 的 vector 重载按逆序消费参数。
         std::vector<std::string> arguments;
         for (int index = argc - 1; index > 0; --index) {
@@ -1558,6 +1581,12 @@ namespace mcdk::cli {
             }
             if (laneRemove->parsed()) {
                 return laneRemoveCommand(laneOptions, laneRemoveRoot);
+            }
+            if (hostDaemon->parsed()) {
+                for (const auto& dir : daemonAllowRoots) {
+                    daemonOptions.allowedRoots.push_back(fs::u8path(dir));
+                }
+                return mcdk::runHostDaemon(daemonOptions);
             }
             return callCommand(callOptions, callTool, callArguments, callArgumentsFile, callOutput, callImage);
         } catch (const CLI::ParseError& error) {

@@ -66,6 +66,7 @@ export interface BuiltinEmulatorSnapshot {
     gpuMode: EmulatorGpuMode;
     netherLinkInstalled: boolean;
     mcTestInstalled: boolean;
+    gameRunning?: boolean;
     busyAction: string | null;
     lastMessage?: string;
     lastError?: string;

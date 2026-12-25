@@ -19,6 +19,7 @@
 #include "httplib.h"
 
 #include <string>
+#include <deque>
 #include <map>
 #include <vector>
 #include <memory>
@@ -42,9 +43,9 @@ namespace mcp {
 
     class event_dispatcher {
     public:
-        event_dispatcher() {
-            message_.reserve(128); // Pre-allocate space for messages
-        }
+        static constexpr std::size_t kMaxQueuedEvents = 512;
+
+        event_dispatcher() = default;
 
         ~event_dispatcher() { close(); }
 
@@ -56,7 +57,7 @@ namespace mcp {
                 return false;
             }
 
-            std::string message_copy;
+            std::deque<std::string> batch;
             {
                 std::unique_lock<std::mutex> lk(m_);
 
@@ -64,10 +65,8 @@ namespace mcp {
                     return false;
                 }
 
-                int id = id_.load(std::memory_order_relaxed);
-
                 bool result = cv_.wait_for(lk, timeout, [&] {
-                    return cid_.load(std::memory_order_relaxed) == id || closed_.load(std::memory_order_acquire);
+                    return !queue_.empty() || closed_.load(std::memory_order_acquire);
                 });
 
                 if (closed_.load(std::memory_order_acquire)) {
@@ -78,19 +77,16 @@ namespace mcp {
                     return false;
                 }
 
-                // Only copy the message if there is one
-                if (!message_.empty()) {
-                    message_copy.swap(message_);
-                } else {
-                    return true; // No message but condition satisfied
-                }
+                batch.swap(queue_);
             }
 
             try {
-                if (!message_copy.empty()) {
-                    if (!sink->write(message_copy.data(), message_copy.size())) {
-                        close();
-                        return false;
+                for (const auto& msg : batch) {
+                    if (!msg.empty()) {
+                        if (!sink->write(msg.data(), msg.size())) {
+                            close();
+                            return false;
+                        }
                     }
                 }
                 return true;
@@ -112,18 +108,20 @@ namespace mcp {
                     return false;
                 }
 
-                // Efficiently set the message and allocate space as needed
-                if (message.size() > message_.capacity()) {
-                    message_.reserve(message.size() + 64); // Pre-allocate extra space to avoid frequent reallocations
+                if (queue_.size() >= kMaxQueuedEvents) {
+                    queue_.pop_front();
                 }
-                message_ = message;
-
-                cid_.store(id_.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
-                cv_.notify_one(); // Notify waiting threads
+                queue_.push_back(message);
+                cv_.notify_one();
                 return true;
             } catch (...) {
                 return false;
             }
+        }
+
+        [[nodiscard]] std::size_t pending_count() const {
+            std::lock_guard<std::mutex> lk(m_);
+            return queue_.size();
         }
 
         void close() {
@@ -156,9 +154,7 @@ namespace mcp {
     private:
         mutable std::mutex                    m_;
         std::condition_variable               cv_;
-        std::atomic<int>                      id_{0};
-        std::atomic<int>                      cid_{-1};
-        std::string                           message_;
+        std::deque<std::string>               queue_;
         std::atomic<bool>                     closed_{false};
         std::chrono::steady_clock::time_point last_activity_{std::chrono::steady_clock::now()};
     };
@@ -309,9 +305,7 @@ namespace mcp {
 
         /**
          * @brief Set authentication handler
-         * @param handler Function that takes a token and returns true if valid
-         * @note The handler should return true if the token is valid, otherwise false
-         * @note Not used in the current implementation
+         * @param handler Function taking (bearer_token, remote_addr) and returning true if authorized
          */
         void set_auth_handler(auth_handler handler);
 
@@ -321,6 +315,26 @@ namespace mcp {
          * @param req The request to send
          */
         void send_request(const std::string& session_id, const request& req);
+
+        /**
+         * @brief Broadcast a JSON-RPC notification to all active sessions
+         */
+        void broadcast_notification(const std::string& method, const json& params);
+
+        /**
+         * @brief Send a progress notification if the current tool call supplied `_meta.progressToken`
+         */
+        void send_progress(
+            const std::string&          session_id,
+            double                      progress,
+            std::optional<double>       total   = std::nullopt,
+            const std::string&          message = ""
+        );
+
+        /**
+         * @brief Retrieve `_meta.progressToken` associated with the active `tools/call` on this thread
+         */
+        static const json& current_progress_token() noexcept;
 
         /**
          * @brief Set mount point for server
@@ -417,6 +431,10 @@ namespace mcp {
 
         // Process JSON-RPC batch request (2025-03-26)
         json process_batch_request(const json& batch, const std::string& session_id);
+
+        // Verify Origin header (DNS Rebinding defense) and Bearer token authentication
+        bool verify_http_security(const httplib::Request& req, httplib::Response& res);
+        void apply_cors_headers(const httplib::Request& req, httplib::Response& res) const;
 
         // Check if a session is initialized
         bool is_session_initialized(const std::string& session_id) const;

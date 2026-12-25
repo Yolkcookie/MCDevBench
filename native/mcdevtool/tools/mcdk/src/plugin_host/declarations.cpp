@@ -6,21 +6,117 @@
 #include <iterator>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 
 #include "manifest.hpp"
 
 namespace mcdk::plugin_host::detail {
 
+    namespace {
+
+        // 与 src/config/forkIdentity.ts 严格绑定的当前魔改版 8 字符指纹段（由 scripts/verify-fork-fingerprint.js 强制校验同步）
+        constexpr std::string_view kCurrentEditionSegment = "kbVlzJuT";
+
+        bool isBase64UrlSegment(std::string_view seg, std::size_t minLen, std::size_t maxLen) {
+            if (seg.size() < minLen || seg.size() > maxLen) {
+                return false;
+            }
+            return std::all_of(seg.begin(), seg.end(), [](unsigned char ch) {
+                return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')
+                    || ch == '_' || ch == '-';
+            });
+        }
+
+        bool parseMcfp2EditionSegment(std::string_view key, std::string_view& outSegment) {
+            constexpr std::string_view kPrefix = "mcfp2.";
+            if (key.substr(0, kPrefix.size()) != kPrefix) {
+                return false;
+            }
+            const auto rest1 = key.substr(kPrefix.size());
+            const auto dot1  = rest1.find('.');
+            if (dot1 == std::string_view::npos) {
+                return false;
+            }
+            const auto seg   = rest1.substr(0, dot1);
+            const auto rest2 = rest1.substr(dot1 + 1);
+            const auto dot2  = rest2.find('.');
+            if (dot2 == std::string_view::npos) {
+                return false;
+            }
+            const auto body = rest2.substr(0, dot2);
+            const auto mac  = rest2.substr(dot2 + 1);
+            if (!isBase64UrlSegment(seg, 8, 8) || !isBase64UrlSegment(body, 8, 512)
+                || !isBase64UrlSegment(mac, 8, 8)) {
+                return false;
+            }
+            outSegment = seg;
+            return true;
+        }
+
+        bool isLegacyV024Key(std::string_view key) {
+            return key == "version_fingerprint" || key.substr(0, 6) == "mcfp1.";
+        }
+
+        nlohmann::json unwrapEditionConfigObject(nlohmann::json root, bool* outOnlyLegacyV024 = nullptr) {
+            if (outOnlyLegacyV024 != nullptr) {
+                *outOnlyLegacyV024 = false;
+            }
+            if (!root.is_object() || root.empty()) {
+                return root;
+            }
+            bool hasAnyMcfp2   = false;
+            bool allMcfp2      = true;
+            bool hasLegacyV024 = false;
+            for (const auto& [key, val] : root.items()) {
+                if (isLegacyV024Key(key)) {
+                    hasLegacyV024 = true;
+                    allMcfp2      = false;
+                    continue;
+                }
+                std::string_view seg;
+                if (!parseMcfp2EditionSegment(key, seg)) {
+                    allMcfp2 = false;
+                    continue;
+                }
+                hasAnyMcfp2 = true;
+                if (seg == kCurrentEditionSegment && val.is_object()) {
+                    return val;
+                }
+            }
+            if (hasLegacyV024 && !hasAnyMcfp2) {
+                // 识别到旧版 v0.2.4 扁平指纹数据：拒绝沿用已废弃的旧版配置，按默认空配置处理
+                if (outOnlyLegacyV024 != nullptr) {
+                    *outOnlyLegacyV024 = true;
+                }
+                return nlohmann::json::object();
+            }
+            if (allMcfp2 || (hasLegacyV024 && hasAnyMcfp2)) {
+                // 文件内仅有其他魔改版分支的隔离指纹块（或混有旧版字段），本分支按空默认配置处理，防止跨分支污染
+                return nlohmann::json::object();
+            }
+            return root;
+        }
+
+    } // namespace
+
     std::optional<nlohmann::json> readConfigJson(const std::filesystem::path& path) {
         std::ifstream     input(path, std::ios::binary);
         const std::string content{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+        input.close();
         // allow_exceptions=false, ignore_comments=true：配置文件是给人写的，带注释。
         auto result = nlohmann::json::parse(content, nullptr, false, true);
         if (result.is_discarded()) {
             return std::nullopt;
         }
-        return result;
+        bool onlyLegacyV024 = false;
+        auto unwrapped      = unwrapEditionConfigObject(std::move(result), &onlyLegacyV024);
+        if (onlyLegacyV024 && path.filename() == ".mcdev.json") {
+            std::error_code ignored;
+            std::filesystem::remove(path, ignored);
+            std::filesystem::remove(path.parent_path() / ".mcdev_old.json", ignored);
+        }
+        return unwrapped;
     }
 
     namespace {

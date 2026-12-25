@@ -1,3 +1,4 @@
+import * as fs from 'fs';
 import * as path from 'path';
 import { isDeepStrictEqual } from 'util';
 import * as vscode from 'vscode';
@@ -7,9 +8,9 @@ import {
     inspectMcdevJsonCompatibility
 } from './mcdevCompatibility';
 import {
+    buildUpdatedProjectMcdevJsonText,
     reconcileProjectMcdevJsonOnDisk,
-    stampConfigWithFingerprint,
-    stripVersionFingerprint
+    stripFingerprintWrapperOrField
 } from './versionFingerprint';
 
 export interface McdevConfigSnapshot {
@@ -17,14 +18,14 @@ export interface McdevConfigSnapshot {
     readonly config: McdevConfig;
     readonly hasSyntaxError?: boolean;
     readonly issues?: readonly McdevCompatIssue[];
-    readonly archivedOldPath?: string;
+    readonly cleanedLegacy?: boolean;
 }
 
 export type McdevConfigWriteResult = 'written' | 'deleted' | 'noop';
 
 export class McdevConfigStore implements vscode.Disposable {
     private readonly cache = new Map<string, Promise<McdevConfigSnapshot>>();
-    private readonly selfWrites = new Set<string>();
+    private readonly selfWriteCounts = new Map<string, number>();
     private readonly selfWriteExpiryTimers = new Map<string, NodeJS.Timeout>();
     private readonly lastNotifiedIssueSignature = new Map<string, string>();
     private readonly changeEmitter = new vscode.EventEmitter<string>();
@@ -80,12 +81,37 @@ export class McdevConfigStore implements vscode.Disposable {
         if (incomingReport.hasSyntaxError) {
             throw new Error(incomingReport.issues[0]?.message || '待保存的 .mcdev.json 格式无效');
         }
-        const businessConfig = stripVersionFingerprint(incomingReport.config as Record<string, unknown>);
+        const businessConfig = stripFingerprintWrapperOrField(
+            incomingReport.config as Record<string, unknown>
+        );
         const isEmpty = Object.keys(businessConfig).length === 0;
         const key = workspaceKey(workspacePath);
         const configUri = configUriFor(workspacePath);
+        const configFsPath = configUri.fsPath;
 
-        if (isEmpty) {
+        let existingRawText = '';
+        let filePhysicallyExists = false;
+        try {
+            existingRawText = await fs.promises.readFile(configFsPath, 'utf8');
+            filePhysicallyExists = true;
+        } catch (err) {
+            if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+                throw err;
+            }
+        }
+
+        if (!isEmpty && existing.exists && isDeepStrictEqual(existing.config, businessConfig)) {
+            return 'noop';
+        }
+
+        const updated = buildUpdatedProjectMcdevJsonText(existingRawText, businessConfig);
+
+        if (updated.shouldDeleteFile) {
+            if (!filePhysicallyExists) {
+                this.lastNotifiedIssueSignature.delete(key);
+                this.cache.set(key, Promise.resolve({ exists: false, config: {}, hasSyntaxError: false, issues: [] }));
+                return 'noop';
+            }
             this.markSelfWrite(key);
             try {
                 let deleted = false;
@@ -110,29 +136,29 @@ export class McdevConfigStore implements vscode.Disposable {
             }
         }
 
-        const stampedConfig = stampConfigWithFingerprint(businessConfig) as McdevConfig;
-
-        // 对比磁盘现有配置（含版本指纹）：若完全一致则不重复写入
-        if (existing.exists && isDeepStrictEqual(existing.config, stampedConfig)) {
+        if (filePhysicallyExists && updated.text === existingRawText) {
             return 'noop';
         }
 
-        const serialized = JSON.stringify(stampedConfig, null, 4) + '\n';
         this.markSelfWrite(key);
         try {
-            await vscode.workspace.fs.writeFile(configUri, Buffer.from(serialized, 'utf8'));
-            this.cache.set(
-                key,
-                Promise.resolve({
-                    exists: true,
-                    config: stampedConfig,
-                    hasSyntaxError: false,
-                    issues: incomingReport.issues,
-                })
-            );
-            this.notifyCompatibilityIssues(workspacePath, incomingReport.issues);
+            await vscode.workspace.fs.writeFile(configUri, Buffer.from(updated.text, 'utf8'));
+            const nextSnapshot: McdevConfigSnapshot = isEmpty
+                ? { exists: false, config: {}, hasSyntaxError: false, issues: [] }
+                : {
+                      exists: true,
+                      config: businessConfig as McdevConfig,
+                      hasSyntaxError: false,
+                      issues: incomingReport.issues,
+                  };
+            this.cache.set(key, Promise.resolve(nextSnapshot));
+            if (isEmpty) {
+                this.lastNotifiedIssueSignature.delete(key);
+            } else {
+                this.notifyCompatibilityIssues(workspacePath, incomingReport.issues);
+            }
             this.changeEmitter.fire(workspacePath);
-            return 'written';
+            return isEmpty ? (existing.exists ? 'deleted' : 'noop') : 'written';
         } catch (error) {
             this.clearSelfWrite(key);
             this.cache.delete(key);
@@ -151,7 +177,7 @@ export class McdevConfigStore implements vscode.Disposable {
             clearTimeout(timer);
         }
         this.cache.clear();
-        this.selfWrites.clear();
+        this.selfWriteCounts.clear();
         this.selfWriteExpiryTimers.clear();
     }
 
@@ -160,43 +186,56 @@ export class McdevConfigStore implements vscode.Disposable {
         if (previousExpiry) {
             clearTimeout(previousExpiry);
         }
-        this.selfWrites.add(key);
+        this.selfWriteCounts.set(key, (this.selfWriteCounts.get(key) ?? 0) + 1);
         const timer = setTimeout(() => {
-            this.selfWrites.delete(key);
+            this.selfWriteCounts.delete(key);
             this.selfWriteExpiryTimers.delete(key);
-        }, 1_000);
+        }, 1_200);
         timer.unref?.();
         this.selfWriteExpiryTimers.set(key, timer);
     }
 
     private clearSelfWrite(key: string): void {
-        this.selfWrites.delete(key);
-        const timer = this.selfWriteExpiryTimers.get(key);
-        if (timer) {
-            clearTimeout(timer);
-            this.selfWriteExpiryTimers.delete(key);
+        const cur = this.selfWriteCounts.get(key) ?? 0;
+        if (cur <= 1) {
+            this.selfWriteCounts.delete(key);
+            const timer = this.selfWriteExpiryTimers.get(key);
+            if (timer) {
+                clearTimeout(timer);
+                this.selfWriteExpiryTimers.delete(key);
+            }
+        } else {
+            this.selfWriteCounts.set(key, cur - 1);
         }
     }
 
     private async readSnapshot(workspacePath: string): Promise<McdevConfigSnapshot> {
         const key = workspaceKey(workspacePath);
         this.markSelfWrite(key);
-        const reconciled = await reconcileProjectMcdevJsonOnDisk(workspacePath);
+        let reconciled;
+        try {
+            reconciled = await reconcileProjectMcdevJsonOnDisk(workspacePath);
+        } catch (err) {
+            this.clearSelfWrite(key);
+            throw err;
+        }
         if (reconciled.action === 'none' || reconciled.action === 'current') {
             this.clearSelfWrite(key);
         }
 
-        if (reconciled.action === 'archived') {
+        if (reconciled.action === 'cleaned_legacy' && !reconciled.configExists) {
             this.lastNotifiedIssueSignature.delete(key);
-            void vscode.window.showWarningMessage(
-                '[MC Dev Tools] 检测到旧版或版本指纹异常的 .mcdev.json，已将其作废并重命名为 .mcdev_old.json。'
-            );
+            if (reconciled.anomalyReason) {
+                void vscode.window.showInformationMessage(
+                    '[MCDevBench] 已识别并清理工作区内的旧版 .mcdev.json 数据，保存项目配置时将自动使用全新版本指纹格式。'
+                );
+            }
             return {
                 exists: false,
                 config: {},
                 hasSyntaxError: false,
                 issues: [],
-                archivedOldPath: reconciled.archivedToPath,
+                cleanedLegacy: true,
             };
         }
 
@@ -212,6 +251,7 @@ export class McdevConfigStore implements vscode.Disposable {
             config: report.config,
             hasSyntaxError: report.hasSyntaxError,
             issues: report.issues,
+            cleanedLegacy: reconciled.action === 'cleaned_legacy',
         };
     }
 
@@ -232,7 +272,7 @@ export class McdevConfigStore implements vscode.Disposable {
         const moreSuffix = actionable.length > 1 ? `（另有 ${actionable.length - 1} 项原生兼容问题）` : '';
         const openBtn = '打开 .mcdev.json';
         void vscode.window
-            .showWarningMessage(`[MC Dev Tools] ${summary}${moreSuffix}`, openBtn)
+            .showWarningMessage(`[MCDevBench] ${summary}${moreSuffix}`, openBtn)
             .then(picked => {
                 if (picked === openBtn) {
                     void vscode.window.showTextDocument(configUriFor(workspacePath));
@@ -246,7 +286,7 @@ export class McdevConfigStore implements vscode.Disposable {
             return;
         }
         const key = workspaceKey(workspacePath);
-        if (this.selfWrites.has(key)) {
+        if ((this.selfWriteCounts.get(key) ?? 0) > 0) {
             this.clearSelfWrite(key);
             return;
         }

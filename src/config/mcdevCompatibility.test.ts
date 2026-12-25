@@ -6,6 +6,7 @@ import {
     probeMcdkCliCapabilities,
     sanitizeConfigForNativeMcdk,
 } from './mcdevCompatibility';
+import { wrapConfigWithFingerprintKey } from './versionFingerprint';
 
 test('inspectMcdevJsonCompatibility detects JSON syntax errors with line and column', () => {
     const broken = '{\n  "world_name": "test"\n  "reset_world": true\n}';
@@ -40,6 +41,19 @@ test('inspectMcdevJsonCompatibility flags native mcdk and nlk field incompatibil
     assert.equal(codes.has('invalid_world_seed'), true);
     assert.equal(codes.has('legacy_log_filter_plugin'), true);
     assert.deepEqual(report.extensionOnlyKeys, ['game_rules']);
+
+    // 校验新格式指纹包裹结构下同样准确解包并识别字段兼容性
+    const wrappedRaw = JSON.stringify(
+        wrapConfigWithFingerprintKey({
+            world_folder_name: '中文目录',
+            game_rules: { keep_inventory: true },
+        })
+    );
+    const wrappedReport = inspectMcdevJsonCompatibility(wrappedRaw);
+    assert.equal(wrappedReport.hasSyntaxError, false);
+    assert.equal(wrappedReport.config.world_folder_name, '中文目录');
+    assert.equal(wrappedReport.issues.some(i => i.code === 'non_ascii_world_folder'), true);
+    assert.deepEqual(wrappedReport.extensionOnlyKeys, ['game_rules']);
 });
 
 test('sanitizeConfigForNativeMcdk normalizes malformed fields without losing native keys', () => {

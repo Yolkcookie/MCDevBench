@@ -21,6 +21,8 @@ export interface NlkEnvelope<T = Record<string, unknown>> {
 export interface NlkDeviceGameSummary {
     readonly phase: string;
     readonly session?: string | null;
+    readonly pid?: number;
+    readonly started_at?: number;
     readonly world_id?: string | null;
     readonly world_name?: string | null;
     readonly world_epoch?: number;
@@ -31,10 +33,14 @@ export interface NlkDeviceSummary {
     readonly name: string;
     readonly online: boolean;
     readonly paired: boolean;
+    readonly platform?: 'windows_pc' | 'android' | string;
+    readonly isRemotePc?: boolean;
+    readonly isEmulator?: boolean;
     readonly agent_version?: string;
+    readonly agentOutdated?: boolean;
     readonly remote?: string;
     readonly rtt_ms?: number | null;
-    readonly route?: 'usb' | 'lan' | string | null;
+    readonly route?: 'usb' | 'lan' | 'remote' | string | null;
     readonly game?: NlkDeviceGameSummary;
 }
 
@@ -139,13 +145,24 @@ export interface NlkUiQueryResult {
     readonly truncated?: boolean;
 }
 
+export type NetherLinkPairingAddressKind = 'lan' | 'remote_vpn' | 'public' | 'emulator';
+
+export interface NetherLinkPairingAddressItem {
+    readonly address: string;
+    readonly ip: string;
+    readonly kind: NetherLinkPairingAddressKind;
+    readonly adapter?: string;
+}
+
 export interface NetherLinkPairingOffer {
     readonly open: boolean;
     readonly code?: string;
     readonly uri?: string;
+    readonly shareUri?: string;
     readonly qrRows?: readonly string[];
     readonly address?: string;
     readonly addresses?: readonly string[];
+    readonly addressItems?: readonly NetherLinkPairingAddressItem[];
     readonly pcName?: string;
     readonly expiresInSec?: number;
     readonly viaUsb?: boolean;
@@ -153,6 +170,22 @@ export interface NetherLinkPairingOffer {
 }
 
 export type NetherLinkStreamCodecMode = 'auto' | 'h265' | 'h264' | 'mjpeg';
+
+export interface RemotePcAgentStatus {
+    readonly running: boolean;
+    readonly configured: boolean;
+    readonly deviceId: string;
+    readonly deviceName: string;
+    readonly linkState: string;
+    readonly endpoint?: string | null;
+    readonly pairedPcName?: string | null;
+    readonly rttMs?: number | null;
+    readonly gamePhase: string;
+    readonly worldName?: string | null;
+    readonly mcdkAvailable?: boolean;
+    readonly captureAvailable?: boolean;
+    readonly lastError?: string | null;
+}
 
 export interface NetherLinkStateSnapshot {
     readonly available: boolean;
@@ -179,7 +212,9 @@ export interface NetherLinkStateSnapshot {
     readonly lastSyncSummary?: string;
     readonly lastMessage?: string;
     readonly lastError?: string;
+    readonly localDeviceName?: string;
     readonly builtinEmulator?: BuiltinEmulatorSnapshot;
+    readonly remotePcAgent?: RemotePcAgentStatus | null;
 }
 
 export interface NetherLinkSimulatorFrame {

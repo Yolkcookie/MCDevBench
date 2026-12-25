@@ -17,6 +17,8 @@ export interface I18nText {
   runtimeLogsExited: string;
   runtimeLogsEmpty: string;
   runtimeLogsHiddenSystemHint: string;
+  runtimeLogsFilteredByErrorsOnly: string;
+  runtimeLogsFilteredBySearch: string;
   runtimeLogsSearchPlaceholder: string;
   runtimeLogsHideSystem: string;
   runtimeLogsShowSystem: string;
@@ -25,6 +27,8 @@ export interface I18nText {
   runtimeLogsErrorsOnly: string;
   runtimeLogsErrorsOnlyEnabled: string;
   runtimeLogsAutoScroll: string;
+  runtimeLogsAutoScrollEnabled: string;
+  runtimeLogsAutoScrollDisabled: string;
   runtimeLogsCopy: string;
   runtimeLogsCopied: string;
   runtimeLogsClear: string;
@@ -34,6 +38,8 @@ export interface I18nText {
   runtimeLogsRemoveExitedTab: string;
   runtimeLogsOpenViewport: string;
   runtimeLogsPopOutViewport: string;
+  runtimeLogsPopOutEmulatorViewport: string;
+  runtimeLogsPopOutPhoneViewport: string;
   runtimeLogsCalibrateViewport: string;
   runtimeLogsResizeHint: string;
   startDebug: string;
@@ -212,11 +218,17 @@ export interface I18nText {
   clear: string;
   launcherSettings: string;
   launcherPath: string;
+  launcherAutoDetect: string;
+  launcherBrowseItem: string;
   launcherPathPlaceholder: string;
   launcherShowDetectedPaths: string;
   launcherNoDetectedPaths: string;
   launcherLatest: string;
+  mobileDevicePlaceholder: string;
+  mobileAddDeviceItem: string;
   mcpServerConfig: string;
+  mcpClusterDefaultSubtitle: string;
+  mcpClusterReadySubtitle: string;
   mcpServerDescription: string;
   mcpServerEnabled: string;
   mcpServerIp: string;
@@ -227,6 +239,16 @@ export interface I18nText {
   getMcpAssistant: string;
   mcpAssistantBadge: string;
   mcpAssistantDescription: string;
+  mcpStatusInstalled: string;
+  mcpStatusNotInstalled: string;
+  mcpInstallBtn: string;
+  mcpManageBtn: string;
+  mcpUpdateBtn: string;
+  mcpUninstallBtn: string;
+  mcpConfigPreviewTitle: string;
+  mcpCopyConfigBtn: string;
+  mcpOpenDirBtn: string;
+  mcpOpenDirTooltip: string;
   hostBridgeTitle: string;
   hostBridgeCodeTab: string;
   hostBridgeSession: string;
@@ -439,6 +461,7 @@ export interface I18nText {
   netherlinkTitle: string;
   netherlinkOnlineUsb: string;
   netherlinkOnlineLan: string;
+  netherlinkOnlineRemote: string;
   netherlinkOffline: string;
   netherlinkUnpaired: string;
   netherlinkPairingBadge: string;
@@ -471,6 +494,7 @@ export interface I18nText {
   netherlinkAutoSyncToggle: string;
   netherlinkUsbToggle: string;
   netherlinkPairCodeLabel: string;
+  netherlinkPairCodeShortLabel: string;
   netherlinkPairUsbActionBtn: string;
   netherlinkPairUsbCancelBtn: string;
   netherlinkPairUsbSentHint: string;
@@ -479,6 +503,37 @@ export interface I18nText {
   netherlinkEmulatorAddrHint: string;
   netherlinkNoDeviceHint: string;
   netherlinkMissingBinaryHint: string;
+  netherlinkConnectorUpdateBadge: string;
+  netherlinkConnectorUpdateTooltip: string;
+  netherlinkRemotePcBtn: string;
+  netherlinkCancelRemotePcBtn: string;
+  netherlinkCopyPairUriBtn: string;
+  netherlinkCopyPairUriDone: string;
+  netherlinkCopyPairUriTooltip: string;
+  netherlinkRemotePcPairHint: string;
+  netherlinkAddrKindLan: string;
+  netherlinkAddrKindRemoteVpn: string;
+  netherlinkAddrKindPublic: string;
+  netherlinkAddrKindEmulator: string;
+  netherlinkAddrCopyTooltip: string;
+  netherlinkAddrCopiedHint: string;
+  remotePcCardTitle: string;
+  remotePcCardSubtitle: string;
+  remotePcHostLabel: string;
+  remotePcCodeLabel: string;
+  remotePcHostPlaceholder: string;
+  remotePcCodePlaceholder: string;
+  remotePcNamePlaceholder: string;
+  remotePcLocalNameLabel: string;
+  remotePcAutoDetectedLinkHint: string;
+  remotePcConnectBtn: string;
+  remotePcReconnectBtn: string;
+  remotePcDisconnectBtn: string;
+  remotePcStateOnline: string;
+  remotePcStateConnecting: string;
+  remotePcStateOffline: string;
+  remotePcPairedMasterLabel: string;
+  remotePcNodeNameLabel: string;
   builtinEmuTitle: string;
   builtinEmuSubtitle: string;
   builtinEmuStateNotInstalled: string;
@@ -501,6 +556,7 @@ export interface I18nText {
   builtinEmuStopBtn: string;
   builtinEmuShowWindowBtn: string;
   builtinEmuHideWindowBtn: string;
+  builtinEmuDockToTabBtn: string;
   builtinEmuInstallApkBtn: string;
   builtinEmuInstallApkTooltip: string;
   builtinEmuInstallConnectorBtn: string;
@@ -542,6 +598,7 @@ export interface I18nText {
   perfLimiterMemHint: string;
   perfLimiterIoLabel: string;
   perfLimiterIoHint: string;
+  dismissNotice: string;
 }
 
 export const i18n: Record<string, I18nText> = {
@@ -572,7 +629,7 @@ export const i18n: Record<string, I18nText> = {
     browse: 'Browse...',
     hotReload: 'Hot Reload',
     analyzeMod: 'Analyze This Mod',
-    codeReview: 'Code Review',
+    codeReview: 'Start Code Review',
     selectReviewTarget: 'Select Review Target',
     runReview: 'Run Review',
     reviewIdle: 'Not analyzed',
@@ -726,21 +783,37 @@ export const i18n: Record<string, I18nText> = {
     clear: 'Clear',
     launcherSettings: 'Launcher Settings',
     launcherPath: 'Game Launcher Path',
+    launcherAutoDetect: 'Auto Detect Game Path',
+    launcherBrowseItem: 'Browse...',
     launcherPathPlaceholder: 'Auto detect (default)',
     launcherShowDetectedPaths: 'Show detected games',
     launcherNoDetectedPaths: 'No game installations detected',
     launcherLatest: 'Latest',
+    mobileDevicePlaceholder: 'Select Device',
+    mobileAddDeviceItem: 'Add Device',
     mcpServerConfig: 'MCP Server',
+    mcpClusterDefaultSubtitle: 'Jump-Host MCP · Assistant MCP',
+    mcpClusterReadySubtitle: 'Jump-Host Ready · Assistant MCP',
     mcpServerDescription: 'Provides log query, code execution, screen capture, automation and other MCP capabilities.',
     mcpServerEnabled: 'Enable MCP Server',
     mcpServerIp: 'Server IP',
     mcpServerPort: 'Server Port',
-    getMcpBridgeTool: 'MCP Bridge',
-    mcpBridgeBadge: 'Bridge',
-    mcpBridgeDescription: 'Stdio bridge connecting AI clients to the game MCP server.',
-    getMcpAssistant: 'MC Assistant MCP',
+    getMcpBridgeTool: 'Jump-Host MCP',
+    mcpBridgeBadge: 'Silent AI',
+    mcpBridgeDescription: 'Silent launch, background input/capture & Python review.',
+    getMcpAssistant: 'Assistant MCP',
     mcpAssistantBadge: 'RAG',
-    mcpAssistantDescription: 'MODSDK knowledge-base MCP, independent of the game itself.',
+    mcpAssistantDescription: 'Offline ModSDK / SAPI docs & vanilla knowledge base.',
+    mcpStatusInstalled: 'Installed',
+    mcpStatusNotInstalled: 'Not Installed',
+    mcpInstallBtn: 'Install',
+    mcpManageBtn: 'Expand',
+    mcpUpdateBtn: 'Sync Update',
+    mcpUninstallBtn: 'Uninstall',
+    mcpConfigPreviewTitle: 'MCP Client Configuration',
+    mcpCopyConfigBtn: 'Copy Config',
+    mcpOpenDirBtn: 'Open Folder',
+    mcpOpenDirTooltip: 'Open MCDevBench MCP deployment folder',
     hostBridgeTitle: 'Game & Code Debugging',
     hostBridgeCodeTab: 'Code Execution',
     hostBridgeSession: 'Game Session',
@@ -953,13 +1026,15 @@ export const i18n: Record<string, I18nText> = {
     createConfigBtn: 'Generate .mcdev.json',
     reloadConfigBtn: 'Reload',
     openPluginSettings: 'Open Settings',
-    openPluginSettingsTooltip: 'Open MC Dev Tools global settings in VS Code',
+    openPluginSettingsTooltip: 'Open MCDevBench global settings in VS Code',
     runtimeLogsTitle: 'Runtime Logs',
     runtimeLogsIdle: 'Idle',
     runtimeLogsRunning: 'Running',
     runtimeLogsExited: 'Exited',
     runtimeLogsEmpty: 'No logs yet. Launch the game to stream logs directly here.',
-    runtimeLogsHiddenSystemHint: 'Waiting for mod logs (system startup logs hidden — click "Hide system logs" above to show)...',
+    runtimeLogsHiddenSystemHint: 'Log stream active ({count} system/engine logs filtered — toggle filter buttons above to view all)',
+    runtimeLogsFilteredByErrorsOnly: 'Log stream active ({count} received) — no error logs so far',
+    runtimeLogsFilteredBySearch: 'Log stream active ({count} received) — no logs match the search filter',
     runtimeLogsSearchPlaceholder: 'Filter logs...',
     runtimeLogsHideSystem: 'Hide system logs enabled (click to disable and show [MCDK] / [HotReload] / [IPCSystem])',
     runtimeLogsShowSystem: 'Hide system logs disabled (click to enable and hide system logs)',
@@ -968,6 +1043,8 @@ export const i18n: Record<string, I18nText> = {
     runtimeLogsErrorsOnly: 'Errors only (click to show error logs only)',
     runtimeLogsErrorsOnlyEnabled: 'Errors only enabled (click to disable and show all visible logs)',
     runtimeLogsAutoScroll: 'Auto-scroll to bottom',
+    runtimeLogsAutoScrollEnabled: 'Auto-scroll to bottom enabled (click to disable)',
+    runtimeLogsAutoScrollDisabled: 'Auto-scroll to bottom disabled (click to enable)',
     runtimeLogsCopy: 'Copy visible logs',
     runtimeLogsCopied: 'Copied',
     runtimeLogsClear: 'Clear logs',
@@ -975,8 +1052,10 @@ export const i18n: Record<string, I18nText> = {
     runtimeLogsStopInstance: 'Stop current game instance',
     runtimeLogsCloseTab: 'Close this game instance',
     runtimeLogsRemoveExitedTab: 'Close log tab',
-    runtimeLogsOpenViewport: 'Dock game window(s) into VS Code Tab',
-    runtimeLogsPopOutViewport: 'Pop out all game windows and close Game Tab',
+    runtimeLogsOpenViewport: 'Dock this instance into "Minecraft Game" Tab',
+    runtimeLogsPopOutViewport: 'Pop out this game into a standalone window',
+    runtimeLogsPopOutEmulatorViewport: 'Pop out into Android Emulator window',
+    runtimeLogsPopOutPhoneViewport: 'Pop out mobile screen into a standalone window',
     runtimeLogsCalibrateViewport: 'Calibrate game viewport alignment',
     runtimeLogsResizeHint: 'Drag to resize height (double-click to fill sidebar)',
     windowPreset720p: '720p (16:9)',
@@ -986,6 +1065,7 @@ export const i18n: Record<string, I18nText> = {
     netherlinkTitle: 'Device Pairing',
     netherlinkOnlineUsb: 'Online · USB',
     netherlinkOnlineLan: 'Online · LAN',
+    netherlinkOnlineRemote: 'Online · Remote',
     netherlinkOffline: 'Offline',
     netherlinkUnpaired: 'Not Paired',
     netherlinkPairingBadge: 'Pairing',
@@ -997,12 +1077,12 @@ export const i18n: Record<string, I18nText> = {
     netherlinkSyncBtn: 'Sync & Hot-Reload',
     netherlinkPairBtn: 'Pairing Manager',
     netherlinkPairAddDeviceBtn: 'Add Device',
-    netherlinkPairCancelAddBtn: 'Close',
+    netherlinkPairCancelAddBtn: 'Collapse',
     netherlinkPairRemoveDeviceTooltip: 'Remove this device and uninstall connector',
-    netherlinkPairScanQrHint: 'Open connector NetherLink MCDK on phone to scan QR',
+    netherlinkPairScanQrHint: 'Open connector MCDevBench on phone to scan QR',
     netherlinkApkBtn: 'Export Connector APK',
     netherlinkAddEmulatorBtn: 'Add Emulator',
-    netherlinkCancelAddEmulatorBtn: 'Close',
+    netherlinkCancelAddEmulatorBtn: 'Collapse',
     netherlinkAutoRefreshLabel: 'Screen Refresh',
     netherlinkRefreshAuto: 'Auto Refresh',
     netherlinkRefresh05: '0.5s',
@@ -1018,6 +1098,7 @@ export const i18n: Record<string, I18nText> = {
     netherlinkAutoSyncToggle: 'Auto-sync & hot-reload on save',
     netherlinkUsbToggle: 'USB High-Speed Tunnel (auto on/off)',
     netherlinkPairCodeLabel: '6-Digit Pairing Code',
+    netherlinkPairCodeShortLabel: 'Code',
     netherlinkPairUsbActionBtn: 'Pair over USB Cable',
     netherlinkPairUsbCancelBtn: 'Cancel USB Cable Pairing',
     netherlinkPairUsbSentHint: 'USB pairing enabled — confirm connection on your phone',
@@ -1026,7 +1107,38 @@ export const i18n: Record<string, I18nText> = {
     netherlinkEmulatorAddrHint: 'Emulator host: 10.0.2.2:47120',
     netherlinkNoDeviceHint: 'No paired device yet',
     netherlinkMissingBinaryHint: 'nlk.exe not found in bin/native/windows/x64.',
-    builtinEmuTitle: 'Built-in Android Emulator',
+    netherlinkConnectorUpdateBadge: 'Update Connector',
+    netherlinkConnectorUpdateTooltip: 'Older mobile connector detected — click to update via USB or export new MCDevBench APK',
+    netherlinkRemotePcBtn: 'Join as Remote',
+    netherlinkCancelRemotePcBtn: 'Collapse',
+    netherlinkCopyPairUriBtn: 'Copy Remote Pairing Link',
+    netherlinkCopyPairUriDone: 'Remote Pairing Link Copied',
+    netherlinkCopyPairUriTooltip: 'Auto-recognized by both Android PE connector (clipboard) and Remote Windows PC',
+    netherlinkRemotePcPairHint: 'Auto-recognized when copied to mobile MCDevBench or Remote PC',
+    netherlinkAddrKindLan: 'LAN',
+    netherlinkAddrKindRemoteVpn: 'Remote Network',
+    netherlinkAddrKindPublic: 'Public IP',
+    netherlinkAddrKindEmulator: 'Local Emulator',
+    netherlinkAddrCopyTooltip: 'Copy address',
+    netherlinkAddrCopiedHint: 'Copied',
+    remotePcCardTitle: 'Join as Remote Device',
+    remotePcCardSubtitle: 'Pair this PC as a remote test device for another master PC',
+    remotePcHostLabel: 'Master Address',
+    remotePcCodeLabel: 'Pairing Code',
+    remotePcHostPlaceholder: 'IP:47120 or paste remote pairing link',
+    remotePcCodePlaceholder: '6-digit code',
+    remotePcNamePlaceholder: 'Device name',
+    remotePcLocalNameLabel: 'This PC Name',
+    remotePcAutoDetectedLinkHint: 'Auto-recognized from link',
+    remotePcConnectBtn: 'Connect & Pair to Master PC',
+    remotePcReconnectBtn: 'Reconnect Now',
+    remotePcDisconnectBtn: 'Disconnect & Unpair',
+    remotePcStateOnline: 'Online',
+    remotePcStateConnecting: 'Connecting...',
+    remotePcStateOffline: 'Not Paired',
+    remotePcPairedMasterLabel: 'Master PC',
+    remotePcNodeNameLabel: 'This Node',
+    builtinEmuTitle: 'Android Emulator',
     builtinEmuSubtitle: 'Android 15 · ARM64 · Headless Ready',
     builtinEmuStateNotInstalled: 'Not Installed',
     builtinEmuStateChecking: 'Checking...',
@@ -1048,10 +1160,11 @@ export const i18n: Record<string, I18nText> = {
     builtinEmuStopBtn: 'Stop Emulator',
     builtinEmuShowWindowBtn: 'Show Screen',
     builtinEmuHideWindowBtn: 'Hide in Background',
+    builtinEmuDockToTabBtn: 'Dock to Tab',
     builtinEmuInstallApkBtn: 'Install Game',
-    builtinEmuInstallApkTooltip: 'Install Minecraft Dev APK (com.netease.mctest) or other APKs into built-in emulator',
+    builtinEmuInstallApkTooltip: 'Install Minecraft Dev APK (com.netease.mctest) or other APKs into Android emulator',
     builtinEmuInstallConnectorBtn: 'Install Connector',
-    builtinEmuInstallConnectorTooltip: 'Install or update bundled connector (NetherLink MCDK) into built-in emulator',
+    builtinEmuInstallConnectorTooltip: 'Install or update connector (MCDevBench) into Android emulator',
     builtinEmuConnectBtn: 'Pair Bridge',
     builtinEmuPerfBtn: 'Perf Limit',
     builtinEmuPresetLabel: 'Device Spec',
@@ -1065,7 +1178,7 @@ export const i18n: Record<string, I18nText> = {
     perfLimiterOpenBtn: 'Performance Limiter (Low-End Device Simulation)',
     perfLimiterOpenTooltip: 'Throttle CPU cores, GPU compute, memory limit and disk IO to simulate low-end mobile devices',
     perfLimiterProcessListTitle: 'Target Processes (PC Game & Android Emulator)',
-    perfLimiterEmptyHint: 'No running Minecraft.Windows.exe or built-in Android Emulator processes detected.',
+    perfLimiterEmptyHint: 'No running Minecraft.Windows.exe or Android Emulator processes detected.',
     perfLimiterKindPc: 'PC Game',
     perfLimiterKindEmulator: 'Android Emulator',
     perfLimiterLiveMetricsTitle: 'Real-Time Resource Usage',
@@ -1089,6 +1202,7 @@ export const i18n: Record<string, I18nText> = {
     perfLimiterMemHint: 'Caps process committed memory via Win32 Job Object to simulate low-RAM devices.',
     perfLimiterIoLabel: 'Low-Speed Storage IO',
     perfLimiterIoHint: 'Lowers process disk IO priority to VeryLow to simulate slow flash storage.',
+    dismissNotice: 'Dismiss',
   },
   zh: {
     runGame: '运行游戏 (PC)',
@@ -1117,7 +1231,7 @@ export const i18n: Record<string, I18nText> = {
     browse: '浏览...',
     hotReload: '热重载',
     analyzeMod: '分析此模组',
-    codeReview: '代码诊断',
+    codeReview: '启动代码诊断',
     selectReviewTarget: '选择诊断目标',
     runReview: '开始诊断',
     reviewIdle: '未分析',
@@ -1271,21 +1385,37 @@ export const i18n: Record<string, I18nText> = {
     clear: '清除',
     launcherSettings: '启动器设置',
     launcherPath: '游戏启动路径',
+    launcherAutoDetect: '自动检测游戏路径',
+    launcherBrowseItem: '浏览...',
     launcherPathPlaceholder: '自动检测（默认）',
     launcherShowDetectedPaths: '显示已检测到的游戏',
     launcherNoDetectedPaths: '未发现游戏安装',
     launcherLatest: '最新',
+    mobileDevicePlaceholder: '选择设备',
+    mobileAddDeviceItem: '添加设备',
     mcpServerConfig: 'MCP 服务器',
+    mcpClusterDefaultSubtitle: '跳板 MCP · 助理 MCP',
+    mcpClusterReadySubtitle: '跳板已安装 · 助理 MCP',
     mcpServerDescription: '该 MCP 提供日志查询、代码执行、画面捕获、自动化操作等能力。',
     mcpServerEnabled: '启用 MCP 服务器',
     mcpServerIp: '服务器 IP',
     mcpServerPort: '服务器端口',
-    getMcpBridgeTool: 'MCP 跳板',
-    mcpBridgeBadge: 'Bridge',
-    mcpBridgeDescription: '连接游戏内置 MCP 服务的标准输入输出跳板。',
-    getMcpAssistant: 'MC 助理 MCP',
+    getMcpBridgeTool: '跳板 MCP',
+    mcpBridgeBadge: '静默自引导',
+    mcpBridgeDescription: '后台静默运行、无感操控截图与 Python 代码诊断。',
+    getMcpAssistant: '助理 MCP',
     mcpAssistantBadge: 'RAG',
-    mcpAssistantDescription: 'MODSDK资料库，不依赖游戏本身。',
+    mcpAssistantDescription: 'ModSDK / SAPI 离线文档与原版资源知识库检索。',
+    mcpStatusInstalled: '已安装',
+    mcpStatusNotInstalled: '未安装',
+    mcpInstallBtn: '一键安装',
+    mcpManageBtn: '展开操作',
+    mcpUpdateBtn: '同步更新',
+    mcpUninstallBtn: '卸载删除',
+    mcpConfigPreviewTitle: 'MCP 客户端对接配置',
+    mcpCopyConfigBtn: '复制配置',
+    mcpOpenDirBtn: '打开目录',
+    mcpOpenDirTooltip: '在资源管理器中打开跳板 MCP 部署目录',
     hostBridgeTitle: '游戏与代码调试',
     hostBridgeCodeTab: '代码执行',
     hostBridgeSession: '游戏会话',
@@ -1498,13 +1628,15 @@ export const i18n: Record<string, I18nText> = {
     createConfigBtn: '生成 .mcdev.json',
     reloadConfigBtn: '重新读取',
     openPluginSettings: '打开设置',
-    openPluginSettingsTooltip: '在 VS Code 中打开 MC Dev Tools 全局设置',
+    openPluginSettingsTooltip: '在 VS Code 中打开 MCDevBench 全局设置',
     runtimeLogsTitle: '运行日志',
     runtimeLogsIdle: '空闲',
     runtimeLogsRunning: '运行中',
     runtimeLogsExited: '已结束',
     runtimeLogsEmpty: '暂无运行日志，启动游戏后日志将直接在此实时显示。',
-    runtimeLogsHiddenSystemHint: '正在等待模组日志输出（已隐藏系统启动日志，点击上方“隐藏系统日志”按钮可取消隐藏）...',
+    runtimeLogsHiddenSystemHint: '日志监听正常（已过滤 {count} 条系统与引擎日志，点击上方过滤按钮可查看全部）',
+    runtimeLogsFilteredByErrorsOnly: '日志监听正常（已接收 {count} 条），当前暂无错误或异常日志',
+    runtimeLogsFilteredBySearch: '日志监听正常（已接收 {count} 条），当前无匹配搜索关键词的日志',
     runtimeLogsSearchPlaceholder: '搜索过滤日志...',
     runtimeLogsHideSystem: '已启用隐藏系统日志（点击关闭并显示 [MCDK] / [HotReload] / [IPCSystem] 等系统日志）',
     runtimeLogsShowSystem: '已关闭隐藏系统日志（点击启用以隐藏系统日志）',
@@ -1513,6 +1645,8 @@ export const i18n: Record<string, I18nText> = {
     runtimeLogsErrorsOnly: '仅看错误（点击仅显示错误与异常日志）',
     runtimeLogsErrorsOnlyEnabled: '已启用仅看错误（点击关闭并恢复显示常规日志）',
     runtimeLogsAutoScroll: '自动滚动到底部',
+    runtimeLogsAutoScrollEnabled: '已启用自动滚动到底部（点击关闭）',
+    runtimeLogsAutoScrollDisabled: '已关闭自动滚动到底部（点击开启）',
     runtimeLogsCopy: '复制当前日志',
     runtimeLogsCopied: '已复制',
     runtimeLogsClear: '清空日志',
@@ -1520,8 +1654,10 @@ export const i18n: Record<string, I18nText> = {
     runtimeLogsStopInstance: '关闭当前游戏实例',
     runtimeLogsCloseTab: '关闭此游戏实例',
     runtimeLogsRemoveExitedTab: '关闭此日志标签',
-    runtimeLogsOpenViewport: '嵌入到“Minecraft 游戏”标签页',
-    runtimeLogsPopOutViewport: '弹出为独立窗口（弹出全部多开窗口并关闭标签页）',
+    runtimeLogsOpenViewport: '将此实例嵌入到“Minecraft 游戏”标签页',
+    runtimeLogsPopOutViewport: '弹出此游戏为独立窗口',
+    runtimeLogsPopOutEmulatorViewport: '弹出为安卓模拟器窗口',
+    runtimeLogsPopOutPhoneViewport: '弹出此手机画面为独立窗口',
     runtimeLogsCalibrateViewport: '校准游戏画面与标签页边框对齐',
     runtimeLogsResizeHint: '上下拖动调整高度（双击恢复自动占满侧边栏）',
     windowPreset720p: '720p (16:9)',
@@ -1531,6 +1667,7 @@ export const i18n: Record<string, I18nText> = {
     netherlinkTitle: '设备配对管理',
     netherlinkOnlineUsb: '在线 · USB',
     netherlinkOnlineLan: '在线 · 局域网',
+    netherlinkOnlineRemote: '在线 · 远程',
     netherlinkOffline: '设备离线',
     netherlinkUnpaired: '未配对',
     netherlinkPairingBadge: '等待配对',
@@ -1542,11 +1679,11 @@ export const i18n: Record<string, I18nText> = {
     netherlinkSyncBtn: '同步并热重载',
     netherlinkPairBtn: '配对管理',
     netherlinkPairAddDeviceBtn: '添加设备',
-    netherlinkPairCancelAddBtn: '关闭',
+    netherlinkPairCancelAddBtn: '收起',
     netherlinkAddEmulatorBtn: '添加模拟器',
-    netherlinkCancelAddEmulatorBtn: '关闭',
+    netherlinkCancelAddEmulatorBtn: '收起',
     netherlinkPairRemoveDeviceTooltip: '删除此设备并自动卸载连接器',
-    netherlinkPairScanQrHint: '手机打开连接器 NetherLink MCDK 扫码连接',
+    netherlinkPairScanQrHint: '手机打开连接器 MCDevBench 扫码连接',
     netherlinkApkBtn: '导出连接器 APK 文件',
     netherlinkAutoRefreshLabel: '画面刷新',
     netherlinkRefreshAuto: '自动刷新',
@@ -1563,6 +1700,7 @@ export const i18n: Record<string, I18nText> = {
     netherlinkAutoSyncToggle: '保存文件时自动增量同步并热重载',
     netherlinkUsbToggle: 'USB 高速隧道（启用时自动开启，不用时自动关闭）',
     netherlinkPairCodeLabel: '6 位配对码',
+    netherlinkPairCodeShortLabel: '配对码',
     netherlinkPairUsbActionBtn: '通过 USB 数据线配对',
     netherlinkPairUsbCancelBtn: '取消 USB 数据线配对',
     netherlinkPairUsbSentHint: '已开启 USB 配对模式，请连接数据线并在手机端确认连接',
@@ -1571,7 +1709,38 @@ export const i18n: Record<string, I18nText> = {
     netherlinkEmulatorAddrHint: '电脑模拟器地址: 10.0.2.2:47120',
     netherlinkNoDeviceHint: '尚未配对手机或模拟器',
     netherlinkMissingBinaryHint: '未找到内置 nlk.exe。',
-    builtinEmuTitle: '内置安卓模拟器',
+    netherlinkConnectorUpdateBadge: '更新连接器',
+    netherlinkConnectorUpdateTooltip: '检测到该设备仍在使用旧版连接器，点击通过 USB 一键更新或导出新版 MCDevBench 连接器 APK',
+    netherlinkRemotePcBtn: '作为远程设备接入',
+    netherlinkCancelRemotePcBtn: '收起',
+    netherlinkCopyPairUriBtn: '复制远程配对链接',
+    netherlinkCopyPairUriDone: '已复制远程配对链接',
+    netherlinkCopyPairUriTooltip: '复制后发给手机打开连接器或远程 PC 展开“作为远程设备接入”均可自动识别连接',
+    netherlinkRemotePcPairHint: '复制远程配对链接后，手机连接器与远程 PC 均可自动识别',
+    netherlinkAddrKindLan: '局域网',
+    netherlinkAddrKindRemoteVpn: '异地组网',
+    netherlinkAddrKindPublic: '公网地址',
+    netherlinkAddrKindEmulator: '本机模拟器',
+    netherlinkAddrCopyTooltip: '复制此地址',
+    netherlinkAddrCopiedHint: '已复制',
+    remotePcCardTitle: '作为远程设备接入',
+    remotePcCardSubtitle: '将本机接入另一台主开发机，由主开发机同步模组并远程启动/投屏控制本机游戏',
+    remotePcHostLabel: '主开发机地址',
+    remotePcCodeLabel: '配对码',
+    remotePcHostPlaceholder: '如 100.64.x.x:47120 或粘贴远程配对链接',
+    remotePcCodePlaceholder: '输入 6 位配对码',
+    remotePcNamePlaceholder: '输入本机显示名称',
+    remotePcLocalNameLabel: '本机名称',
+    remotePcAutoDetectedLinkHint: '已从链接自动识别（免填）',
+    remotePcConnectBtn: '连接并配对主开发机',
+    remotePcReconnectBtn: '立即重连',
+    remotePcDisconnectBtn: '断开并解除接入',
+    remotePcStateOnline: '已在线',
+    remotePcStateConnecting: '重连中...',
+    remotePcStateOffline: '未接入',
+    remotePcPairedMasterLabel: '已接入主开发机',
+    remotePcNodeNameLabel: '本机节点名称',
+    builtinEmuTitle: '安卓模拟器',
     builtinEmuSubtitle: 'Android 15 · ARM64 转译 · 无壳后台驻留',
     builtinEmuStateNotInstalled: '未部署',
     builtinEmuStateChecking: '正在检测...',
@@ -1593,10 +1762,11 @@ export const i18n: Record<string, I18nText> = {
     builtinEmuStopBtn: '停止模拟器',
     builtinEmuShowWindowBtn: '显示屏幕',
     builtinEmuHideWindowBtn: '后台隐藏',
+    builtinEmuDockToTabBtn: '嵌入标签',
     builtinEmuInstallApkBtn: '安装游戏',
-    builtinEmuInstallApkTooltip: '选择本地网易《我的世界测试版》(com.netease.mctest) 或其他 APK 一键安装到内置模拟器',
+    builtinEmuInstallApkTooltip: '选择本地网易《我的世界测试版》(com.netease.mctest) 或其他 APK 一键安装到安卓模拟器',
     builtinEmuInstallConnectorBtn: '安装连接器',
-    builtinEmuInstallConnectorTooltip: '将内置连接器 NetherLink MCDK 一键安装或更新到内置模拟器',
+    builtinEmuInstallConnectorTooltip: '将连接器 MCDevBench 一键安装或更新到安卓模拟器',
     builtinEmuConnectBtn: '连入调试桥',
     builtinEmuPerfBtn: '性能限制',
     builtinEmuPresetLabel: '机型档位',
@@ -1609,8 +1779,8 @@ export const i18n: Record<string, I18nText> = {
     perfLimiterTab: '性能限制',
     perfLimiterOpenBtn: '性能限制器（低配设备模拟）',
     perfLimiterOpenTooltip: '实时限制游戏或模拟器的 CPU 核心、GPU 算力、内存上限与磁盘 IO，模拟低端手机与 iOS 低内存环境',
-    perfLimiterProcessListTitle: '目标运行进程（PC 游戏与内置安卓模拟器）',
-    perfLimiterEmptyHint: '暂未检测到运行中的 Minecraft.Windows.exe 或内置安卓模拟器进程。',
+    perfLimiterProcessListTitle: '目标运行进程（PC 游戏与安卓模拟器）',
+    perfLimiterEmptyHint: '暂未检测到运行中的 Minecraft.Windows.exe 或安卓模拟器进程。',
     perfLimiterKindPc: 'PC 游戏',
     perfLimiterKindEmulator: '安卓模拟器',
     perfLimiterLiveMetricsTitle: '实时硬件资源占用',
@@ -1634,5 +1804,6 @@ export const i18n: Record<string, I18nText> = {
     perfLimiterMemHint: '通过 Win32 Job Object 限制进程提交内存上限，模拟 iOS / 低配安卓内存受限场景。',
     perfLimiterIoLabel: '低速闪存 IO 模拟',
     perfLimiterIoHint: '将进程磁盘 IO 优先级降为最低（VeryLow），测试区块加载与存档读写在慢速存储下的表现。',
+    dismissNotice: '关闭提示',
   },
 };

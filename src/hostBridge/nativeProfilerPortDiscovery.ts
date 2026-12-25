@@ -15,8 +15,19 @@ export function parseNetstatTracyListeners(output: string): NativeProfilerEndpoi
         if (columns.length < 5 || columns[0].toUpperCase() !== 'TCP') {
             continue;
         }
+        const foreignAddr = columns[2];
         const state = columns[columns.length - 2].toUpperCase();
-        if (state !== 'LISTENING' && state !== '侦听') {
+        const isZeroForeign =
+            foreignAddr === '0.0.0.0:0' ||
+            foreignAddr === '[::]:0' ||
+            foreignAddr === '*:*' ||
+            /:0$/.test(foreignAddr);
+        const isExplicitListen =
+            state === 'LISTENING' ||
+            state === 'LISTEN' ||
+            state === '侦听' ||
+            state === '聆聽';
+        if (!isExplicitListen && !isZeroForeign) {
             continue;
         }
         const pid = Number(columns[columns.length - 1]);

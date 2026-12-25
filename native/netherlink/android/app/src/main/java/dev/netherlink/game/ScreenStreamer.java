@@ -3,6 +3,9 @@ package dev.netherlink.game;
 import android.app.Activity;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.PorterDuff;
+import android.graphics.PorterDuffXfermode;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaCodecList;
@@ -323,6 +326,7 @@ final class ScreenStreamer {
         private final Object surfaceLock = new Object();
         private final Object codecParamLock = new Object();
         private final Object slotLock = new Object();
+        private final Paint opaqueBlitPaint = createOpaqueBlitPaint();
         private final byte[] headerBuf = new byte[24];
         private final long streamStartNano = System.nanoTime();
 
@@ -377,6 +381,14 @@ final class ScreenStreamer {
             this.jpegQuality = jpegQuality;
             this.curFullW = initialFullW;
             this.curFullH = initialFullH;
+        }
+
+        private static Paint createOpaqueBlitPaint() {
+            Paint paint = new Paint();
+            paint.setFilterBitmap(false);
+            paint.setDither(false);
+            paint.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.SRC));
+            return paint;
         }
 
         boolean isRunning() {
@@ -667,6 +679,7 @@ final class ScreenStreamer {
                             targetBmp.recycle();
                         }
                         targetBmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888);
+                        targetBmp.setHasAlpha(false);
                         slots[chosenIdx] = targetBmp;
                     }
 
@@ -675,6 +688,9 @@ final class ScreenStreamer {
                         SystemClock.sleep(25L);
                         continue;
                     }
+                    // 基岩版实体多纹理着色器（如羊脸/羊腿染色遮罩、马斑纹层）会将非透明度蒙版值（如 A=0）直接写入主帧缓冲 Alpha 通道；
+                    // 强制标记为无 Alpha 不透明位图（RGBX），防止硬件 Canvas / Skia 按 SRC_OVER 累加或预乘反算导致纯白过曝与偏色。
+                    targetBmp.setHasAlpha(false);
 
                     synchronized (slotLock) {
                         pendingSlot = new CapturedFrameSlot(chosenIdx, targetBmp, srcW, srcH, targetW, targetH);
@@ -829,7 +845,8 @@ final class ScreenStreamer {
                     if (canvas == null) {
                         return false;
                     }
-                    canvas.drawBitmap(bitmap, 0f, 0f, null);
+                    bitmap.setHasAlpha(false);
+                    canvas.drawBitmap(bitmap, 0f, 0f, opaqueBlitPaint);
                     encoderSurface.unlockCanvasAndPost(canvas);
                     return true;
                 } catch (Throwable t) {

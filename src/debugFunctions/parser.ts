@@ -164,29 +164,34 @@ function resolveModulePath(workspaceName: string, root: string, filePath: string
         : undefined;
 }
 
+function stripTypeAnnotation(paramSegment: string): string {
+    const colonIndex = findTopLevelCharacter(paramSegment, ':');
+    return (colonIndex < 0 ? paramSegment : paramSegment.slice(0, colonIndex)).trim();
+}
+
 function parseParameters(signature: string): DebugFunctionParameter[] {
     const parameters: DebugFunctionParameter[] = [];
     for (const rawParameter of splitTopLevel(signature, ',')) {
         const raw = rawParameter.trim();
-        if (!raw) {
+        if (!raw || raw === '/' || raw === '*') {
             continue;
         }
         if (raw.startsWith('**')) {
-            const name = raw.slice(2).trim();
+            const name = stripTypeAnnotation(raw.slice(2));
             if (IDENTIFIER.test(name)) {
                 parameters.push({ name, kind: 'kwargs', required: false });
             }
             continue;
         }
         if (raw.startsWith('*')) {
-            const name = raw.slice(1).trim();
+            const name = stripTypeAnnotation(raw.slice(1));
             if (IDENTIFIER.test(name)) {
                 parameters.push({ name, kind: 'varargs', required: false });
             }
             continue;
         }
         const equalIndex = findTopLevelCharacter(raw, '=');
-        const name = (equalIndex < 0 ? raw : raw.slice(0, equalIndex)).trim();
+        const name = stripTypeAnnotation(equalIndex < 0 ? raw : raw.slice(0, equalIndex));
         if (!IDENTIFIER.test(name)) {
             continue;
         }
@@ -223,11 +228,12 @@ function maskPythonStringsAndComments(source: string): string {
                 escaped = false;
                 continue;
             }
-            if (triple && source.slice(index, index + 3) === quote.repeat(3)) {
+            if (triple && !escaped && source.slice(index, index + 3) === quote.repeat(3)) {
                 chars[index] = chars[index + 1] = chars[index + 2] = ' ';
                 index += 2;
                 quote = '';
                 triple = false;
+                escaped = false;
                 continue;
             }
             chars[index] = char === '\n' ? '\n' : ' ';

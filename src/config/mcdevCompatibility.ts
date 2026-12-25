@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as jsonc from 'jsonc-parser';
 import { McdevConfig, ModDirConfig } from '../types';
+import { extractProjectBusinessConfig, isMcfp2KeyStructure } from './versionFingerprint';
 
 export type McdevCompatSeverity = 'error' | 'warning' | 'info';
 
@@ -119,7 +120,15 @@ export function inspectMcdevJsonCompatibility(
         };
     }
 
-    const root = parsed as Record<string, unknown>;
+    const rawRoot = parsed as Record<string, unknown>;
+    const extracted = extractProjectBusinessConfig(rawRoot);
+    const rootKeys = Object.keys(rawRoot);
+    const isAllMcfp2Namespace = rootKeys.length > 0 && rootKeys.every(k => isMcfp2KeyStructure(k));
+    const root: Record<string, unknown> = extracted.foundCurrentEdition
+        ? extracted.businessConfig
+        : isAllMcfp2Namespace
+          ? {}
+          : rawRoot;
 
     // 1. included_mod_dirs：原生 mcdk 与 nlk 强制要求数组
     if (root.included_mod_dirs !== undefined) {
@@ -151,7 +160,7 @@ export function inspectMcdevJsonCompatibility(
         }
     }
 
-    // 2. world_folder_name：原生 nlk 拒绝非 ASCII 中文目录名或非法路径字符
+    // 2. world_folder_name：原生 nlk 严格要求 ASCII [A-Za-z0-9_.-] 且不以 '.' 开头、长度 <= 64
     if (root.world_folder_name !== undefined) {
         if (typeof root.world_folder_name !== 'string') {
             issues.push({
@@ -162,13 +171,13 @@ export function inspectMcdevJsonCompatibility(
             });
         } else if (
             root.world_folder_name.length > 0 &&
-            (/[^\x20-\x7E]/.test(root.world_folder_name) || /[<>:"/\\|?*]/.test(root.world_folder_name))
+            (!/^[A-Za-z0-9_.-]{1,64}$/.test(root.world_folder_name) || root.world_folder_name.startsWith('.'))
         ) {
             issues.push({
                 code: 'non_ascii_world_folder',
                 severity: 'warning',
                 field: 'world_folder_name',
-                message: 'world_folder_name 含中文或特殊路径字符，跨端 nlk 会拒绝启动；存档目录名建议仅用英文/数字/下划线，中文显示名请写在 world_name。',
+                message: 'world_folder_name 含中文、空格或特殊字符，跨端 nlk 会拒绝启动；存档目录名建议仅用英文/数字/下划线，中文显示名请写在 world_name。',
             });
         }
     }
@@ -222,17 +231,18 @@ export function inspectMcdevJsonCompatibility(
         });
     }
 
-    // 6. world_seed：原生 mcdk get<uint64_t>() 仅接受整数或 null，传字符串/布尔值会抛异常
+    // 6. world_seed：支持有符号 64 位整数（数字或整数字符串）或 null
     if (
         root.world_seed !== undefined &&
         root.world_seed !== null &&
-        !(typeof root.world_seed === 'number' && Number.isInteger(root.world_seed))
+        !(typeof root.world_seed === 'number' && Number.isFinite(root.world_seed) && Number.isInteger(root.world_seed)) &&
+        !(typeof root.world_seed === 'string' && /^-?\d{1,20}$/.test(root.world_seed.trim()))
     ) {
         issues.push({
             code: 'invalid_world_seed',
             severity: 'error',
             field: 'world_seed',
-            message: 'world_seed 必须为整数或 null，字符串或布尔值会导致原生 mcdk 解析崩溃。',
+            message: 'world_seed 必须为 64 位整数或 null。',
         });
     }
 
@@ -282,18 +292,25 @@ export function inspectMcdevJsonCompatibility(
 /**
  * 在生成传给 mcdk.exe 的外部 runtime 配置前，对易引发原生 C++ 解析崩溃的畸形字段做无损类型兜底。
  */
-export function sanitizeConfigForNativeMcdk(config: McdevConfig): McdevConfig {
+export function sanitizeConfigForNativeMcdk(
+    config: McdevConfig,
+    options?: { readonly preserveExplicitEmptyModDirs?: boolean }
+): McdevConfig {
     const out: Record<string, unknown> = { ...config };
 
     if (typeof out.included_mod_dirs === 'string') {
         const trimmed = out.included_mod_dirs.trim();
         out.included_mod_dirs = [trimmed || './'];
     } else if (Array.isArray(out.included_mod_dirs)) {
-        const validDirs = out.included_mod_dirs.filter(
-            (item): item is string | ModDirConfig =>
-                typeof item === 'string' || (isPlainObject(item) && (item.path === undefined || typeof item.path === 'string'))
-        );
-        out.included_mod_dirs = validDirs.length > 0 ? validDirs : ['./'];
+        if (out.included_mod_dirs.length === 0 && options?.preserveExplicitEmptyModDirs) {
+            out.included_mod_dirs = [];
+        } else {
+            const validDirs = out.included_mod_dirs.filter(
+                (item): item is string | ModDirConfig =>
+                    typeof item === 'string' || (isPlainObject(item) && (item.path === undefined || typeof item.path === 'string'))
+            );
+            out.included_mod_dirs = validDirs.length > 0 ? validDirs : ['./'];
+        }
     } else if (out.included_mod_dirs !== undefined) {
         delete out.included_mod_dirs;
     }
@@ -332,11 +349,49 @@ export function sanitizeConfigForNativeMcdk(config: McdevConfig): McdevConfig {
 
     if (out.world_seed !== undefined && out.world_seed !== null) {
         if (typeof out.world_seed === 'string' && /^-?\d+$/.test(out.world_seed.trim())) {
-            const parsedSeed = Number(out.world_seed.trim());
-            out.world_seed = Number.isSafeInteger(parsedSeed) && parsedSeed >= 0 ? parsedSeed : null;
-        } else if (!(typeof out.world_seed === 'number' && Number.isInteger(out.world_seed) && out.world_seed >= 0)) {
+            try {
+                const big = BigInt(out.world_seed.trim());
+                if (big >= BigInt('-9223372036854775808') && big <= BigInt('9223372036854775807')) {
+                    const num = Number(big);
+                    out.world_seed = Number.isSafeInteger(num) ? num : big.toString();
+                } else {
+                    out.world_seed = null;
+                }
+            } catch {
+                out.world_seed = null;
+            }
+        } else if (typeof out.world_seed === 'number' && Number.isFinite(out.world_seed) && Number.isInteger(out.world_seed)) {
+            out.world_seed = out.world_seed;
+        } else {
             out.world_seed = null;
         }
+    }
+
+    if (isPlainObject(out.window_style)) {
+        const ws: Record<string, unknown> = { ...out.window_style };
+        if (Array.isArray(ws.fixed_size)) {
+            const w = Number(ws.fixed_size[0]);
+            const h = Number(ws.fixed_size[1]);
+            if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
+                ws.fixed_size = [Math.trunc(w), Math.trunc(h)];
+            } else {
+                ws.fixed_size = null;
+            }
+        } else if (ws.fixed_size !== undefined && ws.fixed_size !== null) {
+            ws.fixed_size = null;
+        }
+        if (Array.isArray(ws.fixed_position)) {
+            const x = Number(ws.fixed_position[0]);
+            const y = Number(ws.fixed_position[1]);
+            if (Number.isFinite(x) && Number.isFinite(y)) {
+                ws.fixed_position = [Math.trunc(x), Math.trunc(y)];
+            } else {
+                ws.fixed_position = null;
+            }
+        } else if (ws.fixed_position !== undefined && ws.fixed_position !== null) {
+            ws.fixed_position = null;
+        }
+        out.window_style = ws;
     }
 
     return out as McdevConfig;

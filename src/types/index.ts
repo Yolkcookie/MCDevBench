@@ -25,7 +25,8 @@ export interface McdbgListResult {
 /** MOD 目录配置 */
 export interface ModDirConfig {
     path: string;
-    hot_reload: boolean;
+    hot_reload?: boolean;
+    enabled?: boolean;
 }
 
 /** 扩展游戏规则配置（同步写入存档 level.dat） */
@@ -69,15 +70,14 @@ export interface McdevGameRules {
     function_command_limit?: number;
 }
 
-/** .mcdev.json 配置结构 */
+/** .mcdev.json 当前魔改版指纹块内的纯业务配置结构 */
 export interface McdevConfig {
-    version_fingerprint?: string;
     game_executable_path?: string;
     included_mod_dirs?: (string | ModDirConfig)[];
     log_protocol?: 0 | 1;
     world_name?: string;
     world_folder_name?: string;
-    world_seed?: number | null;
+    world_seed?: number | string | null;
     world_type?: number;
     game_mode?: number;
     reset_world?: boolean;
@@ -122,6 +122,7 @@ export interface McdevConfig {
         enabled?: boolean;
         server_ip?: string;
         server_port?: number;
+        auth_token?: string;
         [key: string]: unknown;
     };
     mcdev_tools?: {

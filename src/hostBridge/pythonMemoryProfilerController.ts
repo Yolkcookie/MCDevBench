@@ -1,6 +1,6 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { HostBridgeManager } from './manager';
+import { GameSessionBridgeLike, HostBridgeSnapshot } from './types';
 import {
     buildPythonMemoryCleanupCode,
     buildPythonMemoryCollectCode,
@@ -15,7 +15,6 @@ import {
     writePythonMemoryReport
 } from './pythonMemoryProfilerReport';
 import { openPythonProfilerSource } from './pythonProfilerNavigation';
-import { HostBridgeSnapshot } from './types';
 
 interface PythonMemoryRuntime {
     key: string;
@@ -41,7 +40,7 @@ export class PythonMemoryProfilerController implements vscode.Disposable {
     private disposePromise?: Promise<void>;
     private disposed = false;
 
-    constructor(private readonly hostBridgeManager: HostBridgeManager) {}
+    constructor(private readonly hostBridgeManager: GameSessionBridgeLike) {}
 
     public async handleMessage(webview: vscode.Webview, message: any): Promise<boolean> {
         if (typeof message?.type !== 'string' || !message.type.startsWith('pythonMemoryProfiler')) {
@@ -90,6 +89,14 @@ export class PythonMemoryProfilerController implements vscode.Disposable {
                 case 'pythonMemoryProfilerOpenFrame':
                     await this.openFrame(key, sessionId, message.allocationId, message.frameIndex);
                     return true;
+                case 'pythonMemoryProfilerClearError': {
+                    const completed = this.completed.get(key);
+                    if (completed?.reportError !== undefined) {
+                        completed.reportError = undefined;
+                        await this.postState(webview, requestId, sessionId, connectionGeneration);
+                    }
+                    return true;
+                }
             }
         } catch (error) {
             await this.postState(webview, requestId, sessionId, connectionGeneration).catch(() => undefined);
@@ -115,7 +122,7 @@ export class PythonMemoryProfilerController implements vscode.Disposable {
                 continue;
             }
             this.removeRuntime(runtime);
-            if (session?.connected && session.state === 'game_ready') {
+            if (session?.connected && session.connectionGeneration === runtime.connectionGeneration) {
                 void this.runExclusive(key, () => this.cleanup(runtime.sessionId)).catch(() => undefined);
             }
             this.completed.delete(key);

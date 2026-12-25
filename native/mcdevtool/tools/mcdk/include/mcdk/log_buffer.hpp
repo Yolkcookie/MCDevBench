@@ -33,9 +33,12 @@ namespace mcdk {
             bool               more    = false;
         };
 
+        using AppendObserver = std::function<void(const Entry&)>;
+
         explicit LogBuffer(std::size_t capacity = 1000, std::size_t clearBatchSize = 250);
 
         void add(std::string line);
+        void setAppendObserver(AppendObserver observer);
         // 清空内容，序号继续递增，旧游标仍然有效。
         void clear();
 
@@ -56,6 +59,7 @@ namespace mcdk {
         std::uint64_t      mNextSeq = 1;
         std::size_t        mCapacity;
         std::size_t        mClearBatchSize;
+        AppendObserver     mAppendObserver;
         mutable std::mutex mMutex;
     };
 

@@ -33,7 +33,7 @@ namespace nl::link {
 // 线程：所有方法与回调都在驱动 io 的线程上执行。onClosed 恰好回调一次，之后不再有任何回调。
 struct MuxSessionOptions {
     std::chrono::milliseconds heartbeatInterval{5'000};
-    std::chrono::milliseconds idleTimeout{15'000};
+    std::chrono::milliseconds idleTimeout{25'000};
     std::size_t               maxQueuedBytes = 32U * 1024U * 1024U; // 写队列上限，超过视为对端读不动
     std::uint32_t             firstChannelId = 1;                   // 本端打开的数据通道号：1,3,5…（设备）或 2,4,6…（PC）
 };

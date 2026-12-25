@@ -1,17 +1,23 @@
 import * as vscode from 'vscode';
-import { McdevConfigStore, getGlobalSettings } from '../config';
+import { MCDEV_ROOT_SETTING_KEY, McdevConfigStore, getGlobalSettings } from '../config';
 import {
     NativeViewportDockMode,
-    forceResyncNativeViewport,
     isNativeViewportDockSupported,
+    isRemoteExtensionHost,
+    queryNativeViewportCalibration,
     removeNativeViewportGame,
     setNativeViewportGameMode,
     shutdownNativeViewportDock,
-    updateNativeViewportLayout
+    updateNativeViewportLayout,
 } from '../native/viewportDock';
-import { NetherLinkManager, formatNlkExecOutput } from '../netherlink';
+import { NetherLinkManager, NlkStreamEndpointInfo } from '../netherlink';
 import { ManagedSessionSnapshot, McdkProcessManager } from '../runtime';
 import { getNonce } from '../utils';
+import {
+    buildViewportConnectSrcCsp,
+    httpUriToWebSocketBaseUrl,
+} from '../utils/remoteUri';
+import { StandaloneMobilePopoutManager } from './standalonePopoutManager';
 
 interface WebviewViewportMetrics {
     anchorLeft: number;
@@ -21,6 +27,11 @@ interface WebviewViewportMetrics {
     webviewWidth: number;
     webviewHeight: number;
     dpr: number;
+}
+
+interface CalibratedWebviewOffset {
+    left: number;
+    top: number;
 }
 
 interface PendingKeyControlPayload {
@@ -34,6 +45,7 @@ interface PendingKeyControlPayload {
 }
 
 const NETHERLINK_SESSION_PREFIX = 'netherlink-';
+const PANEL_STREAM_SOURCE = 'panel';
 
 function extractNetherLinkDeviceId(sessionId?: string | null): string | undefined {
     if (typeof sessionId === 'string' && sessionId.startsWith(NETHERLINK_SESSION_PREFIX)) {
@@ -41,6 +53,10 @@ function extractNetherLinkDeviceId(sessionId?: string | null): string | undefine
         return id || undefined;
     }
     return undefined;
+}
+
+function toStreamSourceKey(sourceSessionId?: string): string {
+    return sourceSessionId ? `popout:${sourceSessionId}` : PANEL_STREAM_SOURCE;
 }
 
 function isBenignKeyControlError(message: string): boolean {
@@ -67,14 +83,20 @@ export class GameViewportPanel implements vscode.Disposable {
     private readonly tabModeEmitter = new vscode.EventEmitter<boolean>();
     private readonly activeSessionEmitter = new vscode.EventEmitter<string>();
     private readonly stoppingSessionIds = new Set<string>();
-    private readonly streamingActiveDevices = new Set<string>();
+    private readonly streamingSourcesByDevice = new Map<string, Set<string>>();
+    private readonly captureInFlightDevices = new Set<string>();
+    private readonly keyControlInFlightDevices = new Set<string>();
+    private readonly pendingKeyControlByDevice = new Map<string, PendingKeyControlPayload>();
     private readonly zeroWidthMarker = createZeroWidthMarker();
+    private readonly popoutManager: StandaloneMobilePopoutManager;
     private activeSessionId?: string;
     private lastMetrics?: WebviewViewportMetrics;
+    private calibratedWebviewOffset?: CalibratedWebviewOffset;
     private disposeIntent: 'closeGames' | 'popOut' | 'silentClose' = 'closeGames';
-    private captureInFlight = false;
-    private keyControlInFlight = false;
-    private pendingKeyControl?: PendingKeyControlPayload;
+    private syncDockInFlight?: Promise<void>;
+    private syncDockQueued = false;
+    private syncingEmulatorVisibility = false;
+    private disposePromise?: Promise<void>;
     private disposed = false;
 
     public readonly onDidChangeTabMode = this.tabModeEmitter.event;
@@ -86,29 +108,36 @@ export class GameViewportPanel implements vscode.Disposable {
         private readonly netherLinkManager?: NetherLinkManager,
         private readonly configStore?: McdevConfigStore
     ) {
+        this.popoutManager = new StandaloneMobilePopoutManager(extensionUri, {
+            onClientMessage: (sessionId, msg) => {
+                void this.handleWebviewMessage(msg, sessionId);
+            },
+            onUserClosedWindow: sessionId => {
+                const devId = extractNetherLinkDeviceId(sessionId);
+                if (devId) {
+                    this.setDeviceStreamingSource(devId, toStreamSourceKey(sessionId), false);
+                }
+                // 用户直接点击了独立手机弹出窗口的系统关闭按钮，同步停止该手机测试会话
+                this.stopSessionAndCloseTabIfLast(sessionId);
+            },
+        });
+        if (this.netherLinkManager) {
+            this.popoutManager.attachStreamServer(this.netherLinkManager.getStreamServer());
+        }
+
         this.disposables.push(
             this.tabModeEmitter,
             this.activeSessionEmitter,
+            this.popoutManager,
             this.processManager.onDidCreateSession(session => {
-                if (session.mcdkPid <= 0) {
-                    // 跨端测试实例：自动纳入统一的“Minecraft 游戏”标签页并切换为当前激活标签
-                    this.activeSessionId = session.id;
-                    this.show(true);
-                    void this.syncAllGameDockModes();
-                    this.postSessionsState();
-                    return;
-                }
-                const otherRunning = this.processManager
-                    .getSessions()
-                    .filter(s => s.id !== session.id && s.state === 'running' && s.mcdkPid > 0);
-                const currentlyPoppedOut =
-                    !this.panel && otherRunning.length > 0 && otherRunning.every(s => !s.docked);
-
-                if (currentlyPoppedOut) {
-                    this.processManager.setSessionDocked(session.id, false);
-                } else {
-                    this.activeSessionId = session.id;
-                    if (session.docked && isNativeViewportDockSupported) {
+                this.stoppingSessionIds.delete(session.id);
+                if (session.docked) {
+                    if (
+                        session.mcdkPid <= 0 ||
+                        isNativeViewportDockSupported ||
+                        process.platform === 'win32'
+                    ) {
+                        this.activeSessionId = session.id;
                         this.show(true);
                     }
                 }
@@ -117,13 +146,17 @@ export class GameViewportPanel implements vscode.Disposable {
             }),
             this.processManager.onDidExitSession(session => {
                 this.stoppingSessionIds.delete(session.id);
+                const devId = extractNetherLinkDeviceId(session.id);
+                if (devId) {
+                    this.streamingSourcesByDevice.delete(devId);
+                    this.pendingKeyControlByDevice.delete(devId);
+                }
+                this.popoutManager.closeWindow(session.id);
                 if (session.mcdkPid > 0) {
                     void removeNativeViewportGame(this.extensionUri.fsPath, session.mcdkPid);
                 }
-                const hasRemainingRunning = this.processManager
-                    .getSessions()
-                    .some(s => s.state === 'running' && !this.stoppingSessionIds.has(s.id));
-                if (!hasRemainingRunning && this.panel) {
+                const hasRemainingDocked = this.hasAnyDockedRunningSession();
+                if (!hasRemainingDocked && this.panel) {
                     this.closeTabWithoutPopOut();
                     return;
                 }
@@ -132,20 +165,82 @@ export class GameViewportPanel implements vscode.Disposable {
                 this.postSessionsState();
             }),
             this.processManager.onDidChangeSessions(() => {
+                for (const s of this.processManager.getSessions()) {
+                    if (s.state !== 'running') {
+                        this.stoppingSessionIds.delete(s.id);
+                    }
+                }
+                const hasRemainingDocked = this.hasAnyDockedRunningSession();
+                if (!hasRemainingDocked && this.panel) {
+                    this.closeTabWithoutPopOut();
+                    return;
+                }
                 this.ensureValidActiveSession();
                 this.postSessionsState();
             })
         );
 
         if (this.netherLinkManager) {
+            const builtinEmu = this.netherLinkManager.getBuiltinEmulator();
+            if (builtinEmu) {
+                this.disposables.push(
+                    builtinEmu.onDidChangeWindowVisible(visible => {
+                        if (this.syncingEmulatorVisibility || this.disposed) {
+                            return;
+                        }
+                        if (visible) {
+                            // 用户在模拟器卡片手动点击“显示屏幕”时，将正在内嵌中的本机模拟器实例自动切换为弹出态
+                            let changedAny = false;
+                            for (const s of this.processManager.getSessions()) {
+                                const devId = extractNetherLinkDeviceId(s.id);
+                                if (
+                                    s.state === 'running' &&
+                                    s.docked &&
+                                    devId &&
+                                    this.netherLinkManager?.isManagedBuiltinEmulatorDevice(devId)
+                                ) {
+                                    this.processManager.setSessionDocked(s.id, false);
+                                    changedAny = true;
+                                }
+                            }
+                            if (changedAny) {
+                                if (!this.hasAnyDockedRunningSession() && this.panel) {
+                                    this.closeTabWithoutPopOut();
+                                } else {
+                                    this.ensureValidActiveSession();
+                                    void this.syncAllGameDockModes();
+                                    this.postSessionsState();
+                                }
+                            }
+                        } else {
+                            // 用户在模拟器运行游戏期间点击“嵌入标签”（隐藏原生模拟器窗口）时，自动将该模拟器实例重新嵌入到“Minecraft 游戏”标签页
+                            for (const s of this.processManager.getSessions()) {
+                                const devId = extractNetherLinkDeviceId(s.id);
+                                if (
+                                    s.state === 'running' &&
+                                    !s.docked &&
+                                    devId &&
+                                    this.netherLinkManager?.isManagedBuiltinEmulatorDevice(devId)
+                                ) {
+                                    void this.dockSession(s.id);
+                                    break;
+                                }
+                            }
+                        }
+                    })
+                );
+            }
+
             this.disposables.push(
                 this.netherLinkManager.onDidChangeState(snapshot => {
+                    const payload = {
+                        type: 'netherlinkState',
+                        snapshot,
+                    };
                     if (this.panel) {
-                        void this.panel.webview.postMessage({
-                            type: 'netherlinkState',
-                            snapshot,
-                        });
+                        void this.panel.webview.postMessage(payload);
                     }
+                    this.popoutManager.broadcastToAllWindows(payload);
                 }),
                 this.netherLinkManager.onDidRequestManualCapture(deviceId => {
                     const runningNlkSessions = this.processManager
@@ -154,18 +249,21 @@ export class GameViewportPanel implements vscode.Disposable {
                     const matched = deviceId
                         ? runningNlkSessions.find(s => s.id === `${NETHERLINK_SESSION_PREFIX}${deviceId}`)
                         : runningNlkSessions[0];
-                    if (matched) {
+                    if (matched && matched.docked) {
                         this.activeSessionId = matched.id;
                         this.show(true);
                         void this.syncAllGameDockModes();
                         this.postSessionsState();
                     }
                     const targetDevId = deviceId ?? extractNetherLinkDeviceId(this.activeSessionId);
-                    if (this.isDeviceStreaming(targetDevId) && this.panel) {
-                        void this.panel.webview.postMessage({
-                            type: 'netherlinkForceKeyframe',
-                            deviceId: targetDevId,
-                        });
+                    const keyframeMsg = {
+                        type: 'netherlinkForceKeyframe',
+                        deviceId: targetDevId,
+                    };
+                    if (matched && this.popoutManager.hasOpenWindow(matched.id)) {
+                        this.popoutManager.postToWindow(matched.id, keyframeMsg);
+                    } else if (this.isDeviceStreaming(targetDevId) && this.panel) {
+                        void this.panel.webview.postMessage(keyframeMsg);
                     } else {
                         void this.captureAndPostNetherLinkFrame(targetDevId);
                     }
@@ -183,7 +281,7 @@ export class GameViewportPanel implements vscode.Disposable {
 
         this.disposables.push(
             vscode.workspace.onDidChangeConfiguration(evt => {
-                if (evt.affectsConfiguration('mcdev-tools.debugKeybindings')) {
+                if (evt.affectsConfiguration(MCDEV_ROOT_SETTING_KEY)) {
                     void this.postDebugKeybindings();
                 }
             })
@@ -192,6 +290,12 @@ export class GameViewportPanel implements vscode.Disposable {
 
     public get isTabModeActive(): boolean {
         return Boolean(this.panel);
+    }
+
+    private hasAnyDockedRunningSession(): boolean {
+        return this.processManager
+            .getSessions()
+            .some(s => s.state === 'running' && s.docked && !this.stoppingSessionIds.has(s.id));
     }
 
     public show(preserveFocus = false): void {
@@ -222,7 +326,10 @@ export class GameViewportPanel implements vscode.Disposable {
         );
 
         this.panel = panel;
-        panel.iconPath = vscode.Uri.joinPath(this.extensionUri, 'images', 'icon.png');
+        panel.iconPath = {
+            light: vscode.Uri.joinPath(this.extensionUri, 'images', 'mcdb-tab-light.svg'),
+            dark: vscode.Uri.joinPath(this.extensionUri, 'images', 'mcdb-tab-dark.svg'),
+        };
         panel.webview.html = this.getHtml(panel.webview);
         this.netherLinkManager?.setPollingActive('game-viewport', panel.visible);
 
@@ -247,54 +354,136 @@ export class GameViewportPanel implements vscode.Disposable {
     }
 
     /**
-     * 将所有运行中的多开游戏窗口纳入标签页模式并打开/切换到游戏标签页
+     * 将单个已弹出的运行实例（PC、真机手机或安卓模拟器）重新嵌入到“Minecraft 游戏”标签页
      */
-    public dockAllAndOpenTab(preferredSessionId?: string): void {
-        for (const session of this.processManager.getSessions()) {
-            if (session.state === 'running' && session.mcdkPid > 0) {
-                this.processManager.setSessionDocked(session.id, true);
-            }
+    public async dockSession(sessionId: string): Promise<void> {
+        const target = this.processManager
+            .getSessions()
+            .find(s => s.id === sessionId && s.state === 'running');
+        if (!target) {
+            return;
         }
-        if (preferredSessionId) {
-            this.activeSessionId = preferredSessionId;
-        }
-        this.ensureValidActiveSession();
-        this.show(false);
-        void this.syncAllGameDockModes();
-        this.postSessionsState();
-        const nlkDevId = extractNetherLinkDeviceId(this.activeSessionId);
-        if (nlkDevId && !this.isDeviceStreaming(nlkDevId)) {
-            void this.captureAndPostNetherLinkFrame(nlkDevId);
-        }
-    }
 
-    /**
-     * 一键弹出全部多开窗口为独立窗口，并关闭游戏标签页
-     */
-    public popOutAllAndCloseTab(): void {
-        for (const session of this.processManager.getSessions()) {
-            if (session.state === 'running') {
-                this.processManager.setSessionDocked(session.id, false);
-                if (session.mcdkPid > 0) {
-                    void setNativeViewportGameMode(
-                        this.extensionUri.fsPath,
-                        session.mcdkPid,
-                        NativeViewportDockMode.Standalone
-                    );
+        const deviceId = extractNetherLinkDeviceId(target.id);
+        if (deviceId) {
+            this.setDeviceStreamingSource(deviceId, toStreamSourceKey(target.id), false);
+            this.popoutManager.closeWindow(target.id);
+            if (this.netherLinkManager?.isManagedBuiltinEmulatorDevice(deviceId)) {
+                const emu = this.netherLinkManager.getBuiltinEmulator();
+                if (emu && emu.getSnapshot().windowVisible) {
+                    this.syncingEmulatorVisibility = true;
+                    try {
+                        await emu.setWindowVisible(false, false);
+                    } finally {
+                        this.syncingEmulatorVisibility = false;
+                    }
                 }
             }
         }
-        const p = this.panel;
-        if (p) {
-            this.disposeIntent = 'popOut';
-            p.dispose();
-        } else {
-            this.tabModeEmitter.fire(false);
+
+        this.processManager.setSessionDocked(target.id, true);
+        this.activeSessionId = target.id;
+        this.show(false);
+        await this.syncAllGameDockModes();
+        this.postSessionsState();
+        if (deviceId && !this.isDeviceStreaming(deviceId)) {
+            void this.captureAndPostNetherLinkFrame(deviceId);
         }
     }
 
     /**
-     * 关闭指定运行中的游戏会话；若它是最后一个正在运行的游戏，立即关闭右侧游戏标签页（且不触发弹出闪烁）
+     * 将单个内嵌中的运行实例弹出为外部独立桌面窗口：
+     * - PC 实例：恢复 Win32 标准带标题栏桌面窗口；
+     * - 安卓模拟器实例：变回并置前激活安卓模拟器自身的原生窗口；
+     * - 真机手机实例：弹出无地址栏的独立桌面手机投屏操控窗口；
+     * 弹出的实例将不再显示在内嵌标签页中；若已无其他内嵌实例，自动关闭内嵌标签页。
+     */
+    public async popOutSession(sessionId?: string): Promise<void> {
+        const targetId = sessionId ?? this.activeSessionId;
+        if (!targetId) {
+            return;
+        }
+        const target = this.processManager
+            .getSessions()
+            .find(s => s.id === targetId && s.state === 'running');
+        if (!target) {
+            return;
+        }
+
+        this.processManager.setSessionDocked(target.id, false);
+        const deviceId = extractNetherLinkDeviceId(target.id);
+        if (deviceId) {
+            this.setDeviceStreamingSource(deviceId, PANEL_STREAM_SOURCE, false);
+        }
+
+        const noDockedRemain = !this.hasAnyDockedRunningSession();
+        // 若弹出后已无其他内嵌会话，先关闭 VS Code 内嵌标签页使宿主完成焦点收敛，再弹出并置前目标窗口，避免标签页关闭反抢焦点将模拟器压在 VS Code 下方
+        if (noDockedRemain && this.panel) {
+            this.closeTabWithoutPopOut();
+        }
+
+        if (target.mcdkPid > 0) {
+            if (isNativeViewportDockSupported) {
+                await setNativeViewportGameMode(
+                    this.extensionUri.fsPath,
+                    target.mcdkPid,
+                    NativeViewportDockMode.Standalone
+                );
+            } else if (this.netherLinkManager && process.platform === 'win32') {
+                const endpoint = await this.netherLinkManager.getStreamEndpoint();
+                await this.popoutManager.openWindow({
+                    sessionId: target.id,
+                    deviceId: `pc:${target.mcdkPid}`,
+                    title: target.label,
+                    endpoint,
+                });
+            }
+        } else if (deviceId && this.netherLinkManager) {
+            if (
+                this.netherLinkManager.isManagedBuiltinEmulatorDevice(deviceId) &&
+                !isRemoteExtensionHost()
+            ) {
+                const emu = this.netherLinkManager.getBuiltinEmulator();
+                if (emu) {
+                    this.syncingEmulatorVisibility = true;
+                    try {
+                        await emu.setWindowVisible(true, true);
+                        // 延迟二次置前确认，抵消 VS Code 标签页销毁后的异步焦点回弹
+                        setTimeout(() => {
+                            if (emu.getSnapshot().windowVisible) {
+                                void emu.setWindowVisible(true, true);
+                            }
+                        }, 90);
+                    } finally {
+                        this.syncingEmulatorVisibility = false;
+                    }
+                }
+            } else {
+                const endpoint = await this.netherLinkManager.getStreamEndpoint();
+                const dev = this.netherLinkManager.getSnapshot().devices.find(d => d.id === deviceId);
+                const winTitle = dev?.name ? `${target.label} · ${dev.name}` : target.label;
+                await this.popoutManager.openWindow({
+                    sessionId: target.id,
+                    deviceId,
+                    title: winTitle,
+                    endpoint,
+                });
+            }
+        }
+
+        if (noDockedRemain) {
+            if (!this.panel) {
+                await this.syncAllGameDockModes();
+            }
+        } else {
+            this.ensureValidActiveSession();
+            await this.syncAllGameDockModes();
+            this.postSessionsState();
+        }
+    }
+
+    /**
+     * 关闭指定运行中的游戏会话；若它是最后一个内嵌运行中的游戏，立即关闭右侧游戏标签页
      */
     public stopSessionAndCloseTabIfLast(sessionId: string): void {
         const target = this.processManager
@@ -303,12 +492,28 @@ export class GameViewportPanel implements vscode.Disposable {
         if (target) {
             this.stoppingSessionIds.add(sessionId);
         }
+        const devId = extractNetherLinkDeviceId(sessionId);
+        if (devId) {
+            this.setDeviceStreamingSource(devId, toStreamSourceKey(sessionId), false);
+            this.pendingKeyControlByDevice.delete(devId);
+        }
+        this.popoutManager.closeWindow(sessionId);
         this.processManager.stopSession(sessionId);
+        if (target?.isDebug && vscode.debug.activeDebugSession) {
+            void vscode.debug.stopDebugging();
+        }
 
-        const hasRemainingRunning = this.processManager
-            .getSessions()
-            .some(s => s.state === 'running' && !this.stoppingSessionIds.has(s.id));
-        if (!hasRemainingRunning && this.panel) {
+        // 保底超时释放：若外部或跨端停止请求失败导致会话未退出，避免会话被永久标记为 stopping
+        setTimeout(() => {
+            if (this.stoppingSessionIds.has(sessionId)) {
+                this.stoppingSessionIds.delete(sessionId);
+                if (!this.disposed) {
+                    this.postSessionsState();
+                }
+            }
+        }, 12_000).unref?.();
+
+        if (!this.hasAnyDockedRunningSession() && this.panel) {
             this.closeTabWithoutPopOut();
         } else {
             this.ensureValidActiveSession();
@@ -327,13 +532,13 @@ export class GameViewportPanel implements vscode.Disposable {
     }
 
     /**
-     * 侧边栏切换多开会话标签时，联动切换标签页内当前展示的游戏窗口或跨端画面
+     * 侧边栏切换多开会话标签时：仅当目标会话处于内嵌态时，联动切换内嵌标签页展示的画面
      */
     public selectActiveSession(sessionId: string): void {
-        const existsRunning = this.processManager
+        const target = this.processManager
             .getSessions()
-            .some(s => s.id === sessionId && s.state === 'running');
-        if (!existsRunning) {
+            .find(s => s.id === sessionId && s.state === 'running');
+        if (!target || !target.docked) {
             return;
         }
         this.activeSessionId = sessionId;
@@ -347,41 +552,32 @@ export class GameViewportPanel implements vscode.Disposable {
         }
     }
 
-    /**
-     * 从侧边栏点击“校准画面”按钮时：确保游戏标签页在前台可见，重新采集布局并强制底层重对齐边框与位置
-     */
-    public async calibrateViewport(): Promise<void> {
-        if (!this.panel) {
-            return;
-        }
-        if (!this.panel.visible) {
-            this.panel.reveal(this.panel.viewColumn ?? vscode.ViewColumn.Active, true);
-        }
-        await this.panel.webview.postMessage({ type: 'requestMetrics' });
-        await forceResyncNativeViewport(this.extensionUri.fsPath);
-        await this.pushLayoutToNative();
-        await this.syncAllGameDockModes();
-    }
-
-    public async disposeAsync(): Promise<void> {
-        if (this.disposed) {
-            return;
+    public disposeAsync(): Promise<void> {
+        if (this.disposePromise) {
+            return this.disposePromise;
         }
         this.disposed = true;
-        this.netherLinkManager?.setPollingActive('game-viewport', false);
-        for (const d of this.panelDisposables.splice(0)) {
-            d.dispose();
-        }
-        const p = this.panel;
-        this.panel = undefined;
-        if (p) {
-            this.disposeIntent = 'silentClose';
-            p.dispose();
-        }
-        for (const d of this.disposables.splice(0)) {
-            d.dispose();
-        }
-        await shutdownNativeViewportDock(this.extensionUri.fsPath);
+        this.disposePromise = (async () => {
+            this.popoutManager.closeAllWindows();
+            this.netherLinkManager?.setPollingActive('game-viewport', false);
+            for (const d of this.panelDisposables.splice(0)) {
+                d.dispose();
+            }
+            const p = this.panel;
+            this.panel = undefined;
+            if (p) {
+                this.disposeIntent = 'silentClose';
+                p.dispose();
+            }
+            for (const d of this.disposables.splice(0)) {
+                d.dispose();
+            }
+            if (this.syncDockInFlight) {
+                await this.syncDockInFlight.catch(() => undefined);
+            }
+            await shutdownNativeViewportDock(this.extensionUri.fsPath);
+        })();
+        return this.disposePromise;
     }
 
     public dispose(): void {
@@ -391,8 +587,7 @@ export class GameViewportPanel implements vscode.Disposable {
     private cleanupPanelOnly(): void {
         const intent = this.disposeIntent;
         this.disposeIntent = 'closeGames';
-        this.pendingKeyControl = undefined;
-        this.streamingActiveDevices.clear();
+        this.clearStreamingSourceFromAllDevices(PANEL_STREAM_SOURCE);
         this.netherLinkManager?.setPollingActive('game-viewport', false);
 
         for (const d of this.panelDisposables.splice(0)) {
@@ -400,13 +595,22 @@ export class GameViewportPanel implements vscode.Disposable {
         }
         this.panel = undefined;
         this.lastMetrics = undefined;
+        this.calibratedWebviewOffset = undefined;
 
-        // 用户直接关闭 VS Code 的游戏标签页时，直接结束仍在运行的本地内嵌游戏进程，避免产生隐藏边框的后台进程
+        // 用户直接点击内嵌标签页右上角关闭按钮时，仅结束当时仍处于内嵌态 (docked === true) 的游戏会话，绝不误杀早已弹出的独立窗口
         if (intent === 'closeGames') {
             let hasDebugSession = false;
             for (const session of this.processManager.getSessions()) {
-                if (session.state === 'running' && session.mcdkPid > 0 && !this.stoppingSessionIds.has(session.id)) {
+                if (
+                    session.state === 'running' &&
+                    session.docked &&
+                    !this.stoppingSessionIds.has(session.id)
+                ) {
                     this.stoppingSessionIds.add(session.id);
+                    const devId = extractNetherLinkDeviceId(session.id);
+                    if (devId) {
+                        this.pendingKeyControlByDevice.delete(devId);
+                    }
                     if (session.isDebug) {
                         hasDebugSession = true;
                     }
@@ -436,40 +640,108 @@ export class GameViewportPanel implements vscode.Disposable {
 
     private ensureValidActiveSession(): void {
         const sessions = this.processManager.getSessions();
-        const running = sessions.filter(s => s.state === 'running');
-        if (running.length === 0) {
-            if (this.activeSessionId && !sessions.some(s => s.id === this.activeSessionId)) {
-                this.activeSessionId = sessions[sessions.length - 1]?.id;
-            }
+        const dockedRunning = sessions.filter(s => s.state === 'running' && s.docked);
+        if (dockedRunning.length === 0) {
             return;
         }
-        if (!this.activeSessionId || !running.some(s => s.id === this.activeSessionId)) {
-            const dockedRunning = running.find(s => s.docked || s.mcdkPid <= 0);
-            this.activeSessionId = (dockedRunning ?? running[running.length - 1]).id;
+        if (!this.activeSessionId || !dockedRunning.some(s => s.id === this.activeSessionId)) {
+            this.activeSessionId = dockedRunning[dockedRunning.length - 1].id;
         }
     }
 
-    private resolveCurrentNlkDeviceId(explicitDeviceId?: unknown): string | undefined {
+    private resolveCurrentNlkDeviceId(explicitDeviceId?: unknown, sourceSessionId?: string): string | undefined {
         if (typeof explicitDeviceId === 'string' && explicitDeviceId) {
             return explicitDeviceId;
+        }
+        if (sourceSessionId) {
+            return extractNetherLinkDeviceId(sourceSessionId);
         }
         return extractNetherLinkDeviceId(this.activeSessionId);
     }
 
-    private isDeviceStreaming(deviceId?: string): boolean {
-        if (!deviceId) {
-            return this.streamingActiveDevices.size > 0;
+    private setDeviceStreamingSource(deviceId: string, sourceKey: string, active: boolean): void {
+        if (active) {
+            let set = this.streamingSourcesByDevice.get(deviceId);
+            if (!set) {
+                set = new Set<string>();
+                this.streamingSourcesByDevice.set(deviceId, set);
+            }
+            set.add(sourceKey);
+        } else {
+            const set = this.streamingSourcesByDevice.get(deviceId);
+            if (set) {
+                set.delete(sourceKey);
+                if (set.size === 0) {
+                    this.streamingSourcesByDevice.delete(deviceId);
+                }
+            }
         }
-        return this.streamingActiveDevices.has(deviceId);
     }
 
-    private async handleWebviewMessage(msg: any): Promise<void> {
+    private clearStreamingSourceFromAllDevices(sourceKey: string): void {
+        for (const [devId, set] of [...this.streamingSourcesByDevice.entries()]) {
+            set.delete(sourceKey);
+            if (set.size === 0) {
+                this.streamingSourcesByDevice.delete(devId);
+            }
+        }
+    }
+
+    private isDeviceStreaming(deviceId?: string): boolean {
+        if (!deviceId) {
+            return this.streamingSourcesByDevice.size > 0;
+        }
+        const set = this.streamingSourcesByDevice.get(deviceId);
+        return Boolean(set && set.size > 0);
+    }
+
+    private postReplyToSource(payload: Record<string, unknown>, sourceSessionId?: string): void {
+        if (sourceSessionId && this.popoutManager.hasOpenWindow(sourceSessionId)) {
+            this.popoutManager.postToWindow(sourceSessionId, payload);
+            return;
+        }
+        if (this.panel) {
+            void this.panel.webview.postMessage(payload);
+        }
+    }
+
+    private async handleWebviewMessage(msg: any, sourceSessionId?: string): Promise<void> {
         if (!msg || typeof msg.type !== 'string') {
             return;
         }
 
         switch (msg.type) {
             case 'ready': {
+                if (sourceSessionId) {
+                    const sessions = this.processManager.getSessions();
+                    const pcStreamingFallback =
+                        !isNativeViewportDockSupported && process.platform === 'win32';
+                    this.popoutManager.postToWindow(sourceSessionId, {
+                        type: 'sessionsState',
+                        sessions,
+                        activeSessionId: sourceSessionId,
+                        pcStreamingFallback,
+                    });
+                    this.popoutManager.postToWindow(sourceSessionId, {
+                        type: 'debugKeybindings',
+                        debugOptions: getGlobalSettings().debugKeybindings,
+                    });
+                    if (this.netherLinkManager) {
+                        this.popoutManager.postToWindow(sourceSessionId, {
+                            type: 'netherlinkState',
+                            snapshot: this.netherLinkManager.getSnapshot(),
+                        });
+                        const endpoint = await this.resolveWebviewStreamEndpoint().catch(() => null);
+                        if (endpoint) {
+                            this.popoutManager.postToWindow(sourceSessionId, {
+                                type: 'netherlinkStreamEndpoint',
+                                endpoint,
+                            });
+                        }
+                    }
+                    return;
+                }
+
                 this.ensureValidActiveSession();
                 this.postSessionsState();
                 void this.postDebugKeybindings();
@@ -478,7 +750,7 @@ export class GameViewportPanel implements vscode.Disposable {
                         type: 'netherlinkState',
                         snapshot: this.netherLinkManager.getSnapshot(),
                     });
-                    const endpoint = await this.netherLinkManager.getStreamEndpoint().catch(() => null);
+                    const endpoint = await this.resolveWebviewStreamEndpoint().catch(() => null);
                     if (endpoint && this.panel) {
                         void this.panel.webview.postMessage({
                             type: 'netherlinkStreamEndpoint',
@@ -489,15 +761,30 @@ export class GameViewportPanel implements vscode.Disposable {
                 await this.syncAllGameDockModes();
                 break;
             }
+            case 'popOutCurrentSession': {
+                const sid = typeof msg.sessionId === 'string' ? msg.sessionId : this.activeSessionId;
+                if (sid) {
+                    await this.popOutSession(sid);
+                }
+                break;
+            }
+            case 'dockSelfToTab': {
+                const sid = sourceSessionId ?? (typeof msg.sessionId === 'string' ? msg.sessionId : undefined);
+                if (sid) {
+                    await this.dockSession(sid);
+                }
+                break;
+            }
             case 'netherlinkStreamStatus': {
-                const devId = this.resolveCurrentNlkDeviceId(msg.deviceId);
+                const devId = this.resolveCurrentNlkDeviceId(msg.deviceId, sourceSessionId);
                 if (devId) {
+                    const sourceKey = toStreamSourceKey(sourceSessionId);
                     if (msg.active) {
-                        this.streamingActiveDevices.add(devId);
+                        this.setDeviceStreamingSource(devId, sourceKey, true);
                     } else {
-                        this.streamingActiveDevices.delete(devId);
+                        this.setDeviceStreamingSource(devId, sourceKey, false);
                         if (msg.fallbackCapture) {
-                            await this.captureAndPostNetherLinkFrame(devId);
+                            await this.captureAndPostNetherLinkFrame(devId, sourceSessionId);
                         }
                     }
                 }
@@ -505,10 +792,11 @@ export class GameViewportPanel implements vscode.Disposable {
             }
             case 'netherlinkInstallApk': {
                 if (this.netherLinkManager) {
+                    const devId = this.resolveCurrentNlkDeviceId(msg.deviceId, sourceSessionId);
                     try {
-                        await this.netherLinkManager.installOrExportApk();
+                        await this.netherLinkManager.updateOrExportConnectorForDevice(devId);
                     } catch (err) {
-                        this.postNetherLinkError(err);
+                        this.postNetherLinkError(err, sourceSessionId);
                     }
                 }
                 break;
@@ -517,26 +805,60 @@ export class GameViewportPanel implements vscode.Disposable {
                 if (!this.netherLinkManager || typeof msg.kind !== 'string') {
                     return;
                 }
-                const deviceId = this.resolveCurrentNlkDeviceId(msg.deviceId);
+                const deviceId = this.resolveCurrentNlkDeviceId(msg.deviceId, sourceSessionId);
                 try {
                     if (msg.kind === 'crossPlatformSync') {
-                        await this.netherLinkManager.syncMods('auto');
+                        await this.netherLinkManager.syncMods('auto', deviceId);
                     } else if (msg.kind === 'scripts') {
-                        await this.netherLinkManager.syncMods('python');
-                    } else if (msg.kind === 'addons') {
-                        await this.netherLinkManager.syncMods('addons');
+                        await this.netherLinkManager.syncMods('python', deviceId);
+                    } else if (msg.kind === 'addons' || msg.kind === 'shaders') {
+                        await this.netherLinkManager.syncMods('addons', deviceId);
                     } else if (msg.kind === 'world') {
                         await this.netherLinkManager.reloadGame('world', deviceId);
                     }
                     if (!this.isDeviceStreaming(deviceId)) {
-                        await this.delayAndCapture(deviceId, 220);
+                        await this.delayAndCapture(deviceId, 220, sourceSessionId);
                     }
                 } catch (err) {
-                    this.postNetherLinkError(err);
+                    this.postNetherLinkError(err, sourceSessionId);
+                }
+                break;
+            }
+            case 'pointerCalibrate': {
+                if (
+                    sourceSessionId ||
+                    typeof msg.clientX !== 'number' ||
+                    typeof msg.clientY !== 'number'
+                ) {
+                    return;
+                }
+                const dpr =
+                    typeof msg.dpr === 'number' && msg.dpr > 0.25
+                        ? msg.dpr
+                        : this.lastMetrics?.dpr ?? 1;
+                const coords = await queryNativeViewportCalibration(
+                    this.extensionUri.fsPath,
+                    this.zeroWidthMarker
+                );
+                if (!coords) {
+                    return;
+                }
+                const left = coords.cursorX - coords.hostLeft - Math.round(msg.clientX * dpr);
+                const top = coords.cursorY - coords.hostTop - Math.round(msg.clientY * dpr);
+                if (left < -128 || left > 16384 || top < -32 || top > 8192) {
+                    return;
+                }
+                const prev = this.calibratedWebviewOffset;
+                if (!prev || Math.abs(prev.left - left) >= 1 || Math.abs(prev.top - top) >= 1) {
+                    this.calibratedWebviewOffset = { left, top };
+                    await this.pushLayoutToNative();
                 }
                 break;
             }
             case 'metrics': {
+                if (sourceSessionId) {
+                    return;
+                }
                 const m = this.parseMetrics(msg);
                 if (!m) {
                     return;
@@ -559,23 +881,23 @@ export class GameViewportPanel implements vscode.Disposable {
                 break;
             }
             case 'netherlinkCapture': {
-                const deviceId = this.resolveCurrentNlkDeviceId(msg.deviceId);
-                await this.captureAndPostNetherLinkFrame(deviceId);
+                const deviceId = this.resolveCurrentNlkDeviceId(msg.deviceId, sourceSessionId);
+                await this.captureAndPostNetherLinkFrame(deviceId, sourceSessionId);
                 break;
             }
             case 'netherlinkTap': {
                 if (!this.netherLinkManager || typeof msg.x !== 'number' || typeof msg.y !== 'number') {
                     return;
                 }
-                const deviceId = this.resolveCurrentNlkDeviceId(msg.deviceId);
+                const deviceId = this.resolveCurrentNlkDeviceId(msg.deviceId, sourceSessionId);
                 const holdMs = typeof msg.holdMs === 'number' ? msg.holdMs : undefined;
                 try {
                     await this.netherLinkManager.sendTouchTap(msg.x, msg.y, holdMs, deviceId);
                     if (!this.isDeviceStreaming(deviceId)) {
-                        await this.delayAndCapture(deviceId, 150);
+                        await this.delayAndCapture(deviceId, 150, sourceSessionId);
                     }
                 } catch (err) {
-                    this.postNetherLinkError(err);
+                    this.postNetherLinkError(err, sourceSessionId);
                 }
                 break;
             }
@@ -589,15 +911,15 @@ export class GameViewportPanel implements vscode.Disposable {
                 ) {
                     return;
                 }
-                const deviceId = this.resolveCurrentNlkDeviceId(msg.deviceId);
+                const deviceId = this.resolveCurrentNlkDeviceId(msg.deviceId, sourceSessionId);
                 const durationMs = typeof msg.durationMs === 'number' ? msg.durationMs : 300;
                 try {
                     await this.netherLinkManager.sendTouchSwipe(msg.x1, msg.y1, msg.x2, msg.y2, durationMs, deviceId);
                     if (!this.isDeviceStreaming(deviceId)) {
-                        await this.delayAndCapture(deviceId, 160);
+                        await this.delayAndCapture(deviceId, 160, sourceSessionId);
                     }
                 } catch (err) {
-                    this.postNetherLinkError(err);
+                    this.postNetherLinkError(err, sourceSessionId);
                 }
                 break;
             }
@@ -605,126 +927,72 @@ export class GameViewportPanel implements vscode.Disposable {
                 if (!this.netherLinkManager || typeof msg.kind !== 'string') {
                     return;
                 }
-                this.enqueueKeyControl({
-                    deviceId: this.resolveCurrentNlkDeviceId(msg.deviceId),
-                    kind: msg.kind,
-                    direction: msg.direction,
-                    dPitch: typeof msg.dPitch === 'number' ? msg.dPitch : undefined,
-                    dYaw: typeof msg.dYaw === 'number' ? msg.dYaw : undefined,
-                    keyName: typeof msg.keyName === 'string' ? msg.keyName : undefined,
-                    durationMs: typeof msg.durationMs === 'number' ? msg.durationMs : undefined,
-                });
+                this.enqueueKeyControl(
+                    {
+                        deviceId: this.resolveCurrentNlkDeviceId(msg.deviceId, sourceSessionId),
+                        kind: msg.kind,
+                        direction: msg.direction,
+                        dPitch: typeof msg.dPitch === 'number' ? msg.dPitch : undefined,
+                        dYaw: typeof msg.dYaw === 'number' ? msg.dYaw : undefined,
+                        keyName: typeof msg.keyName === 'string' ? msg.keyName : undefined,
+                        durationMs: typeof msg.durationMs === 'number' ? msg.durationMs : undefined,
+                    },
+                    sourceSessionId
+                );
                 break;
             }
             case 'netherlinkKeyRelease': {
-                this.pendingKeyControl = undefined;
-                const deviceId = this.resolveCurrentNlkDeviceId(msg.deviceId);
+                const deviceId = this.resolveCurrentNlkDeviceId(msg.deviceId, sourceSessionId);
+                const bucketKey = deviceId || '__default__';
+                this.pendingKeyControlByDevice.delete(bucketKey);
                 void this.netherLinkManager?.cancelActiveInput(deviceId);
                 break;
             }
-            case 'netherlinkQueryUi': {
-                if (!this.netherLinkManager || !this.panel) {
-                    return;
-                }
-                const deviceId = this.resolveCurrentNlkDeviceId(msg.deviceId);
-                try {
-                    const uiResult = await this.netherLinkManager.queryUiTree({
-                        text: typeof msg.text === 'string' ? msg.text : undefined,
-                        all: Boolean(msg.all),
-                        screen: typeof msg.screen === 'string' ? msg.screen : undefined,
-                        limit: typeof msg.limit === 'number' ? msg.limit : 80,
-                        deviceId,
-                    });
-                    await this.panel.webview.postMessage({ type: 'netherlinkUiTree', data: uiResult });
-                } catch (err) {
-                    this.postNetherLinkError(err);
-                }
-                break;
-            }
-            case 'netherlinkClickUi': {
-                if (!this.netherLinkManager || !this.panel) {
-                    return;
-                }
-                const deviceId = this.resolveCurrentNlkDeviceId(msg.deviceId);
-                try {
-                    await this.netherLinkManager.clickUiControl({
-                        path: typeof msg.path === 'string' ? msg.path : undefined,
-                        text: typeof msg.text === 'string' ? msg.text : undefined,
-                        screen: typeof msg.screen === 'string' ? msg.screen : undefined,
-                        deviceId,
-                    });
-                    if (!this.isDeviceStreaming(deviceId)) {
-                        await this.delayAndCapture(deviceId, 180);
-                    }
-                    const uiResult = await this.netherLinkManager
-                        .queryUiTree({ all: Boolean(msg.all), deviceId })
-                        .catch(() => null);
-                    if (uiResult && this.panel) {
-                        await this.panel.webview.postMessage({ type: 'netherlinkUiTree', data: uiResult });
-                    }
-                } catch (err) {
-                    this.postNetherLinkError(err);
-                }
-                break;
-            }
-            case 'netherlinkExec': {
-                if (!this.netherLinkManager || !this.panel) {
-                    return;
-                }
-                const deviceId = this.resolveCurrentNlkDeviceId(msg.deviceId);
-                const side = msg.side === 'server' ? 'server' : 'client';
-                const code = typeof msg.code === 'string' ? msg.code : '';
-                try {
-                    const result = await this.netherLinkManager.executePython(side, code, deviceId);
-                    await this.panel.webview.postMessage({
-                        type: 'netherlinkExecResult',
-                        result,
-                        formatted: formatNlkExecOutput(result),
-                    });
-                } catch (err) {
-                    this.postNetherLinkError(err);
-                }
-                break;
-            }
         }
     }
 
-    private enqueueKeyControl(payload: PendingKeyControlPayload): void {
-        if (this.keyControlInFlight) {
-            this.pendingKeyControl = payload;
+    private enqueueKeyControl(payload: PendingKeyControlPayload, sourceSessionId?: string): void {
+        const bucketKey = payload.deviceId || '__default__';
+        if (this.keyControlInFlightDevices.has(bucketKey)) {
+            this.pendingKeyControlByDevice.set(bucketKey, payload);
             return;
         }
-        void this.drainKeyControlLoop(payload);
+        void this.drainKeyControlLoop(bucketKey, payload, sourceSessionId);
     }
 
-    private async drainKeyControlLoop(initial: PendingKeyControlPayload): Promise<void> {
+    private async drainKeyControlLoop(
+        bucketKey: string,
+        initial: PendingKeyControlPayload,
+        sourceSessionId?: string
+    ): Promise<void> {
         if (!this.netherLinkManager) {
             return;
         }
-        this.keyControlInFlight = true;
+        this.keyControlInFlightDevices.add(bucketKey);
         let current: PendingKeyControlPayload | undefined = initial;
         try {
-            while (current && !this.disposed && this.panel) {
+            while (current && !this.disposed) {
                 const task = current;
                 current = undefined;
                 try {
                     await this.executeSingleKeyControl(task);
                     if (!this.isDeviceStreaming(task.deviceId)) {
-                        void this.captureAndPostNetherLinkFrame(task.deviceId);
+                        void this.captureAndPostNetherLinkFrame(task.deviceId, sourceSessionId);
                     }
                 } catch (err) {
                     const text = err instanceof Error ? err.message : String(err);
                     if (!isBenignKeyControlError(text)) {
-                        this.postNetherLinkError(err);
+                        this.postNetherLinkError(err, sourceSessionId);
                     }
                 }
-                if (this.pendingKeyControl) {
-                    current = this.pendingKeyControl;
-                    this.pendingKeyControl = undefined;
+                const next = this.pendingKeyControlByDevice.get(bucketKey);
+                if (next) {
+                    this.pendingKeyControlByDevice.delete(bucketKey);
+                    current = next;
                 }
             }
         } finally {
-            this.keyControlInFlight = false;
+            this.keyControlInFlightDevices.delete(bucketKey);
         }
     }
 
@@ -765,13 +1033,17 @@ export class GameViewportPanel implements vscode.Disposable {
         }
     }
 
-    private async delayAndCapture(deviceId: string | undefined, delayMs: number): Promise<void> {
+    private async delayAndCapture(
+        deviceId: string | undefined,
+        delayMs: number,
+        sourceSessionId?: string
+    ): Promise<void> {
         await new Promise(resolve => setTimeout(resolve, delayMs));
-        await this.captureAndPostNetherLinkFrame(deviceId);
+        await this.captureAndPostNetherLinkFrame(deviceId, sourceSessionId);
     }
 
-    private async captureAndPostNetherLinkFrame(deviceId?: string): Promise<void> {
-        if (!this.netherLinkManager || !this.panel || this.captureInFlight) {
+    private async captureAndPostNetherLinkFrame(deviceId?: string, sourceSessionId?: string): Promise<void> {
+        if (!this.netherLinkManager) {
             return;
         }
         const snap = this.netherLinkManager.getSnapshot();
@@ -781,32 +1053,40 @@ export class GameViewportPanel implements vscode.Disposable {
         if (!target || !target.online || target.game?.phase !== 'in_world') {
             return;
         }
-        this.captureInFlight = true;
+        if (this.captureInFlightDevices.has(target.id)) {
+            return;
+        }
+        this.captureInFlightDevices.add(target.id);
         try {
             const frame = await this.netherLinkManager.captureScreen(1280, target.id);
+            const payload = {
+                type: 'netherlinkFrame',
+                deviceId: target.id,
+                frame,
+            };
+            const targetSessionId = sourceSessionId ?? `${NETHERLINK_SESSION_PREFIX}${target.id}`;
+            if (this.popoutManager.hasOpenWindow(targetSessionId)) {
+                this.popoutManager.postToWindow(targetSessionId, payload);
+            }
             if (this.panel) {
-                await this.panel.webview.postMessage({
-                    type: 'netherlinkFrame',
-                    deviceId: target.id,
-                    frame,
-                });
+                await this.panel.webview.postMessage(payload);
             }
         } catch {
             // 自动流式抓帧偶发超时静默忽略，避免打断游戏操作
         } finally {
-            this.captureInFlight = false;
+            this.captureInFlightDevices.delete(target.id);
         }
     }
 
-    private postNetherLinkError(err: unknown): void {
-        if (!this.panel) {
-            return;
-        }
+    private postNetherLinkError(err: unknown, sourceSessionId?: string): void {
         const text = err instanceof Error ? err.message : String(err);
-        void this.panel.webview.postMessage({
-            type: 'netherlinkActionError',
-            error: text,
-        });
+        this.postReplyToSource(
+            {
+                type: 'netherlinkActionError',
+                error: text,
+            },
+            sourceSessionId
+        );
     }
 
     private parseMetrics(msg: any): WebviewViewportMetrics | undefined {
@@ -833,13 +1113,16 @@ export class GameViewportPanel implements vscode.Disposable {
     }
 
     private async pushLayoutToNative(): Promise<void> {
-        if (!this.panel) {
+        if (!this.panel || this.disposed) {
             return;
         }
         const m = this.lastMetrics;
-        const isLocalPcTabActive = !extractNetherLinkDeviceId(this.activeSessionId);
-        const visible = this.panel.visible === true && isLocalPcTabActive;
-        if (!m) {
+        const activeTarget = this.processManager
+            .getSessions()
+            .find(s => s.id === this.activeSessionId && s.state === 'running' && s.docked);
+        const isLocalPcTabActive = Boolean(activeTarget && activeTarget.mcdkPid > 0);
+        const visible = this.panel.visible === true && isLocalPcTabActive && Boolean(m && m.anchorWidth >= 32 && m.anchorHeight >= 32);
+        if (!m || m.anchorWidth < 32 || m.anchorHeight < 32) {
             await updateNativeViewportLayout(this.extensionUri.fsPath, {
                 hostTitleMarker: this.zeroWidthMarker,
                 relX: 0,
@@ -855,75 +1138,135 @@ export class GameViewportPanel implements vscode.Disposable {
             return;
         }
 
+        const calib = this.calibratedWebviewOffset;
         await updateNativeViewportLayout(this.extensionUri.fsPath, {
             hostTitleMarker: this.zeroWidthMarker,
-            relX: m.anchorLeft,
-            relY: m.anchorTop,
+            relX: calib ? calib.left + m.anchorLeft : m.anchorLeft,
+            relY: calib ? calib.top + m.anchorTop : m.anchorTop,
             width: m.anchorWidth,
             height: m.anchorHeight,
             webviewW: m.webviewWidth,
             webviewH: m.webviewHeight,
             dpr: m.dpr,
-            useFallbackGeometry: true,
+            useFallbackGeometry: !calib,
             visible,
         });
     }
 
-    private async syncAllGameDockModes(): Promise<void> {
-        const sessions = this.processManager.getSessions();
-        const panelOpen = Boolean(this.panel);
-
-        for (const session of sessions) {
-            if (session.state !== 'running' || session.mcdkPid <= 0) {
-                continue;
-            }
-            if (!session.docked || !panelOpen) {
-                await setNativeViewportGameMode(
-                    this.extensionUri.fsPath,
-                    session.mcdkPid,
-                    NativeViewportDockMode.Standalone
-                );
-            } else if (session.id === this.activeSessionId) {
-                await setNativeViewportGameMode(
-                    this.extensionUri.fsPath,
-                    session.mcdkPid,
-                    NativeViewportDockMode.DockedActive
-                );
-            } else {
-                await setNativeViewportGameMode(
-                    this.extensionUri.fsPath,
-                    session.mcdkPid,
-                    NativeViewportDockMode.DockedHidden
-                );
-            }
+    private syncAllGameDockModes(): Promise<void> {
+        if (this.disposed) {
+            return Promise.resolve();
         }
-        await this.pushLayoutToNative();
+        if (this.syncDockInFlight) {
+            this.syncDockQueued = true;
+            return this.syncDockInFlight;
+        }
+        const runLoop = async (): Promise<void> => {
+            do {
+                this.syncDockQueued = false;
+                if (this.disposed) {
+                    break;
+                }
+                const sessions = this.processManager.getSessions();
+                const panelOpen = Boolean(this.panel);
+
+                for (const session of sessions) {
+                    if (this.disposed) {
+                        break;
+                    }
+                    if (session.state !== 'running' || session.mcdkPid <= 0) {
+                        continue;
+                    }
+                    if (!session.docked || !panelOpen) {
+                        await setNativeViewportGameMode(
+                            this.extensionUri.fsPath,
+                            session.mcdkPid,
+                            NativeViewportDockMode.Standalone
+                        );
+                    } else if (session.id === this.activeSessionId) {
+                        await setNativeViewportGameMode(
+                            this.extensionUri.fsPath,
+                            session.mcdkPid,
+                            NativeViewportDockMode.DockedActive
+                        );
+                    } else {
+                        await setNativeViewportGameMode(
+                            this.extensionUri.fsPath,
+                            session.mcdkPid,
+                            NativeViewportDockMode.DockedHidden
+                        );
+                    }
+                }
+                if (!this.disposed) {
+                    await this.pushLayoutToNative();
+                }
+            } while (this.syncDockQueued && !this.disposed);
+        };
+
+        const p = runLoop().finally(() => {
+            if (this.syncDockInFlight === p) {
+                this.syncDockInFlight = undefined;
+            }
+        });
+        this.syncDockInFlight = p;
+        return p;
     }
 
     private postSessionsState(): void {
-        if (!this.panel) {
-            return;
-        }
         const sessions: ManagedSessionSnapshot[] = this.processManager.getSessions();
-        void this.panel.webview.postMessage({
+        const pcStreamingFallback = !isNativeViewportDockSupported && process.platform === 'win32';
+        if (this.panel) {
+            void this.panel.webview.postMessage({
+                type: 'sessionsState',
+                sessions,
+                activeSessionId: this.activeSessionId ?? null,
+                pcStreamingFallback,
+            });
+        }
+        this.popoutManager.broadcastToAllWindows({
             type: 'sessionsState',
             sessions,
-            activeSessionId: this.activeSessionId ?? null,
+            pcStreamingFallback,
         });
     }
 
     private async postDebugKeybindings(): Promise<void> {
-        if (!this.panel) {
-            return;
+        const payload = {
+            type: 'debugKeybindings',
+            debugOptions: getGlobalSettings().debugKeybindings,
+        };
+        if (this.panel) {
+            try {
+                await this.panel.webview.postMessage(payload);
+            } catch {
+                // ignore
+            }
         }
-        try {
-            await this.panel.webview.postMessage({
-                type: 'debugKeybindings',
-                debugOptions: getGlobalSettings().debugKeybindings,
-            });
-        } catch {
-            // 忽略读取瞬时错误
+        this.popoutManager.broadcastToAllWindows(payload);
+    }
+
+    private lastMappedStreamWsUrl?: string;
+
+    /**
+     * 解析供 Webview 或远程客户端浏览器连接的视频流端点：
+     * 本机直连保持零开销 `ws://127.0.0.1:<port>`；Remote-SSH 等远程宿主下自动经 `asExternalUri` 建立端口转发隧道。
+     */
+    private async resolveWebviewStreamEndpoint(): Promise<NlkStreamEndpointInfo | null> {
+        if (!this.netherLinkManager) {
+            return null;
         }
+        const raw = await this.netherLinkManager.getStreamEndpoint();
+        if (!isRemoteExtensionHost()) {
+            return raw;
+        }
+        const localHttpUri = vscode.Uri.parse(`http://127.0.0.1:${raw.port}`);
+        const externalUri = await vscode.env.asExternalUri(localHttpUri);
+        const mappedWsUrl = httpUriToWebSocketBaseUrl(externalUri.toString(true));
+        this.lastMappedStreamWsUrl = mappedWsUrl;
+        return {
+            ...raw,
+            wsUrl: mappedWsUrl,
+        };
     }
 
     private getHtml(webview: vscode.Webview): string {
@@ -933,12 +1276,16 @@ export class GameViewportPanel implements vscode.Disposable {
         const scriptUri = webview.asWebviewUri(vscode.Uri.joinPath(webviewPath, 'sidebar.js'));
         const styleUri = webview.asWebviewUri(vscode.Uri.joinPath(webviewPath, 'sidebar.css'));
         const codiconsUri = webview.asWebviewUri(vscode.Uri.joinPath(webviewPath, 'codicons', 'codicon.css'));
+        const connectSrc = buildViewportConnectSrcCsp(
+            isRemoteExtensionHost(),
+            this.lastMappedStreamWsUrl
+        );
 
         return `<!doctype html>
 <html lang="${lang}">
 <head>
 <meta charset="utf-8" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}'; style-src ${webview.cspSource} 'unsafe-inline'; font-src ${webview.cspSource}; img-src ${webview.cspSource} data: blob:; connect-src ws://127.0.0.1:*;">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}'; style-src ${webview.cspSource} 'unsafe-inline'; font-src ${webview.cspSource}; img-src ${webview.cspSource} data: blob:; connect-src ${connectSrc};">
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Minecraft 游戏视口</title>
 <link href="${codiconsUri}" rel="stylesheet" />

@@ -4,7 +4,7 @@ import android.app.Activity;
 import android.content.Context;
 import android.os.Bundle;
 
-/** 本应用各页面的基类：应用外观设置，设置变化后回到前台时自动重建。 */
+/** 本应用各页面的基类：应用外观主题设置，主题变化后回到前台时自动刷新。 */
 public abstract class NlActivity extends Activity {
     private int appearanceGeneration;
 
@@ -17,6 +17,10 @@ public abstract class NlActivity extends Activity {
     protected void onCreate(Bundle saved) {
         appearanceGeneration = Appearance.generation();
         super.onCreate(saved);
+    }
+
+    protected final void markAppearanceApplied() {
+        appearanceGeneration = Appearance.generation();
     }
 
     @Override

@@ -115,16 +115,18 @@ public:
 
     json logs(const std::uint64_t after, const std::size_t limit) const override {
         const std::lock_guard lock(mutex_);
+        // 若调用方传入的游标比当前实例曾产出的最大序号还大（说明 :agent 重启过，序号已从 1 重新计数），自动复位为 0 从头返回新会话日志
+        const std::uint64_t latestSeq = nextSeq_ > 0 ? nextSeq_ - 1 : 0;
+        const std::uint64_t effectiveAfter = after > latestSeq ? 0 : after;
         json lines = json::array();
-        std::uint64_t next = after;
+        std::uint64_t next = effectiveAfter;
         std::uint64_t dropped = 0;
-        if (!lines_.empty() && after + 1 < lines_.front().seq) {
-            dropped = lines_.front().seq - 1 - after; // 读得太慢，中间的行已被挤出缓冲（或被清空）
+        if (!lines_.empty() && effectiveAfter + 1 < lines_.front().seq) {
+            dropped = lines_.front().seq - 1 - effectiveAfter;
         }
-        // 序号连续：直接算出起点，不必从头遍历
         std::size_t begin = 0;
-        if (!lines_.empty() && after >= lines_.front().seq) {
-            begin = static_cast<std::size_t>(std::min<std::uint64_t>(after - lines_.front().seq + 1, lines_.size()));
+        if (!lines_.empty() && effectiveAfter >= lines_.front().seq) {
+            begin = static_cast<std::size_t>(std::min<std::uint64_t>(effectiveAfter - lines_.front().seq + 1, lines_.size()));
         }
         for (auto it = lines_.begin() + static_cast<std::ptrdiff_t>(begin); it != lines_.end(); ++it) {
             const auto& line = *it;
@@ -135,8 +137,8 @@ public:
                              {"text", line.text}});
             next = line.seq;
         }
-        if (lines.empty() && nextSeq_ - 1 > next) {
-            next = nextSeq_ - 1; // 中间的行已被清空或丢弃：直接跳到最新
+        if (lines.empty() && latestSeq > next) {
+            next = latestSeq;
         }
         return {{"next", next}, {"dropped", dropped}, {"lines", std::move(lines)}};
     }

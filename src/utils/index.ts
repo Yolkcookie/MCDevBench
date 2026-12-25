@@ -141,104 +141,30 @@ export async function findAvailablePort(
 }
 
 /**
- * 检测目录中是否包含有效的 Minecraft Addon manifest.json
- */
-function hasValidAddonManifest(dirPath: string): boolean {
-    const manifestPath = path.join(dirPath, 'manifest.json');
-    try {
-        if (!fs.existsSync(manifestPath) || !fs.statSync(manifestPath).isFile()) {
-            return false;
-        }
-        if (
-            (fs.existsSync(path.join(dirPath, 'entities')) && fs.statSync(path.join(dirPath, 'entities')).isDirectory()) ||
-            (fs.existsSync(path.join(dirPath, 'textures')) && fs.statSync(path.join(dirPath, 'textures')).isDirectory())
-        ) {
-            return true;
-        }
-        const raw = fs.readFileSync(manifestPath, 'utf8');
-        return raw.includes('"format_version"') && raw.includes('"header"') && raw.includes('"modules"');
-    } catch {
-        return false;
-    }
-}
-
-/**
- * 检测工作区是否为 Minecraft Addon 项目（仅检查根目录 .mcdev.json 与一级子目录，不递归二级子目录）
- */
-export function isMinecraftAddonWorkspace(folder: vscode.WorkspaceFolder): boolean {
-    try {
-        const root = folder.uri.fsPath;
-
-        // 0) 根目录已有 .mcdev.json 文件
-        const mcdevJson = path.join(root, '.mcdev.json');
-        if (fs.existsSync(mcdevJson) && fs.statSync(mcdevJson).isFile()) {
-            return true;
-        }
-
-        // 1) 仅检查一级子目录（行为包 / 资源包位于项目一级子目录）
-        let children: fs.Dirent[];
-        try {
-            children = fs.readdirSync(root, { withFileTypes: true });
-        } catch {
-            return false;
-        }
-
-        for (const child of children) {
-            if (!child.isDirectory()) {
-                continue;
-            }
-            const childPath = path.join(root, child.name);
-            if (hasValidAddonManifest(childPath)) {
-                return true;
-            }
-        }
-    } catch {
-        // 忽略无权限或异常目录
-    }
-    return false;
-}
-
-export { sanitizeWorldFolderName } from './worldName';
-
-export interface McdkTerminalOptions {
-    name: string;
-    mcdkPath: string;
-    args?: readonly string[];
-    cwd: string;
-    env: NodeJS.ProcessEnv;
-    closeOnExit?: boolean;
-}
-
-function quoteCmdArg(arg: string): string {
-    if (!arg || /[\s"&|<>^()]/.test(arg)) {
-        return `"${arg.replace(/"/g, '""')}"`;
-    }
-    return arg;
-}
-
-/**
- * 将精简的 .mcdev.json 与插件默认值合成为传给 mcdk.exe run 的运行时配置，使默认参数无需写入用户 .mcdev.json
+ * 检测工作区后将精简的 .mcdev.json 与插件默认值合成为传给 mcdk.exe run 的运行时配置，使默认参数无需写入用户 .mcdev.json
  */
 export function buildEffectiveRuntimeConfig(
     rawUserConfig: McdevConfig,
     fallbackWorkspaceName: string,
     isSubprocessMode: boolean
 ): Record<string, unknown> {
-    const userConfig = sanitizeConfigForNativeMcdk(rawUserConfig);
+    const userConfig = sanitizeConfigForNativeMcdk(rawUserConfig, {
+        preserveExplicitEmptyModDirs: Array.isArray(rawUserConfig.included_mod_dirs) && rawUserConfig.included_mod_dirs.length === 0,
+    });
     const defaultWorldName = sanitizeWorldFolderName(fallbackWorkspaceName);
     const rawWorldName = typeof userConfig.world_name === 'string' ? userConfig.world_name.trim() : '';
     const rawWorldFolder = typeof userConfig.world_folder_name === 'string' ? userConfig.world_folder_name.trim() : '';
     const effectiveWorldName = rawWorldName || rawWorldFolder || defaultWorldName;
     const effectiveWorldFolder = sanitizeWorldFolderName(rawWorldFolder || effectiveWorldName, defaultWorldName);
 
-    const hasModDirs = Array.isArray(userConfig.included_mod_dirs) && userConfig.included_mod_dirs.length > 0;
-    const mcpEnabled = isSubprocessMode
-        ? false
-        : (userConfig.mcp_server_config?.enabled ?? true);
+    const resolvedModDirs = Array.isArray(userConfig.included_mod_dirs)
+        ? userConfig.included_mod_dirs
+        : ['./'];
+    const mcpEnabled = !isSubprocessMode;
 
     const runtimeConfig: Record<string, unknown> = {
         ...userConfig,
-        included_mod_dirs: hasModDirs ? userConfig.included_mod_dirs : ['./'],
+        included_mod_dirs: resolvedModDirs,
         world_name: effectiveWorldName,
         world_folder_name: effectiveWorldFolder,
         reset_world: userConfig.reset_world ?? true,
@@ -250,10 +176,9 @@ export function buildEffectiveRuntimeConfig(
         auto_hot_reload_materials: userConfig.auto_hot_reload_materials ?? true,
         auto_hot_reload_particles: userConfig.auto_hot_reload_particles ?? true,
         mcp_server_config: {
-            ...(typeof userConfig.mcp_server_config === 'object' && userConfig.mcp_server_config !== null
-                ? userConfig.mcp_server_config
-                : {}),
             enabled: mcpEnabled,
+            server_ip: 'localhost',
+            server_port: 19133,
         },
     };
 
@@ -261,8 +186,8 @@ export function buildEffectiveRuntimeConfig(
         delete runtimeConfig.game_executable_path;
     }
 
-    // 移除仅插件自身消费的扩展字段与版本指纹，只向 mcdk.exe 传递纯净的引擎配置
-    delete runtimeConfig.version_fingerprint;
+    // 移除仅插件自身消费的扩展字段，只向 mcdk.exe 传递纯净的引擎配置
+    delete (runtimeConfig as Record<string, unknown>).version_fingerprint;
     delete runtimeConfig.game_rules;
     delete runtimeConfig.mcdev_tools;
 
@@ -272,9 +197,12 @@ export function buildEffectiveRuntimeConfig(
 function resolveMcdkRuntimeConfigDir(): string {
     const localAppData = process.env.LOCALAPPDATA;
     if (process.platform === 'win32' && localAppData && localAppData.trim()) {
-        return path.join(localAppData.trim(), 'mcdk', 'runtime');
+        return path.join(localAppData.trim(), 'MCDevBench', 'runtime');
     }
-    return path.join(os.tmpdir(), 'mcdk', 'runtime');
+    if (process.platform === 'darwin') {
+        return path.join(os.homedir(), 'Library', 'Application Support', 'MCDevBench', 'runtime');
+    }
+    return path.join(os.tmpdir(), 'MCDevBench', 'runtime');
 }
 
 async function pruneExpiredRuntimeConfigs(runtimeDir: string, maxAgeMs = 24 * 60 * 60 * 1000): Promise<void> {
@@ -303,11 +231,13 @@ async function pruneExpiredRuntimeConfigs(runtimeDir: string, maxAgeMs = 24 * 60
     }
 }
 
-const notifiedLegacyMcdkPaths = new Set<string>();
+export { sanitizeWorldFolderName } from './worldName';
+
+let runtimeConfigSeq = 0;
 
 /**
  * 生成运行时配置并返回启动 mcdk.exe 的命令行参数：
- * 临时运行时配置文件统一写入 %LOCALAPPDATA%\mcdk\runtime 并自动清理过期缓存，
+ * 临时运行时配置文件统一写入 %LOCALAPPDATA%\MCDevBench\runtime 并自动清理过期缓存，
  * 配合新版 mcdk.exe 外部会话存储，项目目录下不会生成 .mcdev.json 或 .mcdev/ 文件夹
  */
 export async function resolveMcdkLaunchArgs(
@@ -327,7 +257,7 @@ export async function resolveMcdkLaunchArgs(
             }
         }
     } catch {
-        // 配置文件不存在或已归档为 .mcdev_old.json 时按默认配置启动
+        // 配置文件不存在或已被清理时按默认配置启动
     }
 
     const folderLabel = fallbackWorkspaceName || path.basename(workspacePath);
@@ -350,7 +280,7 @@ export async function resolveMcdkLaunchArgs(
         if (normKey && !notifiedLegacyMcdkPaths.has(normKey)) {
             notifiedLegacyMcdkPaths.add(normKey);
             void vscode.window.showWarningMessage(
-                `[MC Dev Tools] 当前设置的外部 mcdkPath (${targetMcdkPath}) 为旧版原生 mcdk，不支持外部运行时配置与多开通道隔离，已自动回退为旧版无参兼容模式启动。建议清空 mcdev-tools.mcdkPath 以使用扩展内置最新版引擎。`
+                `[MCDevBench] 当前设置的外部 mcdkPath (${targetMcdkPath}) 为旧版原生 mcdk，不支持外部运行时配置与多开通道隔离，已自动回退为旧版无参兼容模式启动。建议清空 mcdev-tools.mcdkPath 以使用扩展内置最新版引擎。`
             );
         }
         return [];
@@ -404,9 +334,11 @@ export async function resolveMcdkLaunchArgs(
         .update(process.platform === 'win32' ? path.resolve(workspacePath).toLowerCase() : path.resolve(workspacePath))
         .digest('hex')
         .slice(0, 12);
+    runtimeConfigSeq += 1;
+    const uniqueSuffix = `${process.pid}-${Date.now().toString(36)}-${runtimeConfigSeq}`;
     const runtimeFileName = isSubprocessMode
-        ? `runtime-${workspaceHash}-sub-${process.pid}-${Date.now().toString(36)}.json`
-        : `runtime-${workspaceHash}.json`;
+        ? `runtime-${workspaceHash}-sub-${uniqueSuffix}.json`
+        : `runtime-${workspaceHash}-${uniqueSuffix}.json`;
     const runtimeConfigPath = path.join(runtimeDir, runtimeFileName);
     await fs.promises.writeFile(runtimeConfigPath, JSON.stringify(runtimeConfig, null, 4), 'utf8');
 
@@ -423,7 +355,7 @@ export async function resolveMcdkLaunchArgs(
     if (isSubprocessMode && cliCaps.supportsSessionLane) {
         args.push(
             '--session',
-            `sub-${Date.now().toString(36)}`,
+            `sub-${Date.now().toString(36)}-${runtimeConfigSeq}`,
             '--lane',
             'addons'
         );
@@ -431,77 +363,4 @@ export async function resolveMcdkLaunchArgs(
     return args;
 }
 
-const trackedMcdkTerminals = new Set<vscode.Terminal>();
-let terminalCloseListenerRegistered = false;
-
-function ensureTerminalCloseListener(): void {
-    if (terminalCloseListenerRegistered) {
-        return;
-    }
-    terminalCloseListenerRegistered = true;
-    vscode.window.onDidCloseTerminal(terminal => {
-        trackedMcdkTerminals.delete(terminal);
-    });
-}
-
-/**
- * 关闭所有由插件创建的 MCDK 日志终端
- */
-export function disposeTrackedMcdkTerminals(): void {
-    for (const terminal of [...trackedMcdkTerminals]) {
-        trackedMcdkTerminals.delete(terminal);
-        try {
-            terminal.dispose();
-        } catch {
-            // 忽略已销毁终端
-        }
-    }
-}
-
-/**
- * 创建运行 mcdk.exe 的终端：
- * - closeOnExit=false（默认）：关闭游戏窗口后保留 VS Code 日志终端不自动关闭
- * - closeOnExit=true：结束游戏（mcdk.exe 退出）时自动关闭该日志终端
- */
-export function createMcdkTerminal(options: McdkTerminalOptions): vscode.Terminal {
-    ensureTerminalCloseListener();
-    const extraArgs = options.args ?? [];
-
-    let terminal: vscode.Terminal;
-    if (process.platform === 'win32') {
-        const comSpec = process.env.ComSpec || 'C:\\Windows\\System32\\cmd.exe';
-        const formattedArgs = extraArgs.map(quoteCmdArg).join(' ');
-        const commandBody = formattedArgs
-            ? `"${options.mcdkPath}" ${formattedArgs}`
-            : `"${options.mcdkPath}"`;
-        const shellArgs = options.closeOnExit === true
-            ? `/d /c "${commandBody} & exit 0"`
-            : `/d /k "${commandBody}"`;
-        terminal = vscode.window.createTerminal({
-            name: options.name,
-            shellPath: comSpec,
-            shellArgs,
-            cwd: options.cwd,
-            env: options.env
-        });
-    } else if (options.closeOnExit === true) {
-        terminal = vscode.window.createTerminal({
-            name: options.name,
-            shellPath: options.mcdkPath,
-            shellArgs: [...extraArgs],
-            cwd: options.cwd,
-            env: options.env
-        });
-    } else {
-        terminal = vscode.window.createTerminal({
-            name: options.name,
-            shellPath: '/bin/sh',
-            shellArgs: ['-c', '"$@"; exec "${SHELL:-/bin/sh}"', '_', options.mcdkPath, ...extraArgs],
-            cwd: options.cwd,
-            env: options.env
-        });
-    }
-
-    trackedMcdkTerminals.add(terminal);
-    return terminal;
-}
+const notifiedLegacyMcdkPaths = new Set<string>();

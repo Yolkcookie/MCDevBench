@@ -131,6 +131,34 @@ MCDK_API_EXPORT const char* mcdk_api_emu_manage_windows_json(
     int         hide_main_window
 ) MCDK_API_NOEXCEPT;
 
+MCDK_API_EXPORT void mcdk_api_emu_shutdown(void) MCDK_API_NOEXCEPT;
+
+/*
+ * Capture a single occluded/background PC Minecraft client-area JPEG frame via WGC/DWM for real-time WebSocket streaming.
+ * - game_or_mcdk_pid: target Minecraft.Windows.exe PID or parent mcdk.exe PID.
+ * - max_height: target maximum frame height in pixels (e.g. 540..1080).
+ * - out_buf / buf_capacity: caller-owned output buffer for raw JPEG bytes.
+ * - out_dims: caller-owned int[4] receiving [frame_width, frame_height, client_full_width, client_full_height].
+ * Returns JPEG byte length (> 0) on success, -2 if buf_capacity is too small, or <= 0 when window is unavailable.
+ */
+MCDK_API_EXPORT int mcdk_api_pc_capture_jpeg(
+    unsigned int   game_or_mcdk_pid,
+    unsigned int   max_height,
+    unsigned char* out_buf,
+    size_t         buf_capacity,
+    int*           out_dims
+) MCDK_API_NOEXCEPT;
+
+/*
+ * Post silent background mouse/keyboard input to a PC Minecraft window (delivery=Post, focus=Keep)
+ * without stealing foreground focus or physical cursor.
+ * Returns 1 on success, 0 on failure.
+ */
+MCDK_API_EXPORT int mcdk_api_pc_post_input_json(
+    unsigned int game_or_mcdk_pid,
+    const char*  cmd_json_utf8
+) MCDK_API_NOEXCEPT;
+
 #if defined(__cplusplus)
 }
 #endif

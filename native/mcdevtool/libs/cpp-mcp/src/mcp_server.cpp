@@ -8,12 +8,84 @@
 
 #include "mcp_server.h"
 
+#include <algorithm>
+#include <cctype>
+
 namespace mcp {
 
     namespace {
         std::string dump_json_replacing_invalid_utf8(const json& value) {
             return value.dump(-1, ' ', false, json::error_handler_t::replace);
         }
+
+        std::string to_lower_ascii(std::string s) {
+            for (char& ch : s) {
+                ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            }
+            return s;
+        }
+
+        std::string trim_ascii(const std::string& s) {
+            std::size_t start = 0;
+            while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start]))) {
+                ++start;
+            }
+            std::size_t end = s.size();
+            while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1]))) {
+                --end;
+            }
+            return s.substr(start, end - start);
+        }
+
+        // 仅放行本地回环或 VS Code Webview Origin，阻断公网恶意页面通过 DNS Rebinding 跨域调用本地/局域网 MCP 端口
+        bool is_trusted_browser_origin(const std::string& raw_origin) {
+            const std::string origin = to_lower_ascii(trim_ascii(raw_origin));
+            if (origin.empty()) {
+                return true;
+            }
+            if (origin.rfind("vscode-webview://", 0) == 0) {
+                return true;
+            }
+            static const char* const prefixes[] = {
+                "http://localhost",
+                "https://localhost",
+                "http://127.0.0.1",
+                "https://127.0.0.1",
+                "http://[::1]",
+                "https://[::1]",
+            };
+            for (const char* prefix : prefixes) {
+                const std::size_t len = std::char_traits<char>::length(prefix);
+                if (origin.compare(0, len, prefix) == 0) {
+                    if (origin.size() == len || origin[len] == ':' || origin[len] == '/') {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        std::string extract_bearer_token(const httplib::Request& req) {
+            auto it = req.headers.find("Authorization");
+            if (it == req.headers.end()) {
+                return {};
+            }
+            const std::string val = trim_ascii(it->second);
+            if (val.size() >= 7 && to_lower_ascii(val.substr(0, 7)) == "bearer ") {
+                return trim_ascii(val.substr(7));
+            }
+            return {};
+        }
+
+        thread_local json g_current_progress_token = nullptr;
+
+        struct ScopedProgressToken {
+            json prev;
+            explicit ScopedProgressToken(json token) : prev(std::move(g_current_progress_token)) {
+                g_current_progress_token = std::move(token);
+            }
+            ~ScopedProgressToken() { g_current_progress_token = std::move(prev); }
+        };
     }
 
     server::server(const server::configuration& conf)
@@ -79,11 +151,17 @@ namespace mcp {
             return json{{"tools", json::array()}};
         });
 
-        // Setup CORS handling
-        http_server_->Options(".*", [](const httplib::Request& req, httplib::Response& res) {
-            res.set_header("Access-Control-Allow-Origin", "*");
+        // Setup CORS preflight handling (strict Origin validation against DNS Rebinding)
+        http_server_->Options(".*", [this](const httplib::Request& req, httplib::Response& res) {
+            auto origin_it = req.headers.find("Origin");
+            if (origin_it != req.headers.end() && !is_trusted_browser_origin(origin_it->second)) {
+                res.status = 403;
+                res.set_content("{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32003,\"message\":\"Forbidden Origin\"}}", "application/json");
+                return;
+            }
+            this->apply_cors_headers(req, res);
             res.set_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
-            res.set_header("Access-Control-Allow-Headers", "Content-Type, Mcp-Session-Id, Last-Event-ID");
+            res.set_header("Access-Control-Allow-Headers", "Content-Type, Authorization, Mcp-Session-Id, Last-Event-ID");
             res.status = 204; // No Content
         });
 
@@ -453,6 +531,16 @@ namespace mcp {
                     }
                 }
 
+                json progress_token = nullptr;
+                if (params.contains("_meta") && params["_meta"].is_object()
+                    && params["_meta"].contains("progressToken")) {
+                    const auto& tok = params["_meta"]["progressToken"];
+                    if (tok.is_string() || tok.is_number_integer()) {
+                        progress_token = tok;
+                    }
+                }
+                ScopedProgressToken token_scope(std::move(progress_token));
+
                 json tool_result = {{"isError", false}};
 
                 try {
@@ -504,7 +592,49 @@ namespace mcp {
         auth_handler_ = handler;
     }
 
+    void server::apply_cors_headers(const httplib::Request& req, httplib::Response& res) const {
+        auto origin_it = req.headers.find("Origin");
+        if (origin_it != req.headers.end() && !origin_it->second.empty() && is_trusted_browser_origin(origin_it->second)) {
+            res.set_header("Access-Control-Allow-Origin", trim_ascii(origin_it->second));
+            res.set_header("Vary", "Origin");
+        }
+    }
+
+    bool server::verify_http_security(const httplib::Request& req, httplib::Response& res) {
+        auto origin_it = req.headers.find("Origin");
+        if (origin_it != req.headers.end() && !is_trusted_browser_origin(origin_it->second)) {
+            res.status = 403;
+            res.set_content(
+                "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32003,\"message\":\"Forbidden Origin\"}}",
+                "application/json"
+            );
+            return false;
+        }
+
+        auth_handler handler;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            handler = auth_handler_;
+        }
+        if (handler) {
+            const std::string token = extract_bearer_token(req);
+            if (!handler(token, req.remote_addr)) {
+                res.status = 401;
+                res.set_header("WWW-Authenticate", "Bearer");
+                res.set_content(
+                    "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32001,\"message\":\"Unauthorized\"}}",
+                    "application/json"
+                );
+                return false;
+            }
+        }
+        return true;
+    }
+
     void server::handle_sse(const httplib::Request& req, httplib::Response& res) {
+        if (!verify_http_security(req, res)) {
+            return;
+        }
         std::string session_id  = generate_session_id();
         std::string session_uri = msg_endpoint_ + "?session_id=" + session_id;
 
@@ -512,7 +642,7 @@ namespace mcp {
         res.set_header("Content-Type", "text/event-stream");
         res.set_header("Cache-Control", "no-cache");
         res.set_header("Connection", "keep-alive");
-        res.set_header("Access-Control-Allow-Origin", "*");
+        apply_cors_headers(req, res);
 
         // Create session-specific event dispatcher
         auto session_dispatcher = std::make_shared<event_dispatcher>();
@@ -621,17 +751,22 @@ namespace mcp {
     }
 
     void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res) {
-        // Setup response headers
-        res.set_header("Content-Type", "application/json");
-        res.set_header("Access-Control-Allow-Origin", "*");
-        res.set_header("Access-Control-Allow-Methods", "POST, OPTIONS");
-        res.set_header("Access-Control-Allow-Headers", "Content-Type");
-
         // Handle OPTIONS request (CORS pre-flight)
         if (req.method == "OPTIONS") {
+            apply_cors_headers(req, res);
+            res.set_header("Access-Control-Allow-Methods", "POST, OPTIONS");
+            res.set_header("Access-Control-Allow-Headers", "Content-Type, Authorization");
             res.status = 204; // No Content
             return;
         }
+        if (!verify_http_security(req, res)) {
+            return;
+        }
+        // Setup response headers
+        res.set_header("Content-Type", "application/json");
+        apply_cors_headers(req, res);
+        res.set_header("Access-Control-Allow-Methods", "POST, OPTIONS");
+        res.set_header("Access-Control-Allow-Headers", "Content-Type, Authorization");
 
         // Get session ID
         auto        it         = req.params.find("session_id");
@@ -903,6 +1038,51 @@ namespace mcp {
         send_jsonrpc(session_id, req.to_json());
     }
 
+    const json& server::current_progress_token() noexcept { return g_current_progress_token; }
+
+    void server::send_progress(
+        const std::string&    session_id,
+        double                progress,
+        std::optional<double> total,
+        const std::string&    message
+    ) {
+        if (session_id.empty() || g_current_progress_token.is_null()) {
+            return;
+        }
+        json params = {
+            {"progressToken", g_current_progress_token},
+            {"progress", progress},
+        };
+        if (total.has_value()) {
+            params["total"] = *total;
+        }
+        if (!message.empty()) {
+            params["message"] = message;
+        }
+        send_request(session_id, request::create_notification("progress", params));
+    }
+
+    void server::broadcast_notification(const std::string& method, const json& params) {
+        std::vector<std::shared_ptr<event_dispatcher>> targets;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            targets.reserve(session_dispatchers_.size());
+            for (const auto& [sid, disp] : session_dispatchers_) {
+                if (disp && !disp->is_closed()) {
+                    targets.push_back(disp);
+                }
+            }
+        }
+        if (targets.empty()) {
+            return;
+        }
+        const json msg = request::create_notification(method, params).to_json();
+        std::string payload = "event: message\r\ndata: " + dump_json_replacing_invalid_utf8(msg) + "\r\n\r\n";
+        for (const auto& disp : targets) {
+            disp->send_event(payload);
+        }
+    }
+
     bool server::is_session_initialized(const std::string& session_id) const {
         // Check if session ID is valid
         if (session_id.empty()) {
@@ -1011,10 +1191,13 @@ namespace mcp {
     // ========================================================================
 
     void server::handle_streamable_post(const httplib::Request& req, httplib::Response& res) {
+        if (!verify_http_security(req, res)) {
+            return;
+        }
         // CORS and content type headers
-        res.set_header("Access-Control-Allow-Origin", "*");
+        apply_cors_headers(req, res);
         res.set_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
-        res.set_header("Access-Control-Allow-Headers", "Content-Type, Mcp-Session-Id, Last-Event-ID");
+        res.set_header("Access-Control-Allow-Headers", "Content-Type, Authorization, Mcp-Session-Id, Last-Event-ID");
 
         // Parse JSON body
         json req_json;
@@ -1154,6 +1337,9 @@ namespace mcp {
     }
 
     void server::handle_streamable_get(const httplib::Request& req, httplib::Response& res) {
+        if (!verify_http_security(req, res)) {
+            return;
+        }
         // Get session ID from Mcp-Session-Id header
         auto hdr = req.headers.find("Mcp-Session-Id");
         if (hdr == req.headers.end()) {
@@ -1181,7 +1367,7 @@ namespace mcp {
         res.set_header("Content-Type", "text/event-stream");
         res.set_header("Cache-Control", "no-cache");
         res.set_header("Connection", "keep-alive");
-        res.set_header("Access-Control-Allow-Origin", "*");
+        apply_cors_headers(req, res);
 
         LOG_INFO("Streamable HTTP: SSE stream opened for session ", session_id);
 
@@ -1197,8 +1383,16 @@ namespace mcp {
 
                     bool result = dispatcher->wait_event(&sink);
                     if (!result) {
-                        LOG_WARNING("Streamable HTTP: SSE stream closed for session ", session_id);
-                        return false;
+                        if (dispatcher->is_closed() || !running_) {
+                            LOG_INFO("Streamable HTTP: SSE stream closed for session ", session_id);
+                            return false;
+                        }
+                        // Idle timeout: emit SSE comment keepalive to probe socket health without closing stream
+                        static constexpr const char kKeepAlive[] = ": keepalive\r\n\r\n";
+                        if (!sink.write(kKeepAlive, sizeof(kKeepAlive) - 1)) {
+                            return false;
+                        }
+                        return true;
                     }
 
                     dispatcher->update_activity();
@@ -1212,7 +1406,10 @@ namespace mcp {
     }
 
     void server::handle_streamable_delete(const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
+        if (!verify_http_security(req, res)) {
+            return;
+        }
+        apply_cors_headers(req, res);
 
         // Get session ID from Mcp-Session-Id header
         auto hdr = req.headers.find("Mcp-Session-Id");

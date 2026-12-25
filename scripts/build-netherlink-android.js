@@ -13,8 +13,9 @@ const CMDLINE_TOOLS_URLS = [
     'https://dl.google.com/android/repository/commandlinetools-win-11076708_latest.zip',
 ];
 const JDK17_URLS = [
-    'https://aka.ms/download-jdk/microsoft-jdk-17-windows-x64.zip',
     'https://mirrors.tuna.tsinghua.edu.cn/Adoptium/17/jdk/x64/windows/OpenJDK17U-jdk_x64_windows_hotspot_17.0.14_7.zip',
+    'https://mirrors.aliyun.com/eclipse/temurin-compliance/temurin/17/OpenJDK17U-jdk_x64_windows_hotspot_17.0.14_7.zip',
+    'https://aka.ms/download-jdk/microsoft-jdk-17-windows-x64.zip',
     'https://api.adoptium.net/v3/binary/latest/17/ga/windows/x64/jdk/hotspot/normal/eclipse',
 ];
 
@@ -314,7 +315,7 @@ async function main() {
         PATH: `${path.join(javaHome, 'bin')};${process.env.PATH || ''}`,
     };
 
-    console.log('[nlk:apk] 正在编译正式签名版 NetherLink MCDK Release APK ...');
+    console.log('[nlk:apk] 正在编译正式签名版 MCDevBench Release APK ...');
     const gradlewBat = path.join(ANDROID_PROJECT_DIR, 'gradlew.bat');
     const buildRes = cp.spawnSync(
         'cmd.exe',
@@ -362,18 +363,18 @@ async function main() {
         const badging = cp.spawnSync(aapt2Exe, ['dump', 'badging', builtApk], { encoding: 'utf8' });
         const firstLine = (badging.stdout || '').split(/\r?\n/)[0] || '';
         console.log(`[nlk:apk] APK 包元数据: ${firstLine}`);
-        if (!firstLine.includes("name='dev.netherlink.mcdk'")) {
+        if (!firstLine.includes("name='dev.mcdevbench.app'")) {
             throw new Error(`APK applicationId 校验异常: ${firstLine}`);
         }
     }
 
     const version = readApkVersionName();
-    const outApkName = `NetherLink-MCDK-${version}.apk`;
+    const outApkName = `MCDevBench-${version}.apk`;
     fs.mkdirSync(BIN_ANDROID_DIR, { recursive: true });
 
     // 清理旧版本 APK 避免随 VSIX 重复打包
     for (const existing of fs.readdirSync(BIN_ANDROID_DIR)) {
-        if (/^NetherLink.*\.apk$/i.test(existing) && existing !== outApkName) {
+        if (/^(?:NetherLink|MC-Dev-Tools|MCDevBench).*\.apk$/i.test(existing) && existing !== outApkName) {
             fs.rmSync(path.join(BIN_ANDROID_DIR, existing), { force: true });
             console.log(`[nlk:apk] 已清理旧 APK: bin/android/${existing}`);
         }

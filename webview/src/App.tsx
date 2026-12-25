@@ -2,17 +2,20 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { vscode } from './vscode';
 import { i18n } from './i18n';
 import {
+  DeviceManagementRevealRequest,
+  InlineLogLine,
   ModDir,
   McdevData,
   McdevDebugKeybindings,
   McdevGameRules,
-  InlineLogLine,
   ManagedRuntimeSession,
+  McpDeploySnapshot,
   NetherLinkStateSnapshot,
 } from './types';
 import { ModDirectories } from './components/ModDirectories';
 import { LauncherSettings } from './components/LauncherSettings';
-import { WorldSettings, sanitizeWorldFolderName } from './components/WorldSettings';
+import { MobileDevicePicker } from './components/MobileDevicePicker';
+import { WorldSettings, isValidCrossPlatformWorldId, sanitizeWorldFolderName } from './components/WorldSettings';
 import { GameRules } from './components/GameRules';
 import { GameOptions } from './components/GameOptions';
 import { SkinOptions } from './components/SkinOptions';
@@ -39,22 +42,6 @@ function canonicalizeValue(value: unknown): unknown {
 
 function canonicalizeConfig(config: McdevData): string {
   return JSON.stringify(canonicalizeValue(config));
-}
-
-function trimFrontendLogBuffer(lines: InlineLogLine[], maxLines = 5000): InlineLogLine[] {
-  if (lines.length <= maxLines) {
-    return lines;
-  }
-  let excess = lines.length - maxLines;
-  const kept: InlineLogLine[] = [];
-  for (const line of lines) {
-    if (excess > 0 && line.filtered) {
-      excess -= 1;
-      continue;
-    }
-    kept.push(line);
-  }
-  return kept.length > maxLines ? kept.slice(kept.length - maxLines) : kept;
 }
 
 interface SavedBaselineSnapshot {
@@ -115,14 +102,17 @@ function App() {
   const [gameExecutablePaths, setGameExecutablePaths] = useState<string[]>([]);
   const [runningGameCount, setRunningGameCount] = useState<number>(0);
   const [runtimeSessions, setRuntimeSessions] = useState<ManagedRuntimeSession[]>([]);
+  const [initialLogsSnapshot, setInitialLogsSnapshot] = useState<{
+    seq: number;
+    logs: Record<string, InlineLogLine[]>;
+  } | null>(null);
   const [activeLogSessionId, setActiveLogSessionId] = useState<string | null>(null);
-  const [logsBySession, setLogsBySession] = useState<Record<string, InlineLogLine[]>>({});
   const [logAutoExpandSignal, setLogAutoExpandSignal] = useState(0);
   const [hideSystemLogs, setHideSystemLogs] = useState<boolean>(true);
   const [logFilterEnabled, setLogFilterEnabled] = useState<boolean>(true);
-  const [isViewportTabMode, setIsViewportTabMode] = useState<boolean>(false);
   const [netherLinkSnapshot, setNetherLinkSnapshot] = useState<NetherLinkStateSnapshot | null>(null);
-  const [openPairSignal, setOpenPairSignal] = useState<number>(0);
+  const [mcpDeploySnapshot, setMcpDeploySnapshot] = useState<McpDeploySnapshot | null>(null);
+  const [revealRequest, setRevealRequest] = useState<DeviceManagementRevealRequest | null>(null);
   const savedBaselineRef = useRef<SavedBaselineSnapshot>({
     rawData: {},
     skinPreviewUri: null,
@@ -158,9 +148,6 @@ function App() {
           }
           if (msg.debugKeybindings && typeof msg.debugKeybindings === 'object') {
             setDebugKeybindings(normalizeUiDebugKeybindings(msg.debugKeybindings));
-          }
-          if (typeof msg.isViewportTabMode === 'boolean') {
-            setIsViewportTabMode(msg.isViewportTabMode);
           }
           const wsName = typeof msg.workspaceName === 'string' ? msg.workspaceName : '';
           setHasWorkspace(msg.hasWorkspace !== false);
@@ -236,10 +223,10 @@ function App() {
             : [];
           setRuntimeSessions(nextSessions);
           if (msg.initialLogs && typeof msg.initialLogs === 'object') {
-            setLogsBySession(msg.initialLogs);
-          }
-          if (typeof msg.isViewportTabMode === 'boolean') {
-            setIsViewportTabMode(msg.isViewportTabMode);
+            setInitialLogsSnapshot((prev) => ({
+              seq: (prev?.seq ?? 0) + 1,
+              logs: msg.initialLogs as Record<string, InlineLogLine[]>,
+            }));
           }
           if (typeof msg.selectSessionId === 'string') {
             setActiveLogSessionId(msg.selectSessionId);
@@ -254,32 +241,6 @@ function App() {
           }
           if (msg.autoExpand) {
             setLogAutoExpandSignal((n) => n + 1);
-          }
-          break;
-        }
-        case 'runtimeLogAppend': {
-          const sid = msg.sessionId;
-          const appended: InlineLogLine[] = Array.isArray(msg.lines) ? msg.lines : [];
-          if (typeof sid === 'string' && appended.length > 0) {
-            setLogsBySession((prev) => {
-              const existing = prev[sid] ?? [];
-              const merged = existing.concat(appended);
-              return {
-                ...prev,
-                [sid]: trimFrontendLogBuffer(merged, 5000),
-              };
-            });
-          }
-          break;
-        }
-        case 'runtimeLogCleared': {
-          const sid = msg.sessionId;
-          if (typeof sid === 'string') {
-            setLogsBySession((prev) => {
-              const copy = { ...prev };
-              delete copy[sid];
-              return copy;
-            });
           }
           break;
         }
@@ -301,12 +262,6 @@ function App() {
           }
           break;
         }
-        case 'viewportTabModeChanged': {
-          if (typeof msg.isTabMode === 'boolean') {
-            setIsViewportTabMode(msg.isTabMode);
-          }
-          break;
-        }
         case 'selectRuntimeSessionFromViewport': {
           if (typeof msg.sessionId === 'string') {
             setActiveLogSessionId(msg.sessionId);
@@ -317,6 +272,21 @@ function App() {
           if (msg.snapshot) {
             setNetherLinkSnapshot(msg.snapshot as NetherLinkStateSnapshot);
           }
+          break;
+        }
+        case 'mcpDeployState': {
+          if (msg.snapshot) {
+            setMcpDeploySnapshot(msg.snapshot as McpDeploySnapshot);
+          }
+          break;
+        }
+        case 'revealDeviceManagement': {
+          const mode =
+            msg.mode === 'emulator' || msg.mode === 'pair' ? msg.mode : 'devices';
+          setRevealRequest((prev) => ({
+            seq: (prev?.seq ?? 0) + 1,
+            mode,
+          }));
           break;
         }
       }
@@ -365,13 +335,17 @@ function App() {
 
     const fallbackWorldName = sanitizeWorldFolderName(workspaceName);
     const rawWorldName = (data.world_name ?? data.world_folder_name ?? '').trim();
+    const existingFolder = typeof data.world_folder_name === 'string' ? data.world_folder_name.trim() : '';
+    const resolvedFolder = rawWorldName
+      ? (isValidCrossPlatformWorldId(existingFolder) ? existingFolder : sanitizeWorldFolderName(rawWorldName, fallbackWorldName))
+      : '';
 
     return pruneDefaultConfig(
       {
         ...data,
         included_mod_dirs: includedModDirs,
         world_name: rawWorldName,
-        world_folder_name: rawWorldName ? sanitizeWorldFolderName(rawWorldName, fallbackWorldName) : '',
+        world_folder_name: resolvedFolder,
       },
       fallbackWorldName,
     );
@@ -432,17 +406,19 @@ function App() {
     vscode.postMessage({ type: 'setDebugKeybinding', field: key, value: keyCode });
   }, []);
 
-  // Global keyboard shortcuts
+  // Global keyboard shortcuts & click-outside cancel for keybinding recorder
   useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === 's') {
-        e.preventDefault();
-        if (hasChanges) {
-          handleSave();
-        }
+    const handlePointerDownOutside = (e: PointerEvent) => {
+      if (!activeKeyListener) {
         return;
       }
+      const target = e.target as HTMLElement | null;
+      if (!target || !target.closest('.keybind-display')) {
+        setActiveKeyListener(null);
+      }
+    };
 
+    const handleKeyDown = (e: KeyboardEvent) => {
       if (activeKeyListener) {
         e.preventDefault();
         if (e.keyCode === 27) { // ESC
@@ -453,12 +429,23 @@ function App() {
         return;
       }
 
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        if (hasChanges) {
+          handleSave();
+        }
+        return;
+      }
+
       const target = e.target as HTMLElement | null;
       const isEditingInput =
         target &&
         (target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
           target.tagName === 'SELECT' ||
+          target.tagName === 'BUTTON' ||
+          target.getAttribute('role') === 'slider' ||
+          target.getAttribute('role') === 'listbox' ||
           target.isContentEditable);
       if (!isEditingInput && !e.ctrlKey && !e.metaKey && !e.altKey && !e.repeat) {
         const codeStr = String(e.keyCode);
@@ -482,8 +469,12 @@ function App() {
       }
     };
 
+    document.addEventListener('pointerdown', handlePointerDownOutside, true);
     document.addEventListener('keydown', handleKeyDown);
-    return () => document.removeEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDownOutside, true);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
   }, [activeKeyListener, hasChanges, handleSave, handleKeyCapture, debugKeybindings]);
 
   const getKeyName = (code?: string): string => {
@@ -596,6 +587,23 @@ function App() {
     setHasChanges(true);
   }, []);
 
+  const dispatchLaunchWithPendingSave = useCallback((messageType: 'runGame' | 'runCrossPlatform' | 'launchGameDebugger' | 'startDebug') => {
+    if (hasChanges) {
+      const saveData = collectData();
+      pendingSaveRef.current = {
+        rawData: saveData,
+        skinPreviewUri: skinPreviewUrl,
+        wsName: workspaceName,
+      };
+      vscode.postMessage({
+        type: messageType,
+        pendingContent: JSON.stringify(saveData, null, 4),
+      });
+      return;
+    }
+    vscode.postMessage({ type: messageType });
+  }, [hasChanges, collectData, skinPreviewUrl, workspaceName]);
+
   if (!configLoaded) {
     return <div className="container" />;
   }
@@ -619,23 +627,47 @@ function App() {
   ).length;
   const isLaunchingCrossPlatform = netherLinkSnapshot?.busyAction === 'launch';
 
+  const handleRunPcGame = () => {
+    dispatchLaunchWithPendingSave('runGame');
+  };
+
   const handleRunCrossPlatform = () => {
-    if (!netherLinkSnapshot || netherLinkSnapshot.devices.length === 0) {
-      setOpenPairSignal((n) => n + 1);
-      return;
-    }
-    vscode.postMessage({ type: 'netherlinkAction', action: 'launch', fresh: false });
+    dispatchLaunchWithPendingSave('runCrossPlatform');
+  };
+
+  const handleJumpToAddDevice = () => {
+    setRevealRequest((prev) => ({
+      seq: (prev?.seq ?? 0) + 1,
+      mode: 'pair',
+    }));
   };
 
   return (
     <div className={`container${hasChanges ? ' has-floating-save' : ''}`}>
-      {/* Toolbar: 左边电脑运行 · 右边手机跨端运行 · 设置齿轮 */}
+      {/* Toolbar: 第一行 [启动路径下拉框 + 运行游戏 (PC)] · 第二行 [设备选择下拉框 + 运行游戏 (PE)] */}
       <div className="toolbar">
-        <div className="toolbar-actions">
+        <div className="toolbar-launch-row">
+          <LauncherSettings
+            t={t}
+            gameExecutablePath={data.game_executable_path || ''}
+            onGameExecutablePathChange={(nextPath) => {
+              setData((prev) => ({
+                ...prev,
+                game_executable_path: nextPath || undefined,
+              }));
+              setHasChanges(true);
+            }}
+            discoverySupported={gameExecutableDiscoverySupported}
+            discoveryLoaded={gameExecutableDiscoveryLoaded}
+            discoveredPaths={gameExecutablePaths}
+            embedded
+            hideLabel
+          />
+
           <button
             type="button"
             className="btn-primary btn-run"
-            onClick={() => vscode.postMessage({ type: 'runGame' })}
+            onClick={handleRunPcGame}
             title={t.runGameTooltip}
           >
             <span className="btn-run-main">
@@ -651,6 +683,17 @@ function App() {
               </span>
             )}
           </button>
+        </div>
+
+        <div className="toolbar-launch-row">
+          <MobileDevicePicker
+            t={t}
+            snapshot={netherLinkSnapshot}
+            onSelectDevice={(deviceId) =>
+              vscode.postMessage({ type: 'netherlinkAction', action: 'selectDevice', deviceId })
+            }
+            onAddDevice={handleJumpToAddDevice}
+          />
 
           <button
             type="button"
@@ -671,46 +714,18 @@ function App() {
               <span className="btn-run-count">{runningCrossPlatformCount}</span>
             )}
           </button>
-
-          <button
-            type="button"
-            className="btn-primary btn-debug"
-            onClick={() => vscode.postMessage({ type: 'openPluginSettings' })}
-            title={t.openPluginSettingsTooltip}
-            aria-label={t.openPluginSettings}
-          >
-            <span className="codicon codicon-settings-gear"></span>
-          </button>
         </div>
-
-        <LauncherSettings
-          t={t}
-          gameExecutablePath={data.game_executable_path || ''}
-          onGameExecutablePathChange={(path) => {
-            setData(prev => ({
-              ...prev,
-              game_executable_path: path || undefined,
-            }));
-            setHasChanges(true);
-          }}
-          discoverySupported={gameExecutableDiscoverySupported}
-          discoveryLoaded={gameExecutableDiscoveryLoaded}
-          discoveredPaths={gameExecutablePaths}
-          embedded
-          hideLabel
-        />
       </div>
 
       {/* 0. 插件内建运行日志面板（替代 VS Code 终端） */}
       <InlineLogPanel
         t={t}
         sessions={runtimeSessions}
+        initialLogsSnapshot={initialLogsSnapshot}
         activeSessionId={activeLogSessionId}
-        logsBySession={logsBySession}
         autoExpandSignal={logAutoExpandSignal}
         hideSystemLogs={hideSystemLogs}
         logFilterEnabled={logFilterEnabled}
-        isViewportTabMode={isViewportTabMode}
         onToggleHideSystemLogs={(next) => {
           setHideSystemLogs(next);
           vscode.postMessage({ type: 'setHideSystemLogs', hide: next });
@@ -771,7 +786,8 @@ function App() {
         debugOptions={debugKeybindings}
         modDirs={modDirs}
         netherLinkSnapshot={netherLinkSnapshot}
-        openPairSignal={openPairSignal}
+        mcpDeploySnapshot={mcpDeploySnapshot}
+        revealRequest={revealRequest}
         crossPlatformAutoSync={netherLinkSnapshot?.autoSyncOnSave ?? true}
         onCrossPlatformAutoSyncChange={(enabled) =>
           vscode.postMessage({ type: 'netherlinkAction', action: 'setAutoSync', enabled })
@@ -782,6 +798,8 @@ function App() {
         activeKeyListener={activeKeyListener}
         setActiveKeyListener={setActiveKeyListener}
         onDebugOptionChange={handleDebugOptionChange}
+        onLaunchGameDebugger={() => dispatchLaunchWithPendingSave('launchGameDebugger')}
+        onStartBreakpointDebug={() => dispatchLaunchWithPendingSave('startDebug')}
         getKeyName={getKeyName}
         markInitialized={markInitialized}
       />

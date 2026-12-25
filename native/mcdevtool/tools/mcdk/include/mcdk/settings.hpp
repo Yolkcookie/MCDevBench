@@ -89,6 +89,8 @@ namespace mcdk {
         bool        enabled    = false;
         std::string serverIp   = "localhost";
         int         serverPort = 19133;
+        // 远程 Bearer 鉴权令牌；非回环监听且为空时启动自动生成高熵随机令牌。
+        std::string authToken;
         // 监听失败时中止启动。来自 mcdk run，不读配置文件。
         bool        required   = false;
         // mc_input 默认走窗口消息投递。来自隔离会话，不读配置文件。

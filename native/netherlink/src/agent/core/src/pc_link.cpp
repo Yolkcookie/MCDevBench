@@ -195,12 +195,16 @@ private:
             },
             options_.mux, options_.acceptChannel
         );
+        json deviceObj{{"id", options_.deviceId}, {"name", options_.deviceName}};
+        if (!options_.devicePlatform.empty()) {
+            deviceObj["platform"] = options_.devicePlatform;
+        }
         json params{
             {"protocol", link::kLinkProtocolVersion},
             {"token", options_.token},
-            {"device", {{"id", options_.deviceId}, {"name", options_.deviceName}}},
+            {"device", std::move(deviceObj)},
             {"agent_version", options_.agentVersion},
-            {"endpoint", link::toUri(current())}, // PC 据此显示路线（USB / 局域网）
+            {"endpoint", link::toUri(current())}, // PC 据此显示路线（USB / 局域网 / 远程）
         };
         link_->rpc->call(
             std::string(link::kHelloMethod), std::move(params), options_.helloTimeout,
@@ -248,16 +252,24 @@ private:
         since_   = Clock::now();
         pc_      = result.value().value("pc", json::object());
         // 配对成功：PC 发放了长期凭据，之后都用它重连（配对码只在 PC 的配对窗口内有效）
+        std::string newlyIssued;
         if (const auto issued = result.value().find("token"); issued != result.value().end() && issued->is_string()
             && !issued->get<std::string>().empty()) {
             options_.token = issued->get<std::string>();
             issuedToken_   = options_.token;
+            newlyIssued    = options_.token;
         }
         backoff_ = options_.minBackoff;
         lastError_.reset();
         ++connects_;
         online_    = true;
         switching_ = false;
+        if (!newlyIssued.empty() && options_.onPaired) {
+            options_.onPaired(newlyIssued, pc_);
+        }
+        if (options_.onOnline) {
+            options_.onOnline();
+        }
         scheduleUsbProbe();
     }
 

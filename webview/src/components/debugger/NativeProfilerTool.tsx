@@ -12,29 +12,34 @@ import { vscode } from '../../vscode';
 
 interface NativeProfilerToolProps {
   session?: HostBridgeSessionSummary;
+  isActive?: boolean;
   t: I18nText;
 }
 
 const EMPTY_STATE: NativeProfilerState = { status: 'idle' };
 
-export function NativeProfilerTool({ session, t }: NativeProfilerToolProps) {
+export function NativeProfilerTool({ session, isActive = true, t }: NativeProfilerToolProps) {
   const [maximumSeconds, setMaximumSeconds] = useState('30');
   const [state, setState] = useState<NativeProfilerState>(EMPTY_STATE);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string>();
   const [, setClockTick] = useState(0);
+  const isCrossPlatformSession = session?.platform === 'phone' || session?.platform === 'emulator';
   const sessionKey = session ? `${session.id}:${session.connectionGeneration}` : '';
 
   useEffect(() => {
+    if (!isActive || isCrossPlatformSession) {
+      return;
+    }
     vscode.postMessage({ type: 'nativeProfilerActivate' });
     return () => vscode.postMessage({ type: 'nativeProfilerDeactivate' });
-  }, []);
+  }, [isActive, isCrossPlatformSession]);
 
   useEffect(() => {
     setState(EMPTY_STATE);
     setPending(false);
     setError(undefined);
-    if (session) {
+    if (session && !isCrossPlatformSession) {
       vscode.postMessage({
         type: 'nativeProfilerState',
         requestId: requestId(),
@@ -42,7 +47,7 @@ export function NativeProfilerTool({ session, t }: NativeProfilerToolProps) {
         connectionGeneration: session.connectionGeneration,
       });
     }
-  }, [sessionKey]);
+  }, [sessionKey, isCrossPlatformSession]);
 
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
@@ -121,6 +126,22 @@ export function NativeProfilerTool({ session, t }: NativeProfilerToolProps) {
     ? Math.max(0, (Date.now() - Date.parse(state.startedAt)) / 1000)
     : 0;
 
+  if (isCrossPlatformSession) {
+    const isZh = document.documentElement.lang.startsWith('zh');
+    return (
+      <div className="native-profiler-workspace">
+        <div className="native-profiler-empty">
+          <span className="codicon codicon-dashboard" />
+          <span>
+            {isZh
+              ? '原生 C++ 性能剖析（Tracy）仅支持本机 Windows PC 游戏会话；跨端手机/模拟器请使用左侧的「代码执行」「调试函数」或「UI 调试器」。'
+              : 'Native C++ profiling (Tracy) is only supported for local Windows PC sessions.'}
+          </span>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="native-profiler-workspace">
       <div className="native-profiler-toolbar">
@@ -187,7 +208,26 @@ export function NativeProfilerTool({ session, t }: NativeProfilerToolProps) {
       {(error || completed?.reportError) && (
         <div className="native-profiler-error" role="alert">
           <span className="codicon codicon-error" />
-          <span>{error || completed?.reportError}</span>
+          <span className="debug-error-text">{error || completed?.reportError}</span>
+          <button
+            type="button"
+            className="debug-error-dismiss"
+            title={t.dismissNotice}
+            aria-label={t.dismissNotice}
+            onClick={() => {
+              setError(undefined);
+              if (completed?.reportError) {
+                setState(prev => (
+                  prev.completed
+                    ? { ...prev, completed: { ...prev.completed, reportError: undefined } }
+                    : prev
+                ));
+                send('nativeProfilerClearError');
+              }
+            }}
+          >
+            <span className="codicon codicon-close" />
+          </button>
         </div>
       )}
 

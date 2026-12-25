@@ -186,6 +186,52 @@ void mapProjects() {
     CHECK(contains(result.value()->unsupported, "auto_join_game"));
 }
 
+void fingerprintedNamespaceIsolation() {
+    Fixture fixture;
+    // 1. 当前魔改版指纹包裹与外部其他魔改版指纹共存：仅精准解包当前魔改版 (kbVlzJuT) 配置，互不干扰
+    fixture.write(R"({
+        "mcfp2.OtherEd1.abcdefghijkl.12345678": {
+            "world_folder_name": "foreign_fork_world",
+            "game_mode": 2
+        },
+        "mcfp2.kbVlzJuT.YWJjZGVmZ2hpamts.MTIzNDU2": {
+            "included_mod_dirs": ["./mods"],
+            "world_folder_name": "bench_isolated_world",
+            "world_name": "隔离指纹世界",
+            "game_mode": 0,
+            "reset_world": true
+        }
+    })");
+    auto res1 = nl::host::loadMcdevProject(fixture.options());
+    CHECK(res1.ok() && res1.value().has_value());
+    CHECK(res1.value()->worldId == "bench_isolated_world");
+    CHECK(res1.value()->worldSettings["name"] == "隔离指纹世界");
+    CHECK(res1.value()->worldSettings["game_mode"] == "survival");
+    CHECK(res1.value()->resetWorld);
+    CHECK(res1.value()->modDirs.size() == 1 && res1.value()->modDirs[0] == fs::weakly_canonical(fixture.project() / "mods"));
+
+    // 2. 文件内仅有其他魔改版分支的指纹块：当前分支不误用其他魔改版数据，按默认空配置启动
+    fixture.write(R"({
+        "mcfp2.OtherEd1.abcdefghijkl.12345678": {
+            "world_folder_name": "foreign_fork_world"
+        }
+    })");
+    auto res2 = nl::host::loadMcdevProject(fixture.options());
+    CHECK(res2.ok() && res2.value().has_value());
+    CHECK(res2.value()->worldId == "MC_DEV_WORLD");
+
+    // 3. 遗留旧版 v0.2.4 (version_fingerprint: mcfp1...) 与 .mcdev_old.json：自动识别清理且不误用旧版作废配置
+    fixture.write(R"({"world_folder_name": "old_backup"})", fixture.project() / ".mcdev_old.json");
+    fixture.write(R"({
+        "version_fingerprint": "mcfp1.legacy024token.12345678",
+        "world_folder_name": "legacy_024_world"
+    })");
+    auto res3 = nl::host::loadMcdevProject(fixture.options());
+    CHECK(res3.ok() && !res3.value().has_value());
+    CHECK(!fs::exists(fixture.project() / ".mcdev.json"));
+    CHECK(!fs::exists(fixture.project() / ".mcdev_old.json"));
+}
+
 } // namespace
 
 int main() {
@@ -196,5 +242,6 @@ int main() {
     explicitProjectAndConfig();
     badConfigs();
     mapProjects();
+    fingerprintedNamespaceIsolation();
     return nl::test::finish("mcdev_project_tests");
 }

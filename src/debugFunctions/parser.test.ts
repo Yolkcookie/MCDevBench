@@ -134,3 +134,20 @@ test('supports fixed, optional override, and required runtime argument modes', (
     assert.match(code, /runtime_value/);
     assert.doesNotMatch(code, /999/);
 });
+
+test('parses Python 3 type annotations and escaped triple quotes without losing parameters', () => {
+    const functions = parseTopLevelFunctions(`
+DOC = """escaped quote \\""" inside docstring"""
+
+def give_item(player_id: str, count: int = 1, *tags: str, **meta: dict) -> bool:
+    return True
+`);
+    assert.equal(functions.length, 1);
+    assert.equal(functions[0].name, 'give_item');
+    assert.deepEqual(functions[0].parameters, [
+        { name: 'player_id', kind: 'value', required: true },
+        { name: 'count', kind: 'value', required: false, defaultValue: '1' },
+        { name: 'tags', kind: 'varargs', required: false },
+        { name: 'meta', kind: 'kwargs', required: false }
+    ]);
+});

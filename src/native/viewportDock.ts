@@ -1,6 +1,8 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { dynamicLibraryManager } from './dynamicLibraryManager';
+import * as vscode from 'vscode';
+import { isRemoteNameActive } from '../utils/remoteUri';
+import { dynamicLibraryManager, invokeKoffiAsync } from './dynamicLibraryManager';
 
 export const enum NativeViewportDockMode {
     Standalone = 0,
@@ -28,8 +30,16 @@ export interface NativeCalibrationCoords {
     hostTop: number;
 }
 
+export function isRemoteExtensionHost(): boolean {
+    return isRemoteNameActive(vscode.env.remoteName);
+}
+
+/**
+ * 本机 Win32 `SetParent` 原生窗口内嵌仅在本机直连 Windows x64 时启用；
+ * `Remote-SSH` 等远程扩展宿主下 UI 运行在客户端机器，无法跨主机挂载远端 HWND。
+ */
 export const isNativeViewportDockSupported =
-    process.platform === 'win32' && process.arch === 'x64';
+    process.platform === 'win32' && process.arch === 'x64' && !isRemoteExtensionHost();
 
 function resolveMcdkApiLibraryPath(extensionPath: string): string {
     return path.join(
@@ -40,6 +50,41 @@ function resolveMcdkApiLibraryPath(extensionPath: string): string {
         'x64',
         'mcdk-api.dll'
     );
+}
+
+interface ViewportDockLibBindings {
+    readonly updateLayout: any;
+    readonly setGameMode: any;
+    readonly queryCalibration: any;
+    readonly forceResync: any;
+    readonly closeGame: any;
+    readonly removeGame: any;
+    readonly shutdown: any;
+}
+
+const viewportBindingsCache = new WeakMap<object, ViewportDockLibBindings>();
+
+function getViewportBindings(library: any): ViewportDockLibBindings {
+    let cached = viewportBindingsCache.get(library);
+    if (!cached) {
+        cached = {
+            updateLayout: library.func(
+                'int mcdk_api_viewport_update_layout(const char *marker, int rel_x, int rel_y, int width, int height, int webview_w, int webview_h, double dpr, int use_fallback, int visible)'
+            ),
+            setGameMode: library.func(
+                'int mcdk_api_viewport_set_game_mode(unsigned int pid, int mode)'
+            ),
+            queryCalibration: library.func(
+                'int mcdk_api_viewport_query_calibration(const char *marker, _Out_ int *out_coords)'
+            ),
+            forceResync: library.func('int mcdk_api_viewport_force_resync()'),
+            closeGame: library.func('int mcdk_api_viewport_close_game(unsigned int pid)'),
+            removeGame: library.func('void mcdk_api_viewport_remove_game(unsigned int pid)'),
+            shutdown: library.func('void mcdk_api_viewport_shutdown()'),
+        };
+        viewportBindingsCache.set(library, cached);
+    }
+    return cached;
 }
 
 export async function updateNativeViewportLayout(
@@ -54,11 +99,10 @@ export async function updateNativeViewportLayout(
         return false;
     }
 
-    return dynamicLibraryManager.run(libPath, (library) => {
-        const fn = library.func(
-            'int mcdk_api_viewport_update_layout(const char *marker, int rel_x, int rel_y, int width, int height, int webview_w, int webview_h, double dpr, int use_fallback, int visible)'
-        );
-        const res = fn(
+    return dynamicLibraryManager.run(libPath, async (library) => {
+        const { updateLayout } = getViewportBindings(library);
+        const res = await invokeKoffiAsync<number>(
+            updateLayout,
             input.hostTitleMarker,
             Math.round(input.relX),
             Math.round(input.relY),
@@ -87,11 +131,10 @@ export async function setNativeViewportGameMode(
         return false;
     }
 
-    return dynamicLibraryManager.run(libPath, (library) => {
-        const fn = library.func(
-            'int mcdk_api_viewport_set_game_mode(unsigned int pid, int mode)'
-        );
-        return fn(gameOrMcdkPid, mode) === 1;
+    return dynamicLibraryManager.run(libPath, async (library) => {
+        const { setGameMode } = getViewportBindings(library);
+        const res = await invokeKoffiAsync<number>(setGameMode, gameOrMcdkPid, mode);
+        return res === 1;
     });
 }
 
@@ -108,11 +151,9 @@ export async function queryNativeViewportCalibration(
     }
 
     return dynamicLibraryManager.run(libPath, (library) => {
-        const fn = library.func(
-            'int mcdk_api_viewport_query_calibration(const char *marker, _Out_ int *out_coords)'
-        );
+        const { queryCalibration } = getViewportBindings(library);
         const coords = [0, 0, 0, 0];
-        const ok = fn(hostTitleMarker, coords);
+        const ok = queryCalibration(hostTitleMarker, coords);
         if (ok !== 1) {
             return undefined;
         }
@@ -134,9 +175,10 @@ export async function forceResyncNativeViewport(extensionPath: string): Promise<
         return false;
     }
 
-    return dynamicLibraryManager.run(libPath, (library) => {
-        const fn = library.func('int mcdk_api_viewport_force_resync()');
-        return fn() === 1;
+    return dynamicLibraryManager.run(libPath, async (library) => {
+        const { forceResync } = getViewportBindings(library);
+        const res = await invokeKoffiAsync<number>(forceResync);
+        return res === 1;
     });
 }
 
@@ -153,9 +195,10 @@ export async function closeNativeViewportGame(
     }
 
     return dynamicLibraryManager
-        .run(libPath, (library) => {
-            const fn = library.func('int mcdk_api_viewport_close_game(unsigned int pid)');
-            return fn(gameOrMcdkPid) === 1;
+        .run(libPath, async (library) => {
+            const { closeGame } = getViewportBindings(library);
+            const res = await invokeKoffiAsync<number>(closeGame, gameOrMcdkPid);
+            return res === 1;
         })
         .catch(() => false);
 }
@@ -172,9 +215,9 @@ export async function removeNativeViewportGame(
         return;
     }
 
-    await dynamicLibraryManager.run(libPath, (library) => {
-        const fn = library.func('void mcdk_api_viewport_remove_game(unsigned int pid)');
-        fn(gameOrMcdkPid);
+    await dynamicLibraryManager.run(libPath, async (library) => {
+        const { removeGame } = getViewportBindings(library);
+        await invokeKoffiAsync<void>(removeGame, gameOrMcdkPid);
     }).catch(() => undefined);
 }
 
@@ -187,8 +230,8 @@ export async function shutdownNativeViewportDock(extensionPath: string): Promise
         return;
     }
 
-    await dynamicLibraryManager.run(libPath, (library) => {
-        const fn = library.func('void mcdk_api_viewport_shutdown()');
-        fn();
+    await dynamicLibraryManager.run(libPath, async (library) => {
+        const { shutdown } = getViewportBindings(library);
+        await invokeKoffiAsync<void>(shutdown);
     }).catch(() => undefined);
 }

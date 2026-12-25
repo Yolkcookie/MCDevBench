@@ -55,6 +55,24 @@ export function CodeExecutionTool({ session, t }: CodeExecutionToolProps) {
     return () => window.removeEventListener('message', handleMessage);
   }, [t.hostBridgeRequestFailed]);
 
+  useEffect(() => {
+    if (!session || (session.connected && session.state === 'game_ready')) {
+      return;
+    }
+    setResultsBySession(previous => {
+      const currentList = previous[session.id];
+      if (!currentList?.some(item => item.pending)) {
+        return previous;
+      }
+      return {
+        ...previous,
+        [session.id]: currentList.map(item =>
+          item.pending ? { ...item, pending: false, ok: false, output: t.hostBridgeDisconnected } : item
+        ),
+      };
+    });
+  }, [session?.id, session?.connected, session?.state, session?.connectionGeneration, t.hostBridgeDisconnected]);
+
   const code = isClient ? clientCode : serverCode;
   const setCode = isClient ? setClientCode : setServerCode;
   const results = session ? resultsBySession[session.id] ?? [] : [];
@@ -165,7 +183,7 @@ export function CodeExecutionTool({ session, t }: CodeExecutionToolProps) {
               }
               setResultsBySession(previous => ({ ...previous, [session.id]: [] }));
             }}
-            disabled={results.length === 0 || requestPending}
+            disabled={results.length === 0}
             title={t.hostBridgeClear}
             aria-label={t.hostBridgeClear}
           >

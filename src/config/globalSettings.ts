@@ -16,10 +16,13 @@ import {
     upgradeAndMergeBuiltinLogFilterRules
 } from './logFilterRules';
 import {
-    VERSION_FINGERPRINT_KEY,
+    LEGACY_V024_FINGERPRINT_KEY,
+    compareSemver,
     evaluateVersionFingerprint,
     generateVersionFingerprint,
-    reconcileGlobalSettingsOnDisk
+    getCurrentExtensionVersion,
+    reconcileGlobalSettingsOnDisk,
+    upgradeGlobalSettingsData
 } from './versionFingerprint';
 
 export const MCDEV_ROOT_SETTING_KEY = 'mcdev-tools';
@@ -27,7 +30,33 @@ const LOG_FILTER_PREFIX = 'logFilter';
 const DEBUG_KEYBINDINGS_PREFIX = 'debugKeybindings';
 
 let boundGlobalSettingsFilePath: string | undefined;
-let selfUpdatingGlobalSettings = false;
+let selfUpdateActiveCount = 0;
+let selfUpdateReleaseTimer: NodeJS.Timeout | undefined;
+
+function beginSelfGlobalUpdate(): void {
+    selfUpdateActiveCount += 1;
+    if (selfUpdateReleaseTimer) {
+        clearTimeout(selfUpdateReleaseTimer);
+        selfUpdateReleaseTimer = undefined;
+    }
+}
+
+function endSelfGlobalUpdate(): void {
+    selfUpdateActiveCount = Math.max(0, selfUpdateActiveCount - 1);
+    if (selfUpdateActiveCount === 0) {
+        if (selfUpdateReleaseTimer) {
+            clearTimeout(selfUpdateReleaseTimer);
+        }
+        selfUpdateReleaseTimer = setTimeout(() => {
+            selfUpdateReleaseTimer = undefined;
+        }, 400);
+        selfUpdateReleaseTimer.unref?.();
+    }
+}
+
+function isSelfUpdatingGlobalSettings(): boolean {
+    return selfUpdateActiveCount > 0 || selfUpdateReleaseTimer !== undefined;
+}
 
 const DEBUG_KEYBINDING_SETTING_MAP: Readonly<Record<keyof McdevGlobalDebugKeybindings, string>> = Object.freeze({
     reload_key: `${DEBUG_KEYBINDINGS_PREFIX}.reloadScripts`,
@@ -64,80 +93,184 @@ export function resolveUserGlobalSettingsPath(context: vscode.ExtensionContext):
 }
 
 /**
- * 启动激活或配置变更时校验 VS Code 用户全局 settings.json 中的版本指纹：
- * 指纹缺失或异常时自动将旧设置重命名归档至 "mcdev-tools_old" 并重置。
+ * 启动激活或配置变更时校验 VS Code 用户全局 settings.json 中的版本指纹键结构：
+ * - 自动识别并彻底删除旧版 v0.2.4 数据（version_fingerprint / mcdev-tools_old / 扁平旧键）；
+ * - 本魔改版版本号更新时将旧指纹键内数据升级后写入新指纹键，再删除旧指纹键；
+ * - 完整保留其他魔改版的独立指纹键数据。
  */
 export async function verifyAndReconcileGlobalSettingsFingerprint(
     context?: vscode.ExtensionContext
-): Promise<boolean> {
-    if (selfUpdatingGlobalSettings) {
-        return false;
+): Promise<{ changed: boolean; previousVersion?: string; action: string }> {
+    if (isSelfUpdatingGlobalSettings()) {
+        return { changed: false, action: 'none' };
     }
     if (context) {
         boundGlobalSettingsFilePath = resolveUserGlobalSettingsPath(context);
     }
     if (!boundGlobalSettingsFilePath) {
-        return false;
+        return { changed: false, action: 'none' };
     }
 
-    selfUpdatingGlobalSettings = true;
+    beginSelfGlobalUpdate();
     try {
         const result = await reconcileGlobalSettingsOnDisk(boundGlobalSettingsFilePath);
-        if (result.action === 'archived') {
-            void vscode.window.showWarningMessage(
-                '[MC Dev Tools] 检测到旧版或版本指纹异常的全局设置，已将其归档为 "mcdev-tools_old" 并重置为当前版本默认设置。'
+        if (result.action === 'cleaned_legacy') {
+            void vscode.window.showInformationMessage(
+                '[MCDevBench] 已识别并清理旧版全局配置数据，现已启用全新版本指纹隔离格式。'
             );
-            return true;
+            return { changed: true, previousVersion: result.previousVersion, action: result.action };
         }
-        return result.action === 'upgraded' || result.action === 'initialized';
+        return {
+            changed: result.action === 'upgraded' || result.action === 'initialized',
+            previousVersion: result.previousVersion,
+            action: result.action,
+        };
     } catch (err) {
         console.warn('[MCDevTools] 校验全局 settings.json 版本指纹失败:', err);
-        return false;
+        return { changed: false, action: 'none' };
     } finally {
-        setTimeout(() => {
-            selfUpdatingGlobalSettings = false;
-        }, 400).unref?.();
+        endSelfGlobalUpdate();
     }
 }
 
 /**
- * 读取统一收纳在 "mcdev-tools" 顶层对象内的合法全局配置字典（若指纹异常则自动作废忽略并返回空字典）。
+ * 从给定的 "mcdev-tools" 根对象中提取当前魔改版指纹键下的子配置字典。
  */
-export function getValidatedMcdevSettingsMap(): Record<string, unknown> {
-    // 优先直接从已绑定的全局 settings.json 磁盘镜像或 VS Code Configuration 读取，避免文件刚归档后内存缓存滞后
-    const rootConfig = vscode.workspace.getConfiguration();
-    const inspected = rootConfig.inspect<Record<string, unknown>>(MCDEV_ROOT_SETTING_KEY);
-    const candidate = inspected?.workspaceValue ?? inspected?.globalValue;
+function extractCurrentEditionMapFromRoot(rootCandidate: unknown): Record<string, unknown> | undefined {
+    if (!isPlainObject(rootCandidate)) {
+        return undefined;
+    }
+    const currentVer = getCurrentExtensionVersion();
+    const expectedFp = generateVersionFingerprint(currentVer);
+    const exactBlock = rootCandidate[expectedFp];
+    if (isPlainObject(exactBlock)) {
+        const copy = { ...exactBlock };
+        delete copy[LEGACY_V024_FINGERPRINT_KEY];
+        return copy;
+    }
 
-    if (isPlainObject(candidate)) {
-        const evalRes = evaluateVersionFingerprint(candidate[VERSION_FINGERPRINT_KEY]);
-        if (evalRes.status !== 'anomaly') {
-            return candidate;
+    let bestVer: string | undefined;
+    let bestData: Record<string, unknown> | undefined;
+    for (const [k, v] of Object.entries(rootCandidate)) {
+        if (!isPlainObject(v)) {
+            continue;
+        }
+        const ev = evaluateVersionFingerprint(k, currentVer);
+        if (ev.status === 'upgraded' && ev.decoded.version) {
+            if (!bestVer || compareSemver(ev.decoded.version, bestVer) === 1) {
+                bestVer = ev.decoded.version;
+                bestData = v;
+            }
         }
     }
+    if (bestVer && bestData) {
+        return upgradeGlobalSettingsData(bestData, bestVer, currentVer);
+    }
+    return undefined;
+}
+
+/**
+ * 提取全局 "mcdev-tools" 对象中属于其他后来人魔改版的合法指纹块，确保写盘时绝不覆盖其他魔改版数据。
+ */
+function collectForeignEditionBlocks(): Record<string, Record<string, unknown>> {
+    const foreign: Record<string, Record<string, unknown>> = {};
+    const currentVer = getCurrentExtensionVersion();
+
+    const collectFrom = (rootCandidate: unknown): void => {
+        if (!isPlainObject(rootCandidate)) {
+            return;
+        }
+        for (const [k, v] of Object.entries(rootCandidate)) {
+            if (!isPlainObject(v)) {
+                continue;
+            }
+            const ev = evaluateVersionFingerprint(k, currentVer);
+            if (ev.status === 'foreign_edition') {
+                foreign[k] = v;
+            }
+        }
+    };
 
     if (boundGlobalSettingsFilePath && fs.existsSync(boundGlobalSettingsFilePath)) {
         try {
             const raw = jsonc.parse(fs.readFileSync(boundGlobalSettingsFilePath, 'utf8'), [], {
                 allowTrailingComma: true,
             }) as Record<string, unknown>;
-            const diskObj = raw?.[MCDEV_ROOT_SETTING_KEY];
-            if (isPlainObject(diskObj)) {
-                const evalRes = evaluateVersionFingerprint(diskObj[VERSION_FINGERPRINT_KEY]);
-                if (evalRes.status !== 'anomaly') {
-                    return diskObj;
-                }
+            collectFrom(raw?.[MCDEV_ROOT_SETTING_KEY]);
+        } catch {
+            // ignore
+        }
+    }
+
+    const inspected = vscode.workspace.getConfiguration().inspect<Record<string, unknown>>(MCDEV_ROOT_SETTING_KEY);
+    collectFrom(inspected?.globalValue);
+    return foreign;
+}
+
+/**
+ * 将 VS Code 用户全局 "mcdev-tools" 中本魔改版的配置恢复为出厂默认空对象（完整保留其他魔改版的独立指纹块）。
+ */
+export async function resetGlobalMcdevSettingsToDefault(): Promise<void> {
+    const expectedFp = generateVersionFingerprint();
+    const foreignBlocks = collectForeignEditionBlocks();
+    const cleanRoot: Record<string, unknown> = {
+        ...foreignBlocks,
+        [expectedFp]: {},
+    };
+    beginSelfGlobalUpdate();
+    try {
+        await vscode.workspace
+            .getConfiguration()
+            .update(MCDEV_ROOT_SETTING_KEY, cleanRoot, vscode.ConfigurationTarget.Global);
+    } finally {
+        endSelfGlobalUpdate();
+    }
+}
+
+/**
+ * 读取收纳在用户全局 `"mcdev-tools": { "<当前魔改指纹>": { ... } }` 内的合法配置字典
+ * （application 作用域，仅读取 globalValue，避免工作区配置遮蔽导致写盘失效）。
+ */
+export function getValidatedMcdevSettingsMap(): Record<string, unknown> {
+    const currentVer = getCurrentExtensionVersion();
+    const expectedFp = generateVersionFingerprint(currentVer);
+    const rootConfig = vscode.workspace.getConfiguration();
+    const inspected = rootConfig.inspect<Record<string, unknown>>(MCDEV_ROOT_SETTING_KEY);
+    const apiGlobal = inspected?.globalValue;
+
+    // 1. 若 VS Code 内存配置模型已同步到当前版本的精确指纹键，零 IO 直接返回
+    if (isPlainObject(apiGlobal) && isPlainObject(apiGlobal[expectedFp])) {
+        const copy = { ...(apiGlobal[expectedFp] as Record<string, unknown>) };
+        delete copy[LEGACY_V024_FINGERPRINT_KEY];
+        return copy;
+    }
+
+    // 2. 若刚刚在磁盘完成旧版清理或跨版本升级、VS Code 文件监视器尚未刷新内存缓存，优先从磁盘已对齐的 settings.json 读取
+    if (boundGlobalSettingsFilePath && fs.existsSync(boundGlobalSettingsFilePath)) {
+        try {
+            const raw = jsonc.parse(fs.readFileSync(boundGlobalSettingsFilePath, 'utf8'), [], {
+                allowTrailingComma: true,
+            }) as Record<string, unknown>;
+            const fromDisk = extractCurrentEditionMapFromRoot(raw?.[MCDEV_ROOT_SETTING_KEY]);
+            if (fromDisk) {
+                return fromDisk;
             }
         } catch {
             // ignore
         }
     }
 
+    // 3. 兜底：无磁盘路径绑定时尝试从内存对象提取兼容低版本并即时升级
+    const fromApi = extractCurrentEditionMapFromRoot(apiGlobal);
+    if (fromApi) {
+        return fromApi;
+    }
+
     return {};
 }
 
 /**
- * 从统一 "mcdev-tools" 对象中读取指定子键（如 "mcdkPath"、"debugKeybindings.reloadScripts"），未配置时返回 defaultValue。
+ * 从当前魔改版全局指纹块中读取指定子键（如 "mcdkPath"、"debugKeybindings.reloadScripts"），未配置时返回 defaultValue。
  */
 export function getMcdevSetting<T>(subKey: string, defaultValue: T): T {
     const map = getValidatedMcdevSettingsMap();
@@ -148,7 +281,7 @@ export function getMcdevSetting<T>(subKey: string, defaultValue: T): T {
 }
 
 /**
- * 更新统一 "mcdev-tools" 对象内的指定子键，并始终确保顶层带有当前版本的合法 version_fingerprint。
+ * 更新 `"mcdev-tools"` 内当前魔改版指纹块下的指定子键（保留其他魔改版指纹块不变）。
  * 当 value 为 undefined 或与 defaultValue 相同时自动移除该子键，保持 settings.json 精简。
  */
 export async function updateMcdevSetting(
@@ -156,14 +289,13 @@ export async function updateMcdevSetting(
     value: unknown,
     defaultValue?: unknown
 ): Promise<void> {
-    const currentMap = getValidatedMcdevSettingsMap();
-    const nextMap: Record<string, unknown> = {
-        [VERSION_FINGERPRINT_KEY]: generateVersionFingerprint(),
-    };
+    const expectedFp = generateVersionFingerprint();
+    const currentInnerMap = getValidatedMcdevSettingsMap();
+    const nextInnerMap: Record<string, unknown> = {};
 
-    for (const [k, v] of Object.entries(currentMap)) {
-        if (k !== VERSION_FINGERPRINT_KEY && k !== subKey && v !== undefined) {
-            nextMap[k] = v;
+    for (const [k, v] of Object.entries(currentInnerMap)) {
+        if (k !== LEGACY_V024_FINGERPRINT_KEY && k !== subKey && v !== undefined) {
+            nextInnerMap[k] = v;
         }
     }
 
@@ -171,18 +303,22 @@ export async function updateMcdevSetting(
         value === undefined ||
         (defaultValue !== undefined && isDeepStrictEqual(value, defaultValue));
     if (!shouldOmit) {
-        nextMap[subKey] = value;
+        nextInnerMap[subKey] = value;
     }
 
-    selfUpdatingGlobalSettings = true;
+    const foreignBlocks = collectForeignEditionBlocks();
+    const nextRoot: Record<string, unknown> = {
+        ...foreignBlocks,
+        [expectedFp]: nextInnerMap,
+    };
+
+    beginSelfGlobalUpdate();
     try {
         await vscode.workspace
             .getConfiguration()
-            .update(MCDEV_ROOT_SETTING_KEY, nextMap, vscode.ConfigurationTarget.Global);
+            .update(MCDEV_ROOT_SETTING_KEY, nextRoot, vscode.ConfigurationTarget.Global);
     } finally {
-        setTimeout(() => {
-            selfUpdatingGlobalSettings = false;
-        }, 400).unref?.();
+        endSelfGlobalUpdate();
     }
 }
 
@@ -191,7 +327,7 @@ export function isDebugKeybindingField(field: unknown): field is keyof McdevGlob
 }
 
 /**
- * 读取保存在 VS Code 用户全局 "mcdev-tools" 对象中的 MCDK 全局日志过滤与调试按键配置
+ * 读取保存在 VS Code 用户全局 "mcdev-tools" 当前魔改指纹块中的日志过滤与调试按键配置
  */
 export function getGlobalSettings(): McdevGlobalSettings {
     const map = getValidatedMcdevSettingsMap();
@@ -230,7 +366,7 @@ export async function setGlobalLogFilterEnabled(enabled: boolean): Promise<void>
 }
 
 /**
- * 将单个调试重载按键或全局生效开关自动持久化到统一 "mcdev-tools" 全局对象
+ * 将单个调试重载按键或全局生效开关自动持久化到全局 "mcdev-tools" 当前魔改指纹块
  */
 export async function setGlobalDebugKeybinding(
     field: keyof McdevGlobalDebugKeybindings,
@@ -282,7 +418,7 @@ export async function migrateLegacyProjectDebugKeybindings(
 }
 
 /**
- * 自动迁移或清理全局 "mcdev-tools" 对象内残留的旧版内置日志过滤规则快照
+ * 自动升级全局 "mcdev-tools" 当前魔改指纹块内保存的内置日志过滤规则快照
  */
 export async function migrateLegacyGlobalLogFilterRules(): Promise<boolean> {
     const map = getValidatedMcdevSettingsMap();

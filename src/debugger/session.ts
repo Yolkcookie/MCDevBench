@@ -7,6 +7,14 @@ import { findAvailablePort, waitForPort } from '../utils';
 
 // 跟踪所有活动的调试会话（键: 进程 PID）
 const activeDebugSessions = new Map<number, DebugSessionInfo>();
+let sharedMcdbgOutputChannel: vscode.OutputChannel | undefined;
+
+function getSharedMcdbgOutputChannel(): vscode.OutputChannel {
+    if (!sharedMcdbgOutputChannel) {
+        sharedMcdbgOutputChannel = vscode.window.createOutputChannel('MCDevBench (mcdbg)');
+    }
+    return sharedMcdbgOutputChannel;
+}
 
 /**
  * 获取活动调试会话映射
@@ -30,12 +38,16 @@ export function getUsedPorts(): Set<number> {
  * 清理所有调试会话
  */
 export function cleanupAllSessions(): void {
-    for (const [pid, info] of activeDebugSessions.entries()) {
+    for (const [, info] of activeDebugSessions.entries()) {
         if (info.mcdbgProcess) {
             info.mcdbgProcess.kill();
         }
     }
     activeDebugSessions.clear();
+    if (sharedMcdbgOutputChannel) {
+        sharedMcdbgOutputChannel.dispose();
+        sharedMcdbgOutputChannel = undefined;
+    }
 }
 
 /**
@@ -59,7 +71,7 @@ export function getMcdbgPath(
  */
 export async function listMinecraftProcesses(mcdbgPath: string): Promise<McdbgListResult> {
     return new Promise((resolve) => {
-        cp.execFile(mcdbgPath, ['--list'], { timeout: 10000 }, (error, stdout, stderr) => {
+        cp.execFile(mcdbgPath, ['--list'], { timeout: 10000, windowsHide: true }, (error, stdout, stderr) => {
             if (error) {
                 resolve({ 
                     processes: [], 
@@ -226,11 +238,13 @@ export async function startDebugSessionAndGetConfig(
         
         const mcdbgProc = cp.spawn(mcdbgPath, ['--pid', selectedProcess.pid.toString(), '-p', port.toString()], {
             cwd: workspaceFolder.uri.fsPath,
-            detached: false
+            detached: false,
+            windowsHide: true
         });
 
-        // 创建输出通道显示 mcdbg 输出
-        const outputChannel = vscode.window.createOutputChannel(`mcdbg (PID: ${selectedProcess.pid})`);
+        // 复用单一输出通道显示 mcdbg 输出，避免多次附加泄漏 OutputChannel
+        const outputChannel = getSharedMcdbgOutputChannel();
+        outputChannel.appendLine(`\n--- 附加进程 PID: ${selectedProcess.pid}, 端口: ${port} ---`);
         outputChannel.show(true);
 
         mcdbgProc.stdout?.on('data', (data) => {

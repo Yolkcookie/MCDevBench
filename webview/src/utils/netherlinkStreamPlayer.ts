@@ -245,7 +245,7 @@ export class NetherLinkStreamPlayer {
 
   private jpegBusy = false;
   private pendingJpegPacket: {
-    readonly payload: Uint8Array;
+    readonly payload: Uint8Array<ArrayBuffer>;
     readonly width: number;
     readonly height: number;
     readonly fullWidth: number;
@@ -280,6 +280,9 @@ export class NetherLinkStreamPlayer {
     }
     this.currentParams = params;
     this.closeTransportOnly();
+    this.destroyVideoDecoder();
+    this.receivedVideoPackets = 0;
+    this.firstVideoPacketAt = 0;
 
     const supported = await probeSupportedStreamCodecs();
     const mode: StreamCodecMode = params.codecMode ?? 'auto';
@@ -304,7 +307,14 @@ export class NetherLinkStreamPlayer {
       maxEdge: String(params.maxEdge ?? 1088),
     });
 
-    const ws = new WebSocket(`${params.wsBaseUrl}/?${qs.toString()}`);
+    const wsUrlObj = new URL(params.wsBaseUrl);
+    if (!wsUrlObj.pathname || wsUrlObj.pathname === '') {
+      wsUrlObj.pathname = '/';
+    }
+    qs.forEach((value, key) => {
+      wsUrlObj.searchParams.set(key, value);
+    });
+    const ws = new WebSocket(wsUrlObj.toString());
     ws.binaryType = 'arraybuffer';
     this.ws = ws;
 
@@ -372,6 +382,18 @@ export class NetherLinkStreamPlayer {
 
   public sendTouch(phase: 'down' | 'move' | 'up' | 'cancel', x: number, y: number): void {
     this.sendControl({ op: 'touch', phase, x, y });
+  }
+
+  public sendKey(
+    key: string,
+    action: 'press' | 'down' | 'up' | 'release_all' = 'press',
+    holdMs?: number,
+  ): void {
+    const payload: Record<string, unknown> = { op: 'key', key, action };
+    if (typeof holdMs === 'number') {
+      payload.holdMs = holdMs;
+    }
+    this.sendControl(payload);
   }
 
   public requestKeyframe(): void {
@@ -662,7 +684,7 @@ export class NetherLinkStreamPlayer {
     fullHeight: number,
   ): void {
     // 拷贝一份独立切片（ArrayBuffer 可能在异步解码期间被释放），且始终覆盖未解码旧帧以保持零延迟
-    const copy = new Uint8Array(payload.length);
+    const copy: Uint8Array<ArrayBuffer> = new Uint8Array(payload.length);
     copy.set(payload);
     this.pendingJpegPacket = { payload: copy, width, height, fullWidth, fullHeight };
     if (!this.jpegBusy) {

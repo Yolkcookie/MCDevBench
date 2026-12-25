@@ -1,7 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 与 dev 版 res/xml/filepaths.xml 一致：CocosWebView.initPath 通过 ${applicationId}.provider 生成 URI。 -->
+<!-- 与 dev 版 res/xml/filepaths.xml 对齐：支持应用沙盒内外部缓存/文件目录只读访问。 -->
 <paths>
-    <external-path name="files_root" path="Android/data/dev.netherlink.mcdk/" />
+    <files-path name="internal_files" path="." />
+    <cache-path name="internal_cache" path="." />
+    <external-files-path name="external_app_files" path="." />
+    <external-cache-path name="external_app_cache" path="." />
+    <external-path name="files_root" path="Android/data/dev.mcdevbench.app/" />
     <external-path name="external_storage_root" path="." />
-    <root-path name="files" path="." />
 </paths>

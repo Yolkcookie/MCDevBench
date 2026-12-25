@@ -1,17 +1,13 @@
 MIT License & BSD 3-Clause License Notice
 =========================================
 
-This repository is an integrated distribution combining three open-source projects:
+This repository is an integrated distribution combining two core upstream projects:
 
-1. VS Code Extension Host & Webview UI
-   - Upstream: https://github.com/Dofes/mcdev-tools
-   - License: MIT License (Copyright (c) 2025 dofes; Modifications Copyright (c) 2026 Yolkcookie)
+1. MCDevTool / mcdev-tools (Native Core `mcdk` & VS Code Extension Host)
+   - Upstream: https://github.com/GitHub-Zero123/MCDevTool & https://github.com/Dofes/mcdev-tools
+   - License: BSD 3-Clause License (Copyright (c) 2025, Zero123) & MIT License (Copyright (c) 2025 dofes); Modifications Copyright (c) 2026 Yolkcookie
 
-2. MCDevTool (mcdk / mcdk-api / mcdev-lane-shim / MCDevLink)
-   - Upstream: https://github.com/GitHub-Zero123/MCDevTool
-   - License: BSD 3-Clause License (Copyright (c) 2025, Zero123; Modifications Copyright (c) 2026 Yolkcookie)
-
-3. NetherLink (nlk / NetherLink Android Agent & Runtime)
+2. NetherLink (nlk / NetherLink Android Agent & Runtime)
    - Upstream: https://github.com/GitHub-Zero123/NetherLink
    - License: BSD 3-Clause License (Copyright (c) 2026, Zero123; Modifications Copyright (c) 2026 Yolkcookie)
 

@@ -1,4 +1,5 @@
 #include "exit_codes.hpp"
+#include "pc_agent_commands.hpp"
 #include "session_commands.hpp"
 #include "netherlink/cli/app.hpp"
 #include "netherlink/cli/spec.hpp"
@@ -215,6 +216,23 @@ std::vector<CommandSpec> buildCommands() {
          "M1",
          session.daemon,
          {}}
+    );
+    list.push_back(
+        {"pc-agent",
+         "Run this Windows PC as a remote test device paired with another master PC's MCDevBench",
+         {valued("host", "ip[:port]|uri", "Master PC address (e.g. 100.64.0.1:47120) or mcdevbench://pair?... URI"),
+          valued("code", "6-digit", "6-digit pairing code shown on the master PC"),
+          valued("name", "text", "Display name of this PC shown on the master PC"),
+          timeoutOption("20")},
+         {positional(
+             "action",
+             "What to do (default status)",
+             false,
+             {"status", "pair", "start", "stop", "reconnect", "disconnect", "run"}
+         )},
+         "M4",
+         pcAgentCommandHandler(),
+         pcAgentHumanFormatter()}
     );
 
     list.push_back(

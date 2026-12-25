@@ -25,5 +25,7 @@ Thumbs.db
 # TypeScript
 *.tsbuildinfo
 
-# 本地临时目录
+# 本地临时目录与开发记录归档（严禁上传远端仓库）
 /temps
+.record/
+**/.record/

@@ -119,6 +119,14 @@ export class NativeProfilerController implements vscode.Disposable {
                 case 'nativeProfilerReveal':
                     await this.reveal(key);
                     break;
+                case 'nativeProfilerClearError': {
+                    const completed = this.completed.get(key);
+                    if (completed?.reportError !== undefined) {
+                        completed.reportError = undefined;
+                        await this.postState(webview, requestId, sessionId, connectionGeneration);
+                    }
+                    break;
+                }
             }
         } catch (error) {
             await this.postState(webview, requestId, sessionId, connectionGeneration).catch(() => undefined);
@@ -319,6 +327,7 @@ export class NativeProfilerController implements vscode.Disposable {
                 result: completed.result
             });
             completed.reportError = undefined;
+            await completed.capture.dispose().catch(() => undefined);
         } catch (error) {
             completed.reportError = error instanceof Error ? error.message : String(error);
             throw error;

@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { I18nText } from '../i18n';
 import { usePersistedBoolean } from '../hooks/usePersistedBoolean';
 import { NumberSelect } from './NumberSelect';
@@ -6,20 +6,80 @@ import { McdevData } from '../types';
 
 const WINDOWS_RESERVED_PATTERN = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
 
+function fnv1aHex(input: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+export function isValidCrossPlatformWorldId(folderName: string | undefined): boolean {
+  if (!folderName) {
+    return false;
+  }
+  return (
+    folderName.length <= 64 &&
+    !folderName.startsWith('.') &&
+    /^[A-Za-z0-9_.-]+$/.test(folderName) &&
+    !WINDOWS_RESERVED_PATTERN.test(folderName)
+  );
+}
+
 export function sanitizeWorldFolderName(rawName: string | undefined, fallback = 'MC_DEV_WORLD'): string {
-  const trimmed = (rawName ?? '').trim();
+  const safeFallback = isValidCrossPlatformWorldId(fallback) ? fallback : 'MC_DEV_WORLD';
+  const trimmed = typeof rawName === 'string' ? rawName.trim() : '';
   if (!trimmed) {
-    return fallback;
+    return safeFallback;
   }
-  let cleaned = trimmed
-    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+  if (isValidCrossPlatformWorldId(trimmed)) {
+    return trimmed;
+  }
+
+  const hasNonAscii = /[^\x20-\x7E]/.test(trimmed);
+  const asciiSlug = trimmed
+    .replace(/[^\x20-\x7E]+/g, '_')
+    .replace(/[^A-Za-z0-9_.-]+/g, '_')
     .replace(/\.{2,}/g, '_')
-    .replace(/[. ]+$/g, '')
-    .trim();
-  if (!cleaned || cleaned === '.' || WINDOWS_RESERVED_PATTERN.test(cleaned)) {
-    cleaned = cleaned ? `_${cleaned}` : fallback;
+    .replace(/_{2,}/g, '_')
+    .replace(/^[._-]+|[._-]+$/g, '');
+
+  if (!hasNonAscii && asciiSlug) {
+    let candidate = asciiSlug.slice(0, 64).replace(/[._-]+$/g, '');
+    if (!candidate || WINDOWS_RESERVED_PATTERN.test(candidate)) {
+      candidate = `w_${candidate || 'world'}`.slice(0, 64);
+    }
+    return isValidCrossPlatformWorldId(candidate) ? candidate : safeFallback;
   }
-  return cleaned || fallback;
+
+  const hash = fnv1aHex(trimmed);
+  const prefix = asciiSlug ? asciiSlug.slice(0, 48).replace(/[._-]+$/g, '') : 'world';
+  const candidate = `${prefix || 'world'}_${hash}`.slice(0, 64);
+  return isValidCrossPlatformWorldId(candidate) ? candidate : `world_${hash}`;
+}
+
+export function parseWorldSeedValue(rawInput: string): number | string | null | 'incomplete' | 'invalid' {
+  const trimmed = rawInput.trim();
+  if (trimmed === '') {
+    return null;
+  }
+  if (trimmed === '-' || trimmed === '+') {
+    return 'incomplete';
+  }
+  if (!/^[+-]?\d{1,20}$/.test(trimmed)) {
+    return 'invalid';
+  }
+  try {
+    const big = BigInt(trimmed);
+    if (big < BigInt('-9223372036854775808') || big > BigInt('9223372036854775807')) {
+      return 'invalid';
+    }
+    const asNumber = Number(big);
+    return Number.isSafeInteger(asNumber) ? asNumber : big.toString();
+  } catch {
+    return 'invalid';
+  }
 }
 
 interface Props {
@@ -49,6 +109,13 @@ export const WorldSettings: React.FC<Props> = ({
   const [worldExpanded, setWorldExpanded] = usePersistedBoolean('section.worldSettings', false);
   const defaultWorldName = sanitizeWorldFolderName(workspaceName);
   const displayWorldName = data.world_name ?? data.world_folder_name ?? '';
+  const externalSeedText =
+    data.world_seed === null || data.world_seed === undefined ? '' : String(data.world_seed);
+  const [seedDraft, setSeedDraft] = useState<string>(externalSeedText);
+
+  useEffect(() => {
+    setSeedDraft(externalSeedText);
+  }, [externalSeedText]);
 
   return (
     <div className={`section ${worldExpanded ? '' : 'collapsed'}`}>
@@ -89,10 +156,26 @@ export const WorldSettings: React.FC<Props> = ({
           <input
             type="text"
             id="world_seed"
-            value={data.world_seed === null || data.world_seed === undefined ? '' : String(data.world_seed)}
+            value={seedDraft}
             onChange={(e) => {
-              const val = e.target.value.trim();
-              onDataChange('world_seed', val === '' ? null : Number(val));
+              const next = e.target.value;
+              const parsed = parseWorldSeedValue(next);
+              if (parsed === 'invalid') {
+                return;
+              }
+              setSeedDraft(next);
+              if (parsed !== 'incomplete') {
+                onDataChange('world_seed', parsed);
+              }
+            }}
+            onBlur={() => {
+              const parsed = parseWorldSeedValue(seedDraft);
+              if (parsed === 'incomplete' || parsed === 'invalid' || parsed === null) {
+                setSeedDraft('');
+                onDataChange('world_seed', null);
+              } else {
+                setSeedDraft(String(parsed));
+              }
             }}
             placeholder={t.worldSeed}
           />
@@ -121,7 +204,6 @@ export const WorldSettings: React.FC<Props> = ({
               { value: 0, label: t.survival },
               { value: 1, label: t.creative },
               { value: 2, label: t.adventure },
-              { value: 3, label: t.spectator },
             ]}
             onChange={(value) => onDataChange('game_mode', value)}
           />

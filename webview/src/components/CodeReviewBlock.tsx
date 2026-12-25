@@ -46,7 +46,7 @@ export const CodeReviewBlock: React.FC<Props> = ({ t, modDirs }) => {
   const availableReviewTargets: ReviewTarget[] = useMemo(
     () =>
       modDirs.map((dir, index) => ({
-        targetId: `mod:${dir.path}`,
+        targetId: `mod:${index}:${dir.path}`,
         targetPath: dir.path,
         outputPath: `${REVIEW_OUTPUT_DIRECTORY}/${createReportName(dir.path, index)}`,
         label: (() => {
@@ -259,7 +259,7 @@ export const CodeReviewBlock: React.FC<Props> = ({ t, modDirs }) => {
             <button
               type="button"
               className="btn-primary"
-              disabled={!selectedTarget || selectedActive}
+              disabled={!selectedTarget || selectedActive || anyReviewActive}
               onClick={() => selectedTarget && startReview(selectedTarget)}
             >
               <span

@@ -632,6 +632,7 @@ private:
 struct DeviceRecord {
     std::string  id;
     std::string  name;
+    std::string  platform;
     bool         online = false;
     bool         paired = false;
     json         link   = json::object(); // DeviceHub 中的连接描述
@@ -818,10 +819,11 @@ private:
             }
         }
         for (const auto& item : trusted_) {
-            auto& record  = records_[item.value("device_id", "")];
-            record.id     = item.value("device_id", "");
-            record.name   = item.value("name", "");
-            record.paired = true;
+            auto& record    = records_[item.value("device_id", "")];
+            record.id       = item.value("device_id", "");
+            record.name     = item.value("name", "");
+            record.platform = item.value("platform", "");
+            record.paired   = true;
         }
         records_.erase("");
     }
@@ -833,6 +835,9 @@ private:
         auto&      record = records_[id];
         record.id     = id;
         record.name   = device.value("name", id);
+        if (device.contains("platform") && device["platform"].is_string() && !device["platform"].get<std::string>().empty()) {
+            record.platform = device["platform"].get<std::string>();
+        }
         record.online = true;
         record.link   = device;
         record.paired = record.paired || isTrustedDevice(id);
@@ -868,8 +873,16 @@ private:
 
     void onPaired(const json& device, const std::string& token) {
         const auto id = device.value("id", "");
+        const auto plat = device.value("platform", "");
+        if (!plat.empty()) {
+            records_[id].platform = plat;
+        }
         std::erase_if(trusted_, [&id](const json& item) { return item.value("device_id", "") == id; });
-        trusted_.push_back({{"token", token}, {"device_id", id}, {"name", device.value("name", "")}, {"paired_at", unixMillis() / 1000}});
+        json entry{{"token", token}, {"device_id", id}, {"name", device.value("name", "")}, {"paired_at", unixMillis() / 1000}};
+        if (!records_[id].platform.empty()) {
+            entry["platform"] = records_[id].platform;
+        }
+        trusted_.push_back(std::move(entry));
         writeJsonFile(trustedPath(), trusted_);
         records_[id].paired = true;
         log("paired: " + device.value("name", id));
@@ -1012,12 +1025,16 @@ private:
         json list = json::array();
         for (const auto& [id, record] : records_) {
             const auto game = record.state.value("game", json::object());
-            list.push_back({{"id", record.id}, {"name", record.name}, {"online", record.online}, {"paired", record.paired},
-                            {"agent_version", record.link.value("agent_version", "")},
-                            {"remote", record.link.value("remote", "")}, {"rtt_ms", record.link.value("rtt_ms", json(nullptr))},
-                            {"route", record.online ? record.link.value("route", json(nullptr)) : json(nullptr)},
-                            {"game", {{"phase", game.value("phase", "none")}, {"session", game.value("session", json(nullptr))},
-                                      {"world_id", game.value("world_id", json(nullptr))}, {"world_epoch", game.value("world_epoch", 0)}}}});
+            json item = {{"id", record.id}, {"name", record.name}, {"online", record.online}, {"paired", record.paired},
+                         {"agent_version", record.link.value("agent_version", "")},
+                         {"remote", record.link.value("remote", "")}, {"rtt_ms", record.link.value("rtt_ms", json(nullptr))},
+                         {"route", record.online ? record.link.value("route", json(nullptr)) : json(nullptr)},
+                         {"game", {{"phase", game.value("phase", "none")}, {"session", game.value("session", json(nullptr))},
+                                   {"world_id", game.value("world_id", json(nullptr))}, {"world_epoch", game.value("world_epoch", 0)}}}};
+            if (!record.platform.empty()) {
+                item["platform"] = record.platform;
+            }
+            list.push_back(std::move(item));
         }
         return list;
     }
@@ -1545,7 +1562,7 @@ private:
             hosts.push_back(endpoint_.host);
         }
         hosts.push_back("10.0.2.2"); // Android Studio 模拟器访问宿主机的地址
-        std::string uri = "netherlink-mcdk://pair?v=1";
+        std::string uri = "mcdevbench://pair?v=1";
         if (usb) {
             uri += "&ep=nl%2Btcp://127.0.0.1:" + port; // USB 路线（adb reverse）在前
         }
@@ -1600,9 +1617,9 @@ private:
                         results.push_back(std::move(item));
                         continue;
                     }
-                    // 显式组件 + VIEW：只送到 MCDK 独立包名版 NetherLink；URI 用单引号，免得设备上的 sh 解释 & 与 ?
+                    // 显式组件 + VIEW：只送到 MCDevBench 独立包名版连接器；URI 用单引号，免得设备上的 sh 解释 & 与 ?
                     auto sent = keeper.runAdb({"-s", device.serial, "shell",
-                                               "am start -a android.intent.action.VIEW -n dev.netherlink.mcdk/dev.netherlink.app.LauncherActivity -d "
+                                               "am start -a android.intent.action.VIEW -n dev.mcdevbench.app/dev.netherlink.app.LauncherActivity -d "
                                                    + adb::shellQuote(uri)},
                                               std::chrono::seconds(15));
                     if (!sent) {
@@ -1748,8 +1765,14 @@ private:
                 return;
             }
             const bool anyOnline = std::any_of(records_.begin(), records_.end(), [](const auto& item) { return item.second.online; });
-            if (!anyPaired() && !anyOnline && Clock::now() - lastCall_ > options_.idleExit) {
-                log("idle without paired phones, exiting");
+            const auto idleElapsed = Clock::now() - lastCall_;
+            const auto pairedIdleLimit = std::max(
+                std::chrono::duration_cast<std::chrono::milliseconds>(options_.idleExit),
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::minutes(30)));
+            const bool noActivePairing = !pendingPairedConfirm_ && pairingWaiters_.empty() && waiters_.empty();
+            if (!anyOnline && noActivePairing &&
+                ((!anyPaired() && idleElapsed > options_.idleExit) || (anyPaired() && idleElapsed > pairedIdleLimit))) {
+                log("idle without online devices, exiting");
                 shutdown();
                 return;
             }
@@ -1827,19 +1850,31 @@ fs::path defaultHome(const std::function<std::optional<std::string>(std::string_
         }
 #ifdef _WIN32
         if (const auto local = env("LOCALAPPDATA"); local && !local->empty()) {
-            return pathFromUtf8(*local) / "MCDK" / "NetherLink";
+            const fs::path base   = pathFromUtf8(*local);
+            const fs::path modern = base / "MCDevBench" / "NetherLink";
+            const fs::path legacy = base / "MCDK" / "NetherLink";
+            std::error_code ec;
+            if (!fs::exists(modern / "trusted.json", ec) && fs::exists(legacy, ec)) {
+                fs::create_directories(modern, ec);
+                for (const char* file : {"trusted.json", "pc.json", "usb.json"}) {
+                    if (fs::exists(legacy / file, ec) && !fs::exists(modern / file, ec)) {
+                        fs::copy_file(legacy / file, modern / file, fs::copy_options::skip_existing, ec);
+                    }
+                }
+            }
+            return modern;
         }
 #elif defined(__APPLE__)
         if (const auto home = env("HOME"); home && !home->empty()) {
-            return pathFromUtf8(*home) / "Library" / "Application Support" / "MCDK" / "NetherLink";
+            return pathFromUtf8(*home) / "Library" / "Application Support" / "MCDevBench" / "NetherLink";
         }
 #else
         if (const auto home = env("HOME"); home && !home->empty()) {
-            return pathFromUtf8(*home) / ".local" / "share" / "mcdk-netherlink";
+            return pathFromUtf8(*home) / ".local" / "share" / "mcdevbench-netherlink";
         }
 #endif
     }
-    return fs::temp_directory_path() / "MCDK-NetherLink";
+    return fs::temp_directory_path() / "MCDevBench-NetherLink";
 }
 
 std::optional<DaemonInfo> readDaemonInfo(const fs::path& home) {

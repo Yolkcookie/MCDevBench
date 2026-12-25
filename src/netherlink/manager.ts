@@ -9,23 +9,40 @@ import {
     getGlobalSettings,
     getMcdevSetting,
     reconcileProjectMcdevJsonOnDisk,
+    updateMcdevSetting,
 } from '../config';
 import { McdkProcessManager, ParsedLogLine } from '../runtime';
 import {
+    capturePcMinecraftWindowFrame,
+    postPcMinecraftWindowInput,
+} from '../native/pcWindowStream';
+import {
     BUNDLED_NETHERLINK_APK_NAME,
+    BUNDLED_NETHERLINK_MIN_AGENT_VERSION,
     BUNDLED_NETHERLINK_VERSION_CODE,
+    LEGACY_MCDK_ANDROID_PACKAGE,
     NETHERLINK_ANDROID_PACKAGE,
     NETHERLINK_DEFAULT_PORT,
     NETHERLINK_LAUNCHER_COMPONENT,
     NETHERLINK_PAIR_URI_PREFIX,
+    buildShareablePairingUri,
     clampRelativeCoord,
+    classifyNlkDeviceRoute,
+    classifyPairingAddresses,
     convertNlkLogRecord,
     extractPairingOffer,
     isApkSignatureConflictError,
+    isConnectorAgentOutdated,
     isNlkGamePhaseLive,
+    isRemoteWindowsPcDevice,
+    localizeRemotePcLinkError,
     parseDumpsysPackageVersionCode,
     parseNlkJsonOutput,
+    parseRemotePcAgentStatus,
+    pickLaunchTargetDevice,
+    pickSyncTargetDevices,
     pickTargetDevice,
+    resolvePairingCompletion,
     summarizeSyncResult,
 } from './protocol';
 import {
@@ -33,7 +50,9 @@ import {
     NetherLinkStreamServer,
     NlkDaemonInfo,
     NlkStreamEndpointInfo,
+    hasPairedNlkDevices,
     readNlkDaemonInfo,
+    resolveNlkHomeDir,
 } from './streamServer';
 import type { BuiltinEmulatorManager } from '../emulator';
 import {
@@ -49,6 +68,7 @@ import {
     NlkShotPayload,
     NlkUiQueryResult,
     NlkUsbStatus,
+    RemotePcAgentStatus,
 } from './types';
 
 const AUTO_SYNC_KEY = 'netherlink.autoSyncOnSave.v2';
@@ -61,6 +81,7 @@ const DEVICE_STREAM_FPS_MAP_KEY = 'netherlink.deviceStreamFps';
 const USB_PAIRED_DEVICES_KEY = 'netherlink.usbPairedDeviceIds';
 const DEVICE_ADB_SERIAL_MAP_KEY = 'netherlink.deviceAdbSerials';
 const SELECTED_DEVICE_KEY = 'netherlink.selectedDeviceId';
+const REMOTE_DEVICE_NAME_SETTING_KEY = 'netherlink.remoteDeviceName';
 const STATUS_POLL_INTERVAL_MS = 2500;
 const LOG_POLL_INTERVAL_MS = 1200;
 const AUTO_CONNECTOR_SCAN_INTERVAL_MS = 4500;
@@ -86,6 +107,15 @@ interface RunNlkRawResult<T> {
     envelope: NlkEnvelope<T> | null;
 }
 
+export type CrossPlatformRevealMode = 'devices' | 'pair' | 'emulator';
+
+export interface CrossPlatformLaunchReadiness {
+    readonly ready: boolean;
+    readonly message?: string;
+    readonly revealMode?: CrossPlatformRevealMode;
+    readonly targetDevice?: NlkDeviceSummary;
+}
+
 export class NetherLinkManager implements vscode.Disposable {
     private readonly stateEmitter = new vscode.EventEmitter<NetherLinkStateSnapshot>();
     private readonly manualCaptureEmitter = new vscode.EventEmitter<string | undefined>();
@@ -96,7 +126,13 @@ export class NetherLinkManager implements vscode.Disposable {
     private readonly activeExternalSessions = new Set<string>();
     private readonly rawDeviceNamesById = new Map<string, string>();
     private readonly autoPairCooldownBySerial = new Map<string, number>();
+    private readonly notifiedOutdatedDeviceIds = new Set<string>();
+    private readonly notifiedLegacyVanillaSerials = new Set<string>();
+    private readonly busyByDevice = new Map<string, string>();
+    private readonly stoppingDeviceIds = new Set<string>();
+    private pairingBaselineOnlineIds = new Set<string>();
     private readonly daemonControl = new DaemonControlClient();
+    private readonly cancelControl = new DaemonControlClient();
     private readonly streamServer: NetherLinkStreamServer;
     private readonly activeStreamCodecs: Record<string, string> = {};
     private readonly saveWatcherDisposable: vscode.Disposable;
@@ -109,6 +145,10 @@ export class NetherLinkManager implements vscode.Disposable {
     private readonly usbPairSentSerials = new Set<string>();
     private waitPairProcess?: cp.ChildProcess;
     private persistentDaemonProcess?: cp.ChildProcess;
+    private persistentPcAgentProcess?: cp.ChildProcess;
+    private remotePcAgentStatus: RemotePcAgentStatus | null = null;
+    private dismissedRemotePcRawError: string | null = null;
+    private pcAgentBootChecked = false;
 
     private statusRefreshInFlight = false;
     private logPollInFlight = false;
@@ -203,8 +243,28 @@ export class NetherLinkManager implements vscode.Disposable {
         this.streamServer = new NetherLinkStreamServer({
             ensureStreamDaemon: () => this.ensureStreamCapableDaemon(),
             onStreamMeta: (devId, meta) => {
-                if (devId && this.activeStreamCodecs[devId] !== meta.codec) {
+                if (!devId) {
+                    return;
+                }
+                let changed = false;
+                if (this.activeStreamCodecs[devId] !== meta.codec) {
                     this.activeStreamCodecs[devId] = meta.codec;
+                    changed = true;
+                }
+                // 若用户显式指定了 H.265/H.264，但设备无对应硬件编码器而自动回退到其他编码（如模拟器回退到 MJPEG），自动将下拉框同步为实际生效编码
+                const configured = this.deviceCodecModes[devId];
+                const actualMode = meta.codec as NetherLinkStreamCodecMode;
+                if (
+                    configured &&
+                    configured !== 'auto' &&
+                    configured !== actualMode &&
+                    VALID_STREAM_CODEC_MODES.includes(actualMode)
+                ) {
+                    this.deviceCodecModes[devId] = actualMode;
+                    void this.context.workspaceState.update(DEVICE_CODEC_MODE_MAP_KEY, this.deviceCodecModes);
+                    changed = true;
+                }
+                if (changed) {
                     this.emitState();
                 }
             },
@@ -214,6 +274,10 @@ export class NetherLinkManager implements vscode.Disposable {
                     this.emitState();
                 }
             },
+            capturePcWindowFrame: (pid, maxHeight) =>
+                capturePcMinecraftWindowFrame(this.context.extensionPath, pid, maxHeight),
+            postPcWindowInput: (pid, cmd) =>
+                postPcMinecraftWindowInput(this.context.extensionPath, pid, cmd),
         });
 
         this.saveWatcherDisposable = vscode.workspace.onDidSaveTextDocument(doc => {
@@ -222,9 +286,101 @@ export class NetherLinkManager implements vscode.Disposable {
         this.configWatcherDisposable = vscode.workspace.onDidChangeConfiguration(evt => {
             if (evt.affectsConfiguration(MCDEV_ROOT_SETTING_KEY)) {
                 this.cachedVersion = undefined;
+                this.emitState();
                 void this.refreshStatus(true);
             }
         });
+    }
+
+    public getStreamServer(): NetherLinkStreamServer {
+        return this.streamServer;
+    }
+
+    public getBuiltinEmulator(): BuiltinEmulatorManager | undefined {
+        return this.builtinEmulator;
+    }
+
+    public isManagedBuiltinEmulatorDevice(deviceId: string): boolean {
+        if (!deviceId || !this.builtinEmulator) {
+            return false;
+        }
+        const mappedSerial = this.deviceAdbSerials[deviceId];
+        if (mappedSerial && mappedSerial === this.builtinEmulator.serial) {
+            return true;
+        }
+        const rawName = this.rawDeviceNamesById.get(deviceId) || '';
+        if (/\bsdk_gphone/i.test(rawName)) {
+            return true;
+        }
+        const dev = this.devices.find(d => d.id === deviceId);
+        return Boolean(dev && /^(?:Android \d+|mcdk_android_\d+)$/i.test((dev.name || '').trim()));
+    }
+
+    /**
+     * 启动跨端游戏前的零延迟在线状态校验：
+     * 若尚未添加任何设备，或当前目标手机/模拟器处于离线状态，返回明确提示文案与应自动展开的面板模式。
+     */
+    public checkLaunchReadiness(): CrossPlatformLaunchReadiness {
+        const emuSnap = this.builtinEmulator?.getSnapshot();
+        if (this.devices.length === 0) {
+            if (emuSnap?.provisionState === 'ready' && emuSnap.vmState !== 'running') {
+                return {
+                    ready: false,
+                    revealMode: 'emulator',
+                    message: this.isZh
+                        ? '当前无在线测试设备（安卓模拟器尚未启动），请先在展开的面板中启动模拟器或添加手机设备'
+                        : 'No online device (Android emulator is stopped). Start the emulator or add a phone first.',
+                };
+            }
+            return {
+                ready: false,
+                revealMode: 'pair',
+                message: this.isZh
+                    ? '尚未添加手机设备或安卓模拟器，请先在展开的面板中添加设备或部署模拟器'
+                    : 'No mobile device or Android emulator added yet. Add a device or deploy the emulator first.',
+            };
+        }
+
+        const target = pickLaunchTargetDevice(this.devices, this.selectedDeviceId);
+
+        if (!target || !target.online) {
+            const isEmu = Boolean(target?.isEmulator);
+            const isRemotePc = Boolean(target?.isRemotePc);
+            const devLabel = target?.name ? (this.isZh ? `「${target.name}」` : ` "${target.name}"`) : '';
+            if (isRemotePc) {
+                return {
+                    ready: false,
+                    revealMode: 'devices',
+                    targetDevice: target,
+                    message: this.isZh
+                        ? `远程 PC 设备${devLabel}当前处于离线状态，请确保远程电脑已启动并接入 MCDevBench`
+                        : `Remote PC${devLabel} is offline. Make sure the remote PC is running and connected to MCDevBench.`,
+                };
+            }
+            if (isEmu) {
+                return {
+                    ready: false,
+                    revealMode: 'emulator',
+                    targetDevice: target,
+                    message: this.isZh
+                        ? `安卓模拟器${devLabel}当前处于离线状态，请先启动模拟器后再运行游戏`
+                        : `Android emulator${devLabel} is offline. Start the emulator before running the game.`,
+                };
+            }
+            return {
+                ready: false,
+                revealMode: 'devices',
+                targetDevice: target,
+                message: this.isZh
+                    ? `手机设备${devLabel}当前处于离线状态，请连接手机并打开连接器 MCDevBench`
+                    : `Mobile device${devLabel} is offline. Connect your phone and open MCDevBench.`,
+            };
+        }
+
+        return {
+            ready: true,
+            targetDevice: target,
+        };
     }
 
     public get isZh(): boolean {
@@ -246,10 +402,127 @@ export class NetherLinkManager implements vscode.Disposable {
         return path.join(this.context.extensionPath, 'bin', 'android', APK_FILENAME);
     }
 
+    public getEffectiveLocalDeviceName(): string {
+        const configured = (getMcdevSetting<string>(REMOTE_DEVICE_NAME_SETTING_KEY, '') || '').trim();
+        return configured || os.hostname() || 'PC';
+    }
+
+    public async setLocalDeviceName(rawName: string): Promise<void> {
+        const trimmed = (rawName || '').trim();
+        const hostDefault = (os.hostname() || 'PC').trim();
+        const toSave = !trimmed || trimmed === hostDefault ? '' : trimmed;
+        await updateMcdevSetting(REMOTE_DEVICE_NAME_SETTING_KEY, toSave, '');
+        const effective = toSave || hostDefault;
+
+        // 若本地已存在 RemotePcAgent/config.json，同步更新磁盘中的 device_name
+        const cfgPath = path.join(this.resolvePcAgentHomeDir(), 'config.json');
+        if (fs.existsSync(cfgPath)) {
+            try {
+                const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as Record<string, unknown>;
+                if (parsed && typeof parsed === 'object' && parsed.device_name !== effective) {
+                    parsed.device_name = effective;
+                    fs.writeFileSync(cfgPath, `${JSON.stringify(parsed, null, 2)}\n`, 'utf8');
+                }
+            } catch {
+                // ignore
+            }
+        }
+        if (this.remotePcAgentStatus) {
+            this.remotePcAgentStatus = {
+                ...this.remotePcAgentStatus,
+                deviceName: effective,
+            };
+        }
+        this.emitState();
+    }
+
+    private enrichPairingOffer(offer: NetherLinkPairingOffer, syncLiveInterfaces = false): NetherLinkPairingOffer {
+        let port = NETHERLINK_DEFAULT_PORT;
+        const listenMatch = /:(\d+)$/.exec(this.listenEndpoint || offer.address || '');
+        if (listenMatch) {
+            port = Number(listenMatch[1]) || NETHERLINK_DEFAULT_PORT;
+        }
+        const ipToAdapter: Record<string, string> = {};
+        const liveIpv4List: string[] = [];
+        try {
+            const nets = os.networkInterfaces();
+            for (const [adapterName, list] of Object.entries(nets)) {
+                if (!Array.isArray(list)) {
+                    continue;
+                }
+                for (const item of list) {
+                    if (item && !item.internal && item.address) {
+                        ipToAdapter[item.address] = adapterName;
+                        ipToAdapter[item.address.toLowerCase()] = adapterName;
+                        if (item.family === 'IPv4') {
+                            liveIpv4List.push(item.address);
+                        }
+                    }
+                }
+            }
+        } catch {
+            // ignore
+        }
+        let rawList: readonly string[];
+        if (syncLiveInterfaces && liveIpv4List.length > 0) {
+            rawList = [...liveIpv4List, '10.0.2.2'];
+        } else {
+            const baseList =
+                offer.addresses && offer.addresses.length > 0
+                    ? offer.addresses
+                    : offer.address
+                      ? [offer.address]
+                      : [];
+            rawList = liveIpv4List.length > 0
+                ? [...new Set([...baseList.filter(a => {
+                    const bareIp = a.replace(/^nl\+tcp:\/\//i, '').split(':')[0];
+                    return bareIp === '10.0.2.2' || Boolean(ipToAdapter[bareIp]);
+                }), ...liveIpv4List, '10.0.2.2'])]
+                : baseList;
+        }
+        const addressItems = classifyPairingAddresses(rawList, port, ipToAdapter);
+        const pcName = offer.pcName || os.hostname() || 'PC';
+
+        // 若本机网卡在配对期间发生增减（如开启/关闭异地组网），同步把最新可达端点更新进远程密文配对链接
+        let dynamicBaseUri = offer.uri;
+        if (dynamicBaseUri && addressItems.length > 0) {
+            const qIdx = dynamicBaseUri.indexOf('?');
+            if (qIdx > 0) {
+                const prefix = dynamicBaseUri.slice(0, qIdx + 1);
+                const nonEpParts = dynamicBaseUri
+                    .slice(qIdx + 1)
+                    .split('&')
+                    .filter(p => p && !p.startsWith('ep=') || decodeURIComponent(p).includes('//127.0.0.1:'));
+                const freshEpParts = addressItems.map(
+                    item => `ep=nl%2Btcp://${item.address}`
+                );
+                dynamicBaseUri = `${prefix}${[...freshEpParts, ...nonEpParts].join('&')}`;
+            }
+        }
+
+        return {
+            ...offer,
+            pcName,
+            shareUri: buildShareablePairingUri(dynamicBaseUri, pcName),
+            addressItems,
+        };
+    }
+
     public getSnapshot(): NetherLinkStateSnapshot {
         const nlkPath = this.resolveNlkPath();
         const apkPath = this.resolveApkPath();
         const target = pickTargetDevice(this.devices, this.selectedDeviceId);
+        const rawBuiltinEmu = this.builtinEmulator?.getSnapshot();
+        const builtinEmuGameRunning = Boolean(
+            rawBuiltinEmu &&
+            rawBuiltinEmu.vmState === 'running' &&
+            this.devices.some(
+                d =>
+                    d.online &&
+                    isNlkGamePhaseLive(d.game?.phase) &&
+                    this.isManagedBuiltinEmulatorDevice(d.id)
+            )
+        );
         return {
             available: fs.existsSync(nlkPath),
             nlkPath,
@@ -281,7 +554,67 @@ export class NetherLinkManager implements vscode.Disposable {
             lastSyncSummary: this.lastSyncSummary,
             lastMessage: this.lastMessage,
             lastError: this.lastError,
-            builtinEmulator: this.builtinEmulator?.getSnapshot(),
+            localDeviceName: this.getEffectiveLocalDeviceName(),
+            builtinEmulator: rawBuiltinEmu
+                ? { ...rawBuiltinEmu, gameRunning: builtinEmuGameRunning }
+                : undefined,
+            remotePcAgent: this.remotePcAgentStatus,
+        };
+    }
+
+    /**
+     * 清除跨端连接管理器的错误提示（含远程设备接入卡片错误）。
+     */
+    public clearError(): void {
+        let changed = false;
+        if (this.lastError !== undefined) {
+            this.lastError = undefined;
+            changed = true;
+        }
+        if (this.remotePcAgentStatus?.lastError) {
+            this.dismissedRemotePcRawError = this.remotePcAgentStatus.lastError;
+            this.remotePcAgentStatus = {
+                ...this.remotePcAgentStatus,
+                lastError: null,
+            };
+            changed = true;
+        }
+        if (changed) {
+            this.emitState();
+        }
+    }
+
+    private normalizeIncomingRemotePcStatus(
+        parsed: RemotePcAgentStatus | null,
+        fromActivePairAttempt = false
+    ): RemotePcAgentStatus | null {
+        if (!parsed) {
+            return null;
+        }
+        if (parsed.linkState === 'online') {
+            this.dismissedRemotePcRawError = null;
+        }
+        // 未完成配对的空闲态下，后台轮询不展示历史遗留的配对错误（仅当次主动点击连接失败或已配对设备重连受阻时展示）
+        if (!parsed.configured && !fromActivePairAttempt) {
+            return {
+                ...parsed,
+                lastError: null,
+            };
+        }
+        const localizedErr = localizeRemotePcLinkError(parsed.lastError, this.isZh);
+        if (
+            localizedErr &&
+            this.dismissedRemotePcRawError &&
+            (localizedErr === this.dismissedRemotePcRawError || parsed.lastError === this.dismissedRemotePcRawError)
+        ) {
+            return {
+                ...parsed,
+                lastError: null,
+            };
+        }
+        return {
+            ...parsed,
+            lastError: localizedErr,
         };
     }
 
@@ -325,7 +658,8 @@ export class NetherLinkManager implements vscode.Disposable {
         }
         if (active) {
             this.activePollSources.add(source);
-            void this.refreshStatus(true);
+            // 仅当本地已有历史配对过的设备记录时才自动拉起 daemon 监听端口，避免未配对新用户打开 VS Code 即触发 Windows 防火墙询问
+            void this.refreshStatus(hasPairedNlkDevices());
         } else {
             this.activePollSources.delete(source);
             void this.reconcileUsbAutoTunnel();
@@ -371,20 +705,22 @@ export class NetherLinkManager implements vscode.Disposable {
             )
                 ? (codecMode as NetherLinkStreamCodecMode)
                 : 'auto';
-            this.streamCodecMode = sanitizedCodec;
-            await this.context.workspaceState.update(STREAM_CODEC_MODE_KEY, sanitizedCodec);
             if (deviceId) {
                 this.deviceCodecModes[deviceId] = sanitizedCodec;
                 await this.context.workspaceState.update(DEVICE_CODEC_MODE_MAP_KEY, this.deviceCodecModes);
+            } else {
+                this.streamCodecMode = sanitizedCodec;
+                await this.context.workspaceState.update(STREAM_CODEC_MODE_KEY, sanitizedCodec);
             }
         }
         if (fps !== undefined) {
             const sanitizedFps = (VALID_STREAM_FPS_VALUES as readonly number[]).includes(fps) ? fps : 0;
-            this.streamFps = sanitizedFps;
-            await this.context.workspaceState.update(STREAM_FPS_KEY, sanitizedFps);
             if (deviceId) {
                 this.deviceStreamFps[deviceId] = sanitizedFps;
                 await this.context.workspaceState.update(DEVICE_STREAM_FPS_MAP_KEY, this.deviceStreamFps);
+            } else {
+                this.streamFps = sanitizedFps;
+                await this.context.workspaceState.update(STREAM_FPS_KEY, sanitizedFps);
             }
         }
         this.emitState();
@@ -429,6 +765,7 @@ export class NetherLinkManager implements vscode.Disposable {
             this.waitPairProcess = undefined;
         }
         this.pairingOffer = null;
+        this.pairingBaselineOnlineIds.clear();
         this.usbPairingActive = false;
         this.emitState();
         void this.runNlk(['pair', '--cancel'], { timeoutMs: 4000 })
@@ -438,9 +775,29 @@ export class NetherLinkManager implements vscode.Disposable {
             });
     }
 
-    public async removeDevice(deviceId: string): Promise<void> {
+    public async removeDevice(deviceId: string, options?: { skipConfirm?: boolean }): Promise<void> {
         if (!deviceId) {
             return;
+        }
+        if (!options?.skipConfirm) {
+            const targetObj = this.devices.find(d => d.id === deviceId);
+            const devName = (targetObj?.name || deviceId).trim();
+            const isRemotePcTarget = Boolean(targetObj?.isRemotePc);
+            const confirmLabel = this.isZh ? '删除设备' : 'Remove Device';
+            const picked = await vscode.window.showWarningMessage(
+                isRemotePcTarget
+                    ? this.isZh
+                        ? `确定要删除远程 PC 设备「${devName}」吗？删除后将解除该远程电脑的配对（后续可随时重新添加）。`
+                        : `Remove remote PC "${devName}"? This unpairs the remote computer (you can re-pair anytime).`
+                    : this.isZh
+                      ? `确定要删除设备「${devName}」吗？删除后将解除配对，并在 USB/ADB 连接状态下自动卸载设备上的连接器（后续可随时重新添加）。`
+                      : `Remove device "${devName}"? This unpairs the device and uninstalls its connector if reachable via ADB (you can re-pair anytime).`,
+                { modal: true },
+                confirmLabel
+            );
+            if (picked !== confirmLabel) {
+                return;
+            }
         }
         await this.runExclusive('remove-device', async () => {
             const targetDev = this.devices.find(d => d.id === deviceId);
@@ -497,13 +854,16 @@ export class NetherLinkManager implements vscode.Disposable {
                 await this.persistUsbPairedDeviceIds();
             }
 
-            // 从设备列表删除时，同步通过 ADB 自动卸载该设备上的连接器 APK
-            await this.uninstallConnectorForRemovedDevice({
-                rawName,
-                mappedSerial,
-                isBuiltinEmu,
-                wasOnlyPairedDevice,
-            });
+            // 从设备列表删除手机/模拟器时，同步通过 ADB 自动卸载该设备上的连接器 APK（远程 PC 节点跳过 ADB 卸载）
+            if (!targetDev?.isRemotePc) {
+                await this.uninstallConnectorForRemovedDevice({
+                    rawName,
+                    mappedSerial,
+                    isBuiltinEmu,
+                    wasOnlyPairedDevice,
+                    agentVersion: targetDev?.agent_version,
+                });
+            }
 
             await this.refreshStatus(false);
         });
@@ -582,6 +942,8 @@ export class NetherLinkManager implements vscode.Disposable {
             }
 
             await this.syncObservedUsbDevices();
+            await this.refreshRemotePcAgentStatus(!this.pcAgentBootChecked);
+            this.pcAgentBootChecked = true;
             this.reconcileExternalLogSessions();
             this.reconcileTimers();
             void this.reconcileUsbAutoTunnel();
@@ -599,7 +961,13 @@ export class NetherLinkManager implements vscode.Disposable {
         return this.runExclusive('pair', async () => {
             this.lastError = undefined;
             this.lastMessage = undefined;
+            this.pairingBaselineOnlineIds = new Set(
+                this.devices.filter(d => d.online).map(d => d.id)
+            );
             const nlkPath = this.resolveNlkPath();
+            if (!this.daemonRunning) {
+                await this.evictLegacyNlkHomeDaemons(nlkPath);
+            }
             if (this.daemonRunning && this.isRunningDaemonOutdated(nlkPath)) {
                 await this.runNlk(['daemon', 'stop'], { timeoutMs: 5000 }).catch(() => undefined);
                 this.daemonRunning = false;
@@ -616,33 +984,29 @@ export class NetherLinkManager implements vscode.Disposable {
             let res = await this.runNlk<Record<string, unknown>>(args, { timeoutMs: 25_000 });
 
             let offer = extractPairingOffer(res.envelope, useUsb);
-            if ((res.envelope?.error?.message || '').includes('Unknown option')) {
-                await this.runNlk(['daemon', 'stop'], { timeoutMs: 5000 }).catch(() => undefined);
+            if (
+                (res.envelope?.error?.message || '').includes('Unknown option') ||
+                res.envelope?.error?.code === 'daemon_unavailable'
+            ) {
+                // 清理旧版（如 0.2.x MCDK\NetherLink）遗留占用 47120 端口的孤儿 nlk.exe 守护进程并自动重试
+                await this.forceEvictOrphanNlkProcesses(nlkPath);
                 this.ensurePersistentDaemonIfNeeded();
+                await new Promise(resolve => setTimeout(resolve, 250));
                 res = await this.runNlk<Record<string, unknown>>(args, { timeoutMs: 25_000 });
                 offer = extractPairingOffer(res.envelope, useUsb);
             }
 
-            if (useUsb && !res.envelope?.ok && res.envelope?.error?.code !== 'needs_user_action' && res.envelope?.error?.code !== 'daemon_unavailable') {
-                this.usbPairingActive = false;
-                throw new Error(res.envelope?.error?.message || res.stderr.trim() || 'USB 配对请求失败');
-            }
-
-            if (res.envelope?.error?.code === 'daemon_unavailable') {
-                this.spawnBackgroundWaitPair(useUsb);
-                await new Promise(resolve => setTimeout(resolve, 800));
-                await this.refreshStatus(false);
-                return this.pairingOffer;
-            }
-
             if (offer) {
-                this.pairingOffer = offer;
-                return offer;
+                this.pairingOffer = this.enrichPairingOffer(offer);
+                return this.pairingOffer;
             }
 
             if (!res.envelope?.ok) {
                 this.usbPairingActive = false;
-                throw new Error(res.envelope?.error?.message || res.stderr.trim() || 'Failed to start pairing');
+                const errMsg = res.envelope?.error?.message || res.stderr.trim() || 'Failed to start pairing';
+                const rawErr = res.envelope?.error as unknown as Record<string, unknown> | undefined;
+                const errHint = typeof rawErr?.hint === 'string' ? rawErr.hint : '';
+                throw new Error(errHint ? `${errMsg} (${errHint})` : errMsg);
             }
             await this.refreshStatus(false);
             return this.pairingOffer;
@@ -661,8 +1025,8 @@ export class NetherLinkManager implements vscode.Disposable {
         if (!adbPath) {
             throw new Error(
                 this.isZh
-                    ? '未检测到 adb.exe，请先安装 Android Platform-Tools（或先部署内置安卓模拟器）后再使用 USB 数据线配对'
-                    : 'adb.exe not found. Install Android Platform-Tools (or deploy the built-in emulator) first.'
+                    ? '未检测到 adb.exe，请先安装 Android Platform-Tools（或先部署安卓模拟器）后再使用 USB 数据线配对'
+                    : 'adb.exe not found. Install Android Platform-Tools (or deploy the Android emulator) first.'
             );
         }
 
@@ -739,8 +1103,13 @@ export class NetherLinkManager implements vscode.Disposable {
         });
     }
 
-    public async launchGame(options?: { fresh?: boolean }): Promise<void> {
-        await this.runExclusive('launch', async () => {
+    public async launchGame(options?: { fresh?: boolean; deviceId?: string }): Promise<void> {
+        const targetCandidate = options?.deviceId
+            ? this.devices.find(d => d.id === options.deviceId || d.name === options.deviceId)
+            : pickLaunchTargetDevice(this.devices, this.selectedDeviceId);
+        const targetId = targetCandidate?.id ?? this.resolveEffectiveDeviceId(options?.deviceId);
+
+        await this.runForDevice(targetId, 'launch', async resolvedDeviceId => {
             this.lastError = undefined;
             const workspacePath = this.requireWorkspacePath();
             await reconcileProjectMcdevJsonOnDisk(workspacePath).catch(() => undefined);
@@ -753,12 +1122,16 @@ export class NetherLinkManager implements vscode.Disposable {
             const res = await this.runNlk<Record<string, unknown>>(args, {
                 cwd: workspacePath,
                 timeoutMs: 110_000,
-                includeDeviceSelector: true,
+                includeDeviceSelector: false,
+                deviceIdOverride: resolvedDeviceId,
             });
             if (res.exitCode === 10) {
                 const offer = extractPairingOffer(res.envelope, false);
                 if (offer) {
-                    this.pairingOffer = offer;
+                    this.pairingBaselineOnlineIds = new Set(
+                        this.devices.filter(d => d.online).map(d => d.id)
+                    );
+                    this.pairingOffer = this.enrichPairingOffer(offer);
                 }
                 const steps = res.envelope?.error?.user_steps?.join('；') || res.envelope?.error?.message || '';
                 throw new Error(steps || (this.isZh ? '需要手机端确认操作' : 'Phone confirmation required'));
@@ -773,7 +1146,7 @@ export class NetherLinkManager implements vscode.Disposable {
                     ? `测试世界已就绪${worldId ? ` (${worldId})` : ''}`
                     : `Test world is ready${worldId ? ` (${worldId})` : ''}`,
                 'system',
-                undefined,
+                resolvedDeviceId,
                 '[MCDK] [Game]'
             );
             await this.pollActiveDeviceLogs();
@@ -781,15 +1154,20 @@ export class NetherLinkManager implements vscode.Disposable {
     }
 
     public async stopGame(deviceIdOverride?: string): Promise<void> {
-        await this.runExclusive('stop', async () => {
+        const resolvedId = this.resolveEffectiveDeviceId(deviceIdOverride);
+        if (!resolvedId) {
+            return;
+        }
+        if (this.stoppingDeviceIds.has(resolvedId)) {
+            return;
+        }
+        this.stoppingDeviceIds.add(resolvedId);
+        try {
             this.lastError = undefined;
-            const args = ['stop'];
-            if (deviceIdOverride) {
-                args.push('-d', deviceIdOverride);
-            }
-            const res = await this.runNlk<Record<string, unknown>>(args, {
+            const res = await this.runNlk<Record<string, unknown>>(['stop'], {
                 timeoutMs: 35_000,
-                includeDeviceSelector: !deviceIdOverride,
+                includeDeviceSelector: false,
+                deviceIdOverride: resolvedId,
             });
             if (!res.envelope?.ok) {
                 throw new Error(res.envelope?.error?.message || res.stderr.trim() || 'Failed to stop Android game');
@@ -797,69 +1175,141 @@ export class NetherLinkManager implements vscode.Disposable {
             this.appendNoticeToLog(
                 this.isZh ? '已结束进程' : 'Process terminated',
                 'system',
-                deviceIdOverride,
+                resolvedId,
                 '[MCDK] [Game]'
             );
             await this.refreshStatus(false);
-        });
+        } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            this.appendNoticeToLog(msg, 'error', resolvedId);
+            throw err;
+        } finally {
+            this.stoppingDeviceIds.delete(resolvedId);
+        }
     }
 
-    public async syncMods(reloadMode: 'auto' | 'python' | 'addons' | 'world' | 'none' = 'auto'): Promise<string> {
-        return this.runExclusive('sync', async () => {
-            this.lastError = undefined;
-            const workspacePath = this.requireWorkspacePath();
-            await reconcileProjectMcdevJsonOnDisk(workspacePath).catch(() => undefined);
-            const res = await this.runNlk<Record<string, unknown>>(['sync', '--reload', reloadMode], {
-                cwd: workspacePath,
-                timeoutMs: 120_000,
-                includeDeviceSelector: true,
-            });
-            if (!res.envelope?.ok) {
-                throw new Error(res.envelope?.error?.message || res.stderr.trim() || 'Failed to sync mods to Android');
+    public async syncMods(
+        reloadMode: 'auto' | 'python' | 'addons' | 'world' | 'none' = 'auto',
+        deviceIdOverride?: string
+    ): Promise<string> {
+        this.lastError = undefined;
+        const workspacePath = this.requireWorkspacePath();
+        await reconcileProjectMcdevJsonOnDisk(workspacePath).catch(() => undefined);
+
+        const rawTargets = pickSyncTargetDevices(this.devices, this.selectedDeviceId, deviceIdOverride);
+        const targets = deviceIdOverride
+            ? rawTargets
+            : rawTargets.filter(d => !this.busyByDevice.has(d.id) && !this.stoppingDeviceIds.has(d.id));
+
+        if (targets.length === 0) {
+            if (!deviceIdOverride && rawTargets.length > 0) {
+                return this.lastSyncSummary || (this.isZh ? '设备忙碌中，已跳过本轮自动同步' : 'Skipped sync while device is busy');
             }
-            const summary = summarizeSyncResult(res.envelope.data, this.isZh);
-            this.lastSyncSummary = summary;
-            await this.refreshStatus(false);
-            this.appendNoticeToLog(summary, 'system', undefined, '[HotReload]');
-            if (res.exitCode === 6) {
-                this.appendNoticeToLog(
-                    this.isZh
-                        ? '部分 Python 模块热重载出现异常，请检查上方报错堆栈'
-                        : 'Some Python modules failed during hot-reload',
-                    'error',
-                    undefined,
-                    '[HotReload]'
-                );
+            const fallbackId = this.resolveEffectiveDeviceId(deviceIdOverride);
+            if (!fallbackId) {
+                throw new Error(this.isZh ? '当前没有在线的跨端测试设备' : 'No online cross-platform device available');
             }
-            await this.pollActiveDeviceLogs();
-            return summary;
-        });
+            targets.push({ id: fallbackId, name: fallbackId, online: true, paired: true });
+        }
+
+        const summaries: string[] = [];
+        const errors: Error[] = [];
+
+        await Promise.all(
+            targets.map(async target => {
+                try {
+                    const singleSummary = await this.runForDevice(target.id, 'sync', async resolvedDeviceId => {
+                        const res = await this.runNlk<Record<string, unknown>>(['sync', '--reload', reloadMode], {
+                            cwd: workspacePath,
+                            timeoutMs: 120_000,
+                            includeDeviceSelector: false,
+                            deviceIdOverride: resolvedDeviceId,
+                        });
+                        if (!res.envelope?.ok) {
+                            throw new Error(
+                                res.envelope?.error?.message || res.stderr.trim() || 'Failed to sync mods to Android'
+                            );
+                        }
+                        const summary = summarizeSyncResult(res.envelope.data, this.isZh);
+                        this.appendNoticeToLog(summary, 'system', resolvedDeviceId, '[HotReload]');
+                        if (res.exitCode === 6) {
+                            this.appendNoticeToLog(
+                                this.isZh
+                                    ? '部分 Python 模块热重载出现异常，请检查上方报错堆栈'
+                                    : 'Some Python modules failed during hot-reload',
+                                'error',
+                                resolvedDeviceId,
+                                '[HotReload]'
+                            );
+                        }
+                        return targets.length > 1 ? `${target.name}: ${summary}` : summary;
+                    });
+                    summaries.push(singleSummary);
+                } catch (err) {
+                    errors.push(err instanceof Error ? err : new Error(String(err)));
+                }
+            })
+        );
+
+        await this.refreshStatus(false);
+        await this.pollActiveDeviceLogs();
+
+        if (summaries.length === 0 && errors.length > 0) {
+            throw errors[0];
+        }
+        const combinedSummary = summaries.join(' | ');
+        this.lastSyncSummary = combinedSummary;
+        this.emitState();
+        return combinedSummary;
     }
 
     public async reloadGame(kind: 'python' | 'addons' | 'world', deviceIdOverride?: string): Promise<void> {
-        await this.runExclusive(`reload-${kind}`, async () => {
-            this.lastError = undefined;
-            const res = await this.runNlk<Record<string, unknown>>(['reload', kind], {
-                timeoutMs: 100_000,
-                includeDeviceSelector: !deviceIdOverride,
-                deviceIdOverride,
-            });
-            if (!res.envelope?.ok) {
-                throw new Error(res.envelope?.error?.message || res.stderr.trim() || `Failed to reload ${kind}`);
-            }
-            await this.refreshStatus(false);
-            const isWorld = kind === 'world';
-            const reloadText = this.isZh
-                ? (kind === 'world' ? '已重新进入存档' : kind === 'addons' ? '已重载附加包' : '已重载脚本')
-                : `Reload (${kind}) finished`;
-            this.appendNoticeToLog(
-                reloadText,
-                'system',
-                deviceIdOverride,
-                isWorld ? '[MCDK] [Game]' : '[HotReload]'
-            );
-            await this.pollActiveDeviceLogs();
-        });
+        this.lastError = undefined;
+        const targets = deviceIdOverride
+            ? pickSyncTargetDevices(this.devices, this.selectedDeviceId, deviceIdOverride)
+            : this.devices.filter(d => d.online && isNlkGamePhaseLive(d.game?.phase));
+
+        const effectiveIds = targets.length > 0
+            ? targets.map(d => d.id)
+            : [this.resolveEffectiveDeviceId(deviceIdOverride)].filter((id): id is string => Boolean(id));
+
+        const errors: Error[] = [];
+        await Promise.all(
+            effectiveIds.map(async devId => {
+                try {
+                    await this.runForDevice(devId, `reload-${kind}`, async resolvedDeviceId => {
+                        const res = await this.runNlk<Record<string, unknown>>(['reload', kind], {
+                            timeoutMs: 100_000,
+                            includeDeviceSelector: false,
+                            deviceIdOverride: resolvedDeviceId,
+                        });
+                        if (!res.envelope?.ok) {
+                            throw new Error(
+                                res.envelope?.error?.message || res.stderr.trim() || `Failed to reload ${kind}`
+                            );
+                        }
+                        const isWorld = kind === 'world';
+                        const reloadText = this.isZh
+                            ? (kind === 'world' ? '已重新进入存档' : kind === 'addons' ? '已重载附加包' : '已重载脚本')
+                            : `Reload (${kind}) finished`;
+                        this.appendNoticeToLog(
+                            reloadText,
+                            'system',
+                            resolvedDeviceId,
+                            isWorld ? '[MCDK] [Game]' : '[HotReload]'
+                        );
+                    });
+                } catch (err) {
+                    errors.push(err instanceof Error ? err : new Error(String(err)));
+                }
+            })
+        );
+
+        await this.refreshStatus(false);
+        await this.pollActiveDeviceLogs();
+        if (errors.length === effectiveIds.length && errors.length > 0) {
+            throw errors[0];
+        }
     }
 
     public async captureScreen(maxEdge = 1280, deviceIdOverride?: string): Promise<NetherLinkSimulatorFrame> {
@@ -1008,9 +1458,8 @@ export class NetherLinkManager implements vscode.Disposable {
     }
 
     private async cancelInputImmediate(targetId: string): Promise<void> {
-        const client = new DaemonControlClient();
         try {
-            await client.call(
+            await this.cancelControl.call(
                 'device.call',
                 {
                     device: targetId,
@@ -1022,8 +1471,6 @@ export class NetherLinkManager implements vscode.Disposable {
             );
         } catch {
             // 忽略取消瞬时错误
-        } finally {
-            client.dispose();
         }
     }
 
@@ -1233,7 +1680,93 @@ export class NetherLinkManager implements vscode.Disposable {
         return target.fsPath;
     }
 
-    public async installApkViaAdb(): Promise<string> {
+    /**
+     * 更新指定设备（或任意已连接设备）上的旧版连接器 APK；若该设备未通过 USB/ADB 连接则引导导出新版 APK 文件。
+     */
+    public async updateOrExportConnectorForDevice(deviceId?: string): Promise<void> {
+        const apkPath = this.resolveApkPath();
+        if (!fs.existsSync(apkPath)) {
+            throw new Error(this.isZh ? `未找到内置 APK: ${apkPath}` : `Bundled APK not found: ${apkPath}`);
+        }
+        const adbPath = this.findAdbExecutable();
+        if (adbPath) {
+            const onlineSerials = await this.listOnlineAdbSerials().catch(() => [] as string[]);
+            let targetSerial: string | undefined;
+            if (deviceId) {
+                const mappedSerial = this.deviceAdbSerials[deviceId];
+                if (mappedSerial && onlineSerials.includes(mappedSerial)) {
+                    targetSerial = mappedSerial;
+                } else if (this.isManagedBuiltinEmulatorDevice(deviceId) && this.builtinEmulator && onlineSerials.includes(this.builtinEmulator.serial)) {
+                    targetSerial = this.builtinEmulator.serial;
+                } else {
+                    const targetDev = this.devices.find(d => d.id === deviceId);
+                    const rawName = (this.rawDeviceNamesById.get(deviceId) || targetDev?.name || '').trim().toLowerCase();
+                    if (rawName) {
+                        const occupiedSerials = new Set(
+                            Object.entries(this.deviceAdbSerials)
+                                .filter(([id, s]) => id !== deviceId && onlineSerials.includes(s))
+                                .map(([, s]) => s)
+                        );
+                        for (const serial of onlineSerials) {
+                            if (occupiedSerials.has(serial)) {
+                                continue;
+                            }
+                            const model = (await this.queryAdbDeviceModelName(adbPath, serial)).trim().toLowerCase();
+                            if (model && model === rawName) {
+                                targetSerial = serial;
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else if (onlineSerials.length > 0) {
+                targetSerial = onlineSerials[0];
+            }
+            if (targetSerial) {
+                await this.installApkViaAdb(targetSerial);
+                vscode.window.showInformationMessage(
+                    this.isZh
+                        ? `已通过 USB/ADB 将连接器更新至新版 ${APK_FILENAME}`
+                        : `Updated mobile connector via ADB to ${APK_FILENAME}`
+                );
+                return;
+            }
+        }
+        const exported = await this.exportApk();
+        if (exported) {
+            vscode.window.showInformationMessage(
+                this.isZh
+                    ? `已导出新版连接器 ${APK_FILENAME}，请发送到手机安装（安装后建议卸载旧版 NetherLink MCDK）。`
+                    : `Exported ${APK_FILENAME}. Install it on your phone to upgrade.`
+            );
+        }
+    }
+
+    private async wakeConnectorWithoutInterruptingGame(adbPath: string, serial: string): Promise<void> {
+        const mcPidOut = await this.execBinary(
+            adbPath,
+            ['-s', serial, 'shell', 'pidof', 'com.netease.mctest'],
+            4000
+        ).catch(() => null);
+        const mcRunning = Boolean(mcPidOut && mcPidOut.exitCode === 0 && mcPidOut.stdout.trim());
+        const args = mcRunning
+            ? [
+                  '-s',
+                  serial,
+                  'shell',
+                  'am',
+                  'start',
+                  '-n',
+                  NETHERLINK_LAUNCHER_COMPONENT,
+                  '--ez',
+                  'background_finish',
+                  'true',
+              ]
+            : ['-s', serial, 'shell', 'am', 'start', '-n', NETHERLINK_LAUNCHER_COMPONENT];
+        await this.execBinary(adbPath, args, 8000).catch(() => undefined);
+    }
+
+    public async installApkViaAdb(targetSerialOverride?: string): Promise<string> {
         const { msg, installedSerials } = await this.runExclusive('install-apk', async () => {
             const apkPath = this.resolveApkPath();
             if (!fs.existsSync(apkPath)) {
@@ -1248,7 +1781,7 @@ export class NetherLinkManager implements vscode.Disposable {
                 );
             }
             const devicesOut = await this.execBinary(adbPath, ['devices'], 15_000);
-            const onlineSerials = devicesOut.stdout
+            const allOnlineSerials = devicesOut.stdout
                 .split(/\r?\n/)
                 .map(l => l.trim())
                 .filter(l => l && !l.startsWith('List of devices') && !l.startsWith('*'))
@@ -1256,11 +1789,15 @@ export class NetherLinkManager implements vscode.Disposable {
                 .filter(parts => parts.length >= 2 && parts[1] === 'device')
                 .map(parts => parts[0]);
 
+            const onlineSerials = targetSerialOverride
+                ? allOnlineSerials.filter(s => s === targetSerialOverride)
+                : allOnlineSerials;
+
             if (onlineSerials.length === 0) {
                 throw new Error(
                     this.isZh
-                        ? '未检测到已连接 USB 调试的安卓手机或运行中的安卓模拟器 (adb devices 为空)'
-                        : 'No authorized Android phone or running emulator found via adb devices'
+                        ? '未检测到已连接 USB 调试的目标安卓设备或运行中的安卓模拟器'
+                        : 'Target Android device or running emulator was not found via adb devices'
                 );
             }
 
@@ -1286,10 +1823,18 @@ export class NetherLinkManager implements vscode.Disposable {
                         if (retryRes.exitCode !== 0) {
                             throw new Error(`adb reinstall (${serial}) failed: ${retryRes.stderr || retryRes.stdout}`);
                         }
-                        continue;
+                    } else {
+                        throw new Error(`adb install (${serial}) failed: ${combinedErr}`);
                     }
-                    throw new Error(`adb install (${serial}) failed: ${combinedErr}`);
                 }
+                // 自动清理同端口 (47120) 旧版 v0.2.x 定制包 dev.netherlink.mcdk，防止新旧两个 agent 抢占同一台守护进程（不影响官方原版 dev.netherlink）
+                await this.execBinary(
+                    adbPath,
+                    ['-s', serial, 'uninstall', LEGACY_MCDK_ANDROID_PACKAGE],
+                    15_000
+                ).catch(() => undefined);
+                // 唤醒新版连接器重新握手连入（若 MC 测试版正在运行则后台静默完成，不打断前台游戏）
+                await this.wakeConnectorWithoutInterruptingGame(adbPath, serial);
             }
             const summary = this.isZh
                 ? `已将 ${APK_FILENAME} 安装到设备: ${onlineSerials.join(', ')}`
@@ -1301,6 +1846,8 @@ export class NetherLinkManager implements vscode.Disposable {
         for (const serial of installedSerials) {
             this.autoPairCooldownBySerial.delete(serial);
         }
+        await new Promise(resolve => setTimeout(resolve, 1200));
+        await this.refreshStatus(false);
         await this.reconcileInstalledAdbConnectors(true);
         return msg;
     }
@@ -1348,6 +1895,7 @@ export class NetherLinkManager implements vscode.Disposable {
         }
         this.streamServer.dispose();
         this.daemonControl.dispose();
+        this.cancelControl.dispose();
         this.saveWatcherDisposable.dispose();
         this.configWatcherDisposable.dispose();
         this.manualCaptureEmitter.dispose();
@@ -1374,23 +1922,75 @@ export class NetherLinkManager implements vscode.Disposable {
             const emuDisplayName = `Android ${androidVer}`;
             this.rawDeviceNamesById.clear();
             this.devices = (data.devices as NlkDeviceSummary[]).map(dev => {
-                this.rawDeviceNamesById.set(dev.id, dev.name || '');
-                return /\bsdk_gphone/i.test(dev.name || '')
-                    ? { ...dev, name: emuDisplayName }
-                    : dev;
+                const rawName = dev.name || '';
+                this.rawDeviceNamesById.set(dev.id, rawName);
+                const mappedSerial = this.deviceAdbSerials[dev.id] || '';
+                const isRemotePc = isRemoteWindowsPcDevice(dev);
+                const isBuiltinSdk = !isRemotePc && /\bsdk_gphone/i.test(rawName);
+                const isEmulator =
+                    !isRemotePc &&
+                    (isBuiltinSdk ||
+                        /\b(?:emulator|generic_x86|android sdk built for|vbox86p)\b/i.test(rawName) ||
+                        /^(?:emulator-\d+|127\.0\.0\.1:\d+|localhost:\d+)$/i.test(mappedSerial));
+                const agentOutdated = Boolean(!isRemotePc && dev.online && isConnectorAgentOutdated(dev.agent_version));
+                const route = dev.online
+                    ? classifyNlkDeviceRoute(dev.route, dev.remote, isEmulator)
+                    : dev.route;
+                return {
+                    ...dev,
+                    route,
+                    name: isBuiltinSdk ? emuDisplayName : rawName,
+                    isRemotePc,
+                    isEmulator,
+                    agentOutdated,
+                };
             });
+            for (const dev of this.devices) {
+                if (dev.online && dev.agentOutdated && !this.notifiedOutdatedDeviceIds.has(dev.id)) {
+                    this.notifiedOutdatedDeviceIds.add(dev.id);
+                    const verTag = dev.agent_version ? `v${dev.agent_version.replace(/^v/i, '')}` : '旧版';
+                    const actionLabel = this.isZh ? '立即更新 / 导出 APK' : 'Update / Export APK';
+                    void vscode.window
+                        .showWarningMessage(
+                            this.isZh
+                                ? `[MCDevBench] 检测到设备“${dev.name}”正在运行旧版连接器 (${verTag})，请更新至新版 MCDevBench v${BUNDLED_NETHERLINK_MIN_AGENT_VERSION} 连接器。`
+                                : `[MCDevBench] Device "${dev.name}" is running an older connector (${verTag}). Please update to MCDevBench v${BUNDLED_NETHERLINK_MIN_AGENT_VERSION}.`,
+                            actionLabel
+                        )
+                        .then(picked => {
+                            if (picked === actionLabel) {
+                                void this.updateOrExportConnectorForDevice(dev.id).catch(err => {
+                                    vscode.window.showErrorMessage(err instanceof Error ? err.message : String(err));
+                                });
+                            }
+                        });
+                }
+            }
         }
         const hub = data.hub as Record<string, unknown> | undefined;
         const pairing = hub?.pairing as Record<string, unknown> | undefined;
-        if (pairing && pairing.open === false && this.pairingOffer) {
-            this.stopUsbPairWatcher();
-            this.pairingOffer = null;
-            this.usbPairingActive = false;
-        }
-        if (this.pairingOffer && this.devices.some(d => d.online)) {
-            this.stopUsbPairWatcher();
-            this.pairingOffer = null;
-            this.usbPairingActive = false;
+        if (this.pairingOffer) {
+            const daemonPairingOpen = typeof pairing?.open === 'boolean' ? pairing.open : undefined;
+            const completion = resolvePairingCompletion({
+                daemonPairingOpen,
+                devices: this.devices,
+                baselineOnlineIds: this.pairingBaselineOnlineIds,
+            });
+            if (completion.newlyOnlineDevice) {
+                this.selectedDeviceId = completion.newlyOnlineDevice.id;
+                void this.context.workspaceState.update(
+                    SELECTED_DEVICE_KEY,
+                    completion.newlyOnlineDevice.id
+                );
+            }
+            if (completion.shouldDismiss) {
+                this.stopUsbPairWatcher();
+                this.pairingOffer = null;
+                this.pairingBaselineOnlineIds.clear();
+                this.usbPairingActive = false;
+            } else {
+                this.pairingOffer = this.enrichPairingOffer(this.pairingOffer, true);
+            }
         }
     }
 
@@ -1418,7 +2018,11 @@ export class NetherLinkManager implements vscode.Disposable {
                     this.usbPairedDeviceIds.add(dev.id);
                     changed = true;
                 }
-            } else if (dev.online && dev.route === 'lan' && !this.usbPairingActive) {
+            } else if (
+                dev.online &&
+                (dev.route === 'lan' || dev.route === 'remote') &&
+                !this.usbPairingActive
+            ) {
                 // 设备已改走局域网连接且未在进行 USB 配对：释放 USB 绑定标记以便自动关闭闲置隧道
                 if (this.usbPairedDeviceIds.delete(dev.id)) {
                     changed = true;
@@ -1443,8 +2047,7 @@ export class NetherLinkManager implements vscode.Disposable {
         if (this.activePollSources.size === 0) {
             return false;
         }
-        const target = pickTargetDevice(this.devices, this.selectedDeviceId);
-        return Boolean(target && (target.route === 'usb' || this.usbPairedDeviceIds.has(target.id)));
+        return this.devices.some(d => d.route === 'usb' || this.usbPairedDeviceIds.has(d.id));
     }
 
     private async reconcileUsbAutoTunnel(): Promise<void> {
@@ -1519,6 +2122,7 @@ export class NetherLinkManager implements vscode.Disposable {
         }
         const modBaseName = vscode.workspace.workspaceFolders?.[0]?.name || 'Minecraft';
         const seenLiveIds = new Set<string>();
+        const emuWindowShown = this.builtinEmulator?.getSnapshot().windowVisible === true;
         for (const device of this.devices) {
             const sessionId = `netherlink-${device.id}`;
             if (device.online && isNlkGamePhaseLive(device.game?.phase)) {
@@ -1529,6 +2133,8 @@ export class NetherLinkManager implements vscode.Disposable {
                     assignedLabel = this.processManager.allocateIndexedLabel(modBaseName);
                     this.sessionLabelsByDevice.set(device.id, assignedLabel);
                 }
+                const isManagedEmu = this.isManagedBuiltinEmulatorDevice(device.id);
+                const dockedByDefault = isManagedEmu ? !emuWindowShown : true;
                 this.processManager.ensureExternalSession(
                     sessionId,
                     assignedLabel,
@@ -1536,6 +2142,10 @@ export class NetherLinkManager implements vscode.Disposable {
                         void this.stopGame(device.id).catch(err => {
                             vscode.window.showErrorMessage(String(err instanceof Error ? err.message : err));
                         });
+                    },
+                    {
+                        platform: device.isRemotePc ? 'remote_pc' : device.isEmulator ? 'emulator' : 'phone',
+                        dockedByDefault,
                     }
                 );
             } else if (this.activeExternalSessions.has(sessionId)) {
@@ -1603,26 +2213,58 @@ export class NetherLinkManager implements vscode.Disposable {
         this.logPollInFlight = true;
         try {
             const logFilter = getGlobalSettings().logFilter;
-            for (const device of liveDevices) {
-                const cursor = this.logCursors.get(device.id);
-                const args = ['logs', '-d', device.id, '--mode', 'inline', '--limit', cursor !== undefined ? '300' : '150'];
-                if (cursor !== undefined) {
-                    args.push('--since', String(cursor));
-                }
-                const res = await this.runNlk<NlkLogsPayload>(args, { timeoutMs: 8000 });
-                if (!res.envelope?.ok || !res.envelope.data) {
-                    continue;
-                }
-                const payload = res.envelope.data;
-                if (typeof payload.next === 'number') {
-                    this.logCursors.set(device.id, payload.next);
-                }
-                if (Array.isArray(payload.lines) && payload.lines.length > 0) {
-                    const converted = payload.lines.map((item, idx) => convertNlkLogRecord(item, idx + 1));
-                    const annotated = annotateBatchWithLogFilter(converted, logFilter);
-                    this.processManager.appendExternalParsedLogs(`netherlink-${device.id}`, annotated);
-                }
-            }
+            const pm = this.processManager;
+            await Promise.all(
+                liveDevices.map(async device => {
+                    const cursor = this.logCursors.get(device.id);
+                    const buildArgs = (sinceCursor?: number) => {
+                        const a = [
+                            'logs',
+                            '-d',
+                            device.id,
+                            '--mode',
+                            'inline',
+                            '--limit',
+                            sinceCursor !== undefined ? '300' : '150',
+                        ];
+                        if (sinceCursor !== undefined) {
+                            a.push('--since', String(sinceCursor));
+                        }
+                        return a;
+                    };
+
+                    let res = await this.runNlk<NlkLogsPayload>(buildArgs(cursor), { timeoutMs: 8000 }).catch(
+                        () => null
+                    );
+                    if (!res?.envelope?.ok || !res.envelope.data) {
+                        return;
+                    }
+                    let payload = res.envelope.data;
+                    // 若手机端 :agent 重启过导致日志序号从 1 重新开始，重置游标并重拉一次首屏日志，杜绝游标悬空失聪
+                    if (
+                        cursor !== undefined &&
+                        cursor > 0 &&
+                        typeof payload.next === 'number' &&
+                        payload.next < cursor
+                    ) {
+                        this.logCursors.delete(device.id);
+                        const retry = await this.runNlk<NlkLogsPayload>(buildArgs(undefined), { timeoutMs: 8000 }).catch(
+                            () => null
+                        );
+                        if (retry?.envelope?.ok && retry.envelope.data) {
+                            payload = retry.envelope.data;
+                        }
+                    }
+                    if (typeof payload.next === 'number') {
+                        this.logCursors.set(device.id, payload.next);
+                    }
+                    if (Array.isArray(payload.lines) && payload.lines.length > 0) {
+                        const converted = payload.lines.map((item, idx) => convertNlkLogRecord(item, idx + 1));
+                        const annotated = annotateBatchWithLogFilter(converted, logFilter);
+                        pm.appendExternalParsedLogs(`netherlink-${device.id}`, annotated);
+                    }
+                })
+            );
         } finally {
             this.logPollInFlight = false;
         }
@@ -1640,8 +2282,7 @@ export class NetherLinkManager implements vscode.Disposable {
         if (rel.startsWith('..') || path.isAbsolute(rel) || rel.startsWith('.mcdev') || rel.startsWith('.git')) {
             return;
         }
-        const target = pickTargetDevice(this.devices, this.selectedDeviceId);
-        if (!target || !target.online) {
+        if (!this.devices.some(d => d.online)) {
             return;
         }
 
@@ -1650,7 +2291,7 @@ export class NetherLinkManager implements vscode.Disposable {
         }
         this.saveSyncDebounceTimer = setTimeout(() => {
             this.saveSyncDebounceTimer = undefined;
-            if (this.busyAction) {
+            if (!this.devices.some(d => d.online)) {
                 return;
             }
             void this.syncMods('auto').catch(err => {
@@ -1661,8 +2302,250 @@ export class NetherLinkManager implements vscode.Disposable {
         }, 500);
     }
 
+    private resolvePcAgentHomeDir(): string {
+        const custom = (process.env.NLK_PC_AGENT_HOME || '').trim();
+        if (custom) {
+            return custom;
+        }
+        if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
+            return path.join(process.env.LOCALAPPDATA, 'MCDevBench', 'RemotePcAgent');
+        }
+        return path.join(os.tmpdir(), 'MCDevBench-RemotePcAgent');
+    }
+
+    private readLocalPcAgentFiles(): {
+        hasDaemonJson: boolean;
+        configured: boolean;
+        offlineStatus: RemotePcAgentStatus | null;
+    } {
+        const home = this.resolvePcAgentHomeDir();
+        const daemonJsonPath = path.join(home, 'daemon.json');
+        const configJsonPath = path.join(home, 'config.json');
+        const hasDaemonJson = fs.existsSync(daemonJsonPath);
+        if (!fs.existsSync(configJsonPath)) {
+            return { hasDaemonJson, configured: false, offlineStatus: null };
+        }
+        try {
+            const cfg = JSON.parse(fs.readFileSync(configJsonPath, 'utf8')) as Record<string, unknown>;
+            const eps = Array.isArray(cfg.endpoints)
+                ? cfg.endpoints.filter((item): item is string => typeof item === 'string')
+                : [];
+            const token = typeof cfg.token === 'string' ? cfg.token.trim() : '';
+            const configured = eps.length > 0 && token.length > 0;
+            const pairedPc =
+                cfg.paired_pc && typeof cfg.paired_pc === 'object'
+                    ? (cfg.paired_pc as Record<string, unknown>)
+                    : null;
+            return {
+                hasDaemonJson,
+                configured,
+                offlineStatus: {
+                    running: false,
+                    configured,
+                    deviceId: typeof cfg.device_id === 'string' ? cfg.device_id : '',
+                    deviceName: typeof cfg.device_name === 'string' ? cfg.device_name : '',
+                    linkState: 'stopped',
+                    endpoint: eps[0] ?? null,
+                    pairedPcName: pairedPc && typeof pairedPc.name === 'string' ? pairedPc.name : null,
+                    rttMs: null,
+                    gamePhase: 'none',
+                    worldName: null,
+                    lastError: null,
+                },
+            };
+        } catch {
+            return { hasDaemonJson, configured: false, offlineStatus: null };
+        }
+    }
+
+    private ensurePersistentPcAgentIfNeeded(): void {
+        if (
+            this.remotePcAgentStatus?.running ||
+            (this.persistentPcAgentProcess &&
+                !this.persistentPcAgentProcess.killed &&
+                this.persistentPcAgentProcess.exitCode === null)
+        ) {
+            return;
+        }
+        const nlkPath = this.resolveNlkPath();
+        if (!fs.existsSync(nlkPath)) {
+            return;
+        }
+        try {
+            const child = cp.spawn(nlkPath, ['pc-agent', 'run'], {
+                detached: true,
+                windowsHide: true,
+                stdio: 'ignore',
+                env: this.buildNlkEnv(),
+            });
+            child.once('exit', () => {
+                if (this.persistentPcAgentProcess === child) {
+                    this.persistentPcAgentProcess = undefined;
+                }
+            });
+            child.once('error', () => {
+                if (this.persistentPcAgentProcess === child) {
+                    this.persistentPcAgentProcess = undefined;
+                }
+            });
+            child.unref();
+            this.persistentPcAgentProcess = child;
+        } catch {
+            // 后续由 nlk pc-agent CLI 子命令兜底拉起
+        }
+    }
+
+    public async refreshRemotePcAgentStatus(autoStartIfConfigured = false): Promise<RemotePcAgentStatus | null> {
+        const localState = this.readLocalPcAgentFiles();
+        if (!localState.hasDaemonJson && !localState.configured) {
+            this.remotePcAgentStatus = localState.offlineStatus;
+            return this.remotePcAgentStatus;
+        }
+        if (autoStartIfConfigured && localState.configured && !localState.hasDaemonJson) {
+            this.ensurePersistentPcAgentIfNeeded();
+            await new Promise(resolve => setTimeout(resolve, 250));
+        }
+        const res = await this.runNlk<Record<string, unknown>>(['pc-agent', 'status'], { timeoutMs: 5000 }).catch(
+            () => null
+        );
+        if (res?.envelope?.ok && res.envelope.data) {
+            this.remotePcAgentStatus = this.normalizeIncomingRemotePcStatus(
+                parseRemotePcAgentStatus(res.envelope.data)
+            );
+            if (autoStartIfConfigured && this.remotePcAgentStatus?.configured && !this.remotePcAgentStatus.running) {
+                this.ensurePersistentPcAgentIfNeeded();
+                await new Promise(resolve => setTimeout(resolve, 350));
+                const retry = await this.runNlk<Record<string, unknown>>(['pc-agent', 'status'], {
+                    timeoutMs: 5000,
+                }).catch(() => null);
+                if (retry?.envelope?.ok && retry.envelope.data) {
+                    this.remotePcAgentStatus = this.normalizeIncomingRemotePcStatus(
+                        parseRemotePcAgentStatus(retry.envelope.data)
+                    );
+                }
+            }
+        } else {
+            this.remotePcAgentStatus = localState.offlineStatus;
+        }
+        return this.remotePcAgentStatus;
+    }
+
+    /**
+     * 将当前 Windows PC 作为远程测试设备配对并接入另一台主开发机的 MCDevBench。
+     */
+    public async pairAsRemotePc(
+        hostOrUri: string,
+        code?: string,
+        deviceName?: string
+    ): Promise<RemotePcAgentStatus | null> {
+        const trimmedHost = (hostOrUri || '').trim();
+        const trimmedCode = (code || '').trim();
+        const trimmedName = (deviceName || '').trim();
+        if (!trimmedHost) {
+            throw new Error(
+                this.isZh
+                    ? '请填写主开发机地址（例如 100.64.x.x:47120）或粘贴远程配对链接'
+                    : 'Enter the master PC address (e.g. 100.64.x.x:47120) or paste the pairing link'
+            );
+        }
+        if (trimmedName && trimmedName !== this.getEffectiveLocalDeviceName()) {
+            await this.setLocalDeviceName(trimmedName);
+        }
+        const effectiveDeviceName = this.getEffectiveLocalDeviceName();
+        return this.runExclusive('pair-remote-pc', async () => {
+            this.lastError = undefined;
+            this.dismissedRemotePcRawError = null;
+            this.ensurePersistentPcAgentIfNeeded();
+            await new Promise(resolve => setTimeout(resolve, 200));
+
+            const args = ['pc-agent', 'pair', '--host', trimmedHost, '--timeout', '20'];
+            if (trimmedCode) {
+                args.push('--code', trimmedCode);
+            }
+            if (effectiveDeviceName) {
+                args.push('--name', effectiveDeviceName);
+            }
+            const res = await this.runNlk<Record<string, unknown>>(args, { timeoutMs: 28_000 });
+            if (!res.envelope?.ok) {
+                if (res.envelope?.data) {
+                    this.remotePcAgentStatus = this.normalizeIncomingRemotePcStatus(
+                        parseRemotePcAgentStatus(res.envelope.data)
+                    );
+                }
+                const rawErrMsg =
+                    res.envelope?.error?.message ||
+                    res.stderr.trim() ||
+                    (this.isZh ? '连接主开发机配对失败' : 'Failed to pair with master PC');
+                const errMsg = localizeRemotePcLinkError(rawErrMsg, this.isZh) || rawErrMsg;
+                const hint = res.envelope?.error?.hint ? ` (${res.envelope.error.hint})` : '';
+                throw new Error(`${errMsg}${hint}`);
+            }
+            this.remotePcAgentStatus = this.normalizeIncomingRemotePcStatus(
+                parseRemotePcAgentStatus(res.envelope.data)
+            );
+            return this.remotePcAgentStatus;
+        });
+    }
+
+    /**
+     * 立即触发本机远程 PC 受控端重连主开发机。
+     */
+    public async reconnectRemotePc(): Promise<void> {
+        await this.runExclusive('reconnect-remote-pc', async () => {
+            this.lastError = undefined;
+            this.dismissedRemotePcRawError = null;
+            this.ensurePersistentPcAgentIfNeeded();
+            await new Promise(resolve => setTimeout(resolve, 200));
+            const res = await this.runNlk<Record<string, unknown>>(['pc-agent', 'reconnect'], { timeoutMs: 10_000 });
+            if (!res.envelope?.ok) {
+                throw new Error(
+                    res.envelope?.error?.message ||
+                        res.stderr.trim() ||
+                        (this.isZh ? '重连主开发机失败' : 'Failed to reconnect to master PC')
+                );
+            }
+            this.remotePcAgentStatus = this.normalizeIncomingRemotePcStatus(
+                parseRemotePcAgentStatus(res.envelope.data)
+            );
+        });
+    }
+
+    /**
+     * 断开并解除本机作为远程 PC 节点与主开发机的绑定。
+     */
+    public async disconnectRemotePc(): Promise<void> {
+        await this.runExclusive('disconnect-remote-pc', async () => {
+            this.lastError = undefined;
+            const res = await this.runNlk<Record<string, unknown>>(['pc-agent', 'disconnect'], { timeoutMs: 15_000 });
+            if (this.persistentPcAgentProcess && !this.persistentPcAgentProcess.killed) {
+                try {
+                    this.persistentPcAgentProcess.kill();
+                } catch {
+                    // ignore
+                }
+            }
+            this.persistentPcAgentProcess = undefined;
+            if (!res.envelope?.ok) {
+                throw new Error(
+                    res.envelope?.error?.message ||
+                        res.stderr.trim() ||
+                        (this.isZh ? '断开远程 PC 接入失败' : 'Failed to disconnect remote PC agent')
+                );
+            }
+            this.remotePcAgentStatus = this.normalizeIncomingRemotePcStatus(
+                parseRemotePcAgentStatus(res.envelope.data)
+            );
+            this.dismissedRemotePcRawError = null;
+        });
+    }
+
     private ensurePersistentDaemonIfNeeded(): void {
-        if (this.daemonRunning || (this.persistentDaemonProcess && !this.persistentDaemonProcess.killed)) {
+        if (
+            this.daemonRunning ||
+            (this.persistentDaemonProcess &&
+                !this.persistentDaemonProcess.killed &&
+                this.persistentDaemonProcess.exitCode === null)
+        ) {
             return;
         }
         const nlkPath = this.resolveNlkPath();
@@ -1676,10 +2559,116 @@ export class NetherLinkManager implements vscode.Disposable {
                 stdio: 'ignore',
                 env: this.buildNlkEnv(),
             });
+            child.once('exit', () => {
+                if (this.persistentDaemonProcess === child) {
+                    this.persistentDaemonProcess = undefined;
+                }
+            });
+            child.once('error', () => {
+                if (this.persistentDaemonProcess === child) {
+                    this.persistentDaemonProcess = undefined;
+                }
+            });
             child.unref();
             this.persistentDaemonProcess = child;
         } catch {
             // 由后续 nlk 命令本身处理
+        }
+    }
+
+    /**
+     * 检查并关闭旧版状态目录（%LOCALAPPDATA%\MCDK\NetherLink 或 %LOCALAPPDATA%\NetherLink）中遗留占着 47120 端口的旧 daemon。
+     */
+    private async evictLegacyNlkHomeDaemons(nlkPath: string): Promise<void> {
+        if (process.platform !== 'win32') {
+            return;
+        }
+        const localAppData = (process.env.LOCALAPPDATA || '').trim();
+        if (!localAppData) {
+            return;
+        }
+        const modernHome = path.resolve(resolveNlkHomeDir());
+        const legacyHomes = [
+            path.join(localAppData, 'MCDK', 'NetherLink'),
+            path.join(localAppData, 'NetherLink'),
+        ];
+        for (const legacyDir of legacyHomes) {
+            if (path.resolve(legacyDir).toLowerCase() === modernHome.toLowerCase()) {
+                continue;
+            }
+            const daemonJson = path.join(legacyDir, 'daemon.json');
+            if (!fs.existsSync(daemonJson)) {
+                continue;
+            }
+            let legacyPid = 0;
+            try {
+                const parsed = JSON.parse(fs.readFileSync(daemonJson, 'utf8')) as Record<string, unknown>;
+                if (typeof parsed.pid === 'number' && parsed.pid > 0) {
+                    legacyPid = parsed.pid;
+                }
+            } catch {
+                // ignore malformed json
+            }
+            if (fs.existsSync(nlkPath)) {
+                await new Promise<void>(resolve => {
+                    const child = cp.spawn(nlkPath, ['daemon', 'stop', '--json'], {
+                        windowsHide: true,
+                        stdio: 'ignore',
+                        env: { ...this.buildNlkEnv(), NLK_HOME: legacyDir },
+                    });
+                    const timer = setTimeout(() => {
+                        child.kill();
+                        resolve();
+                    }, 2500);
+                    child.once('close', () => {
+                        clearTimeout(timer);
+                        resolve();
+                    });
+                    child.once('error', () => {
+                        clearTimeout(timer);
+                        resolve();
+                    });
+                });
+            }
+            if (legacyPid > 0) {
+                try {
+                    process.kill(legacyPid);
+                } catch {
+                    // already exited
+                }
+            }
+            await fs.promises.unlink(daemonJson).catch(() => undefined);
+        }
+    }
+
+    /**
+     * 当当前 NLK_HOME 守护进程启动报 daemon_unavailable（47120 端口被旧版孤儿 nlk.exe 占用）时，强制清理所有残留 nlk.exe 进程后重建。
+     */
+    private async forceEvictOrphanNlkProcesses(nlkPath: string): Promise<void> {
+        await this.runNlk(['daemon', 'stop'], { timeoutMs: 3000 }).catch(() => undefined);
+        await this.evictLegacyNlkHomeDaemons(nlkPath);
+        this.daemonRunning = false;
+        this.daemonStartedAtMs = 0;
+        this.persistentDaemonProcess = undefined;
+        if (process.platform === 'win32') {
+            await new Promise<void>(resolve => {
+                const killer = cp.spawn('taskkill.exe', ['/F', '/IM', 'nlk.exe'], {
+                    windowsHide: true,
+                    stdio: 'ignore',
+                });
+                const timer = setTimeout(() => {
+                    killer.kill();
+                    resolve();
+                }, 3000);
+                killer.once('close', () => {
+                    clearTimeout(timer);
+                    resolve();
+                });
+                killer.once('error', () => {
+                    clearTimeout(timer);
+                    resolve();
+                });
+            });
         }
     }
 
@@ -1770,6 +2759,14 @@ export class NetherLinkManager implements vscode.Disposable {
             if (!rev || rev.exitCode !== 0) {
                 continue;
             }
+            // 若该 USB 序列号对应的设备已在列表中处于在线状态，切勿向其发送一次性配对码（避免抢占新设备的一次性配对令牌）
+            const modelName = await this.queryAdbDeviceModelName(adbPath, serial);
+            const matchedDev = this.findMatchedPairedDeviceForSerial(serial, modelName);
+            if (matchedDev?.online) {
+                await this.recordDeviceAdbSerial(matchedDev.id, serial);
+                this.usbPairSentSerials.add(serial);
+                continue;
+            }
             const sent = await this.execBinary(
                 adbPath,
                 [
@@ -1846,7 +2843,11 @@ export class NetherLinkManager implements vscode.Disposable {
         return NETHERLINK_DEFAULT_PORT;
     }
 
-    private findMatchedPairedDeviceForSerial(serial: string, adbModelName: string): NlkDeviceSummary | undefined {
+    private findMatchedPairedDeviceForSerial(
+        serial: string,
+        adbModelName: string,
+        onlineSerials?: ReadonlySet<string>
+    ): NlkDeviceSummary | undefined {
         const byMapped = this.devices.find(d => this.deviceAdbSerials[d.id] === serial);
         if (byMapped) {
             return byMapped;
@@ -1866,6 +2867,10 @@ export class NetherLinkManager implements vscode.Disposable {
         if (adbModelName) {
             const norm = adbModelName.toLowerCase();
             return this.devices.find(d => {
+                const existingSerial = this.deviceAdbSerials[d.id];
+                if (existingSerial && existingSerial !== serial && (!onlineSerials || onlineSerials.has(existingSerial))) {
+                    return false;
+                }
                 const raw = (this.rawDeviceNamesById.get(d.id) || d.name || '').trim().toLowerCase();
                 return raw === norm;
             });
@@ -1874,11 +2879,15 @@ export class NetherLinkManager implements vscode.Disposable {
     }
 
     /**
-     * 自动扫描在线 ADB 设备：凡检测到已安装连接器 (dev.netherlink.mcdk) 且尚未在设备列表中在线的设备，
+     * 自动扫描在线 ADB 设备：凡检测到已安装连接器 (dev.mcdevbench.app) 且尚未在设备列表中在线的设备，
      * 自动通过后台静默配对（免弹窗、免手动扫码）将其添加到设备列表。
      */
     public async reconcileInstalledAdbConnectors(immediate = false): Promise<void> {
         if (this.disposed || this.autoPairScanInFlight || (this.busyAction && !immediate)) {
+            return;
+        }
+        // 用户正在手动展示二维码/配对码添加设备时，暂停后台周期性静默配对扫描，避免抢占或关闭当前一次性配对口
+        if (!immediate && this.pairingOffer?.open) {
             return;
         }
         const nlkPath = this.resolveNlkPath();
@@ -1910,7 +2919,72 @@ export class NetherLinkManager implements vscode.Disposable {
 
                 if (!connectorInstalled) {
                     this.autoPairCooldownBySerial.delete(serial);
+                    // 检测设备是否只装有旧版官方 dev.netherlink 或旧版 dev.netherlink.mcdk，提示可一键安装全新独立的 MCDevBench 连接器
+                    if (!this.notifiedLegacyVanillaSerials.has(serial)) {
+                        const legacyOut = await this.execBinary(
+                            adbPath,
+                            ['-s', serial, 'shell', 'sh', '-c', 'pm path dev.netherlink || pm path dev.netherlink.mcdk'],
+                            5000
+                        ).catch(() => null);
+                        if (legacyOut && legacyOut.exitCode === 0 && legacyOut.stdout.includes('package:')) {
+                            this.notifiedLegacyVanillaSerials.add(serial);
+                            const modelLabel = (await this.queryAdbDeviceModelName(adbPath, serial)) || serial;
+                            const installLabel = this.isZh ? '一键安装 MCDevBench 连接器' : 'Install MCDevBench Connector';
+                            void vscode.window
+                                .showInformationMessage(
+                                    this.isZh
+                                        ? `[MCDevBench] 检测到 USB 设备“${modelLabel}”装有旧版 NetherLink，尚未安装全新独立的 MCDevBench 连接器（独立应用并存，不会替换原有 NetherLink）。是否立即安装？`
+                                        : `[MCDevBench] USB device "${modelLabel}" has legacy NetherLink installed. Install the standalone MCDevBench connector now (coexists without replacing NetherLink)?`,
+                                    installLabel
+                                )
+                                .then(picked => {
+                                    if (picked === installLabel) {
+                                        void this.installApkViaAdb(serial).catch(err => {
+                                            vscode.window.showErrorMessage(
+                                                err instanceof Error ? err.message : String(err)
+                                            );
+                                        });
+                                    }
+                                });
+                        }
+                    }
                     continue;
+                }
+
+                // 若 USB 设备上的 dev.mcdevbench.app 版本低于当前内置 APK，自动热升级至最新 MCDevBench 连接器
+                const bundledApk = this.resolveApkPath();
+                if (fs.existsSync(bundledApk)) {
+                    const dumpOut = await this.execBinary(
+                        adbPath,
+                        ['-s', serial, 'shell', 'dumpsys', 'package', NETHERLINK_ANDROID_PACKAGE],
+                        6000
+                    ).catch(() => null);
+                    const installedVer = dumpOut ? parseDumpsysPackageVersionCode(dumpOut.stdout) : null;
+                    if (installedVer !== null && installedVer < BUNDLED_NETHERLINK_VERSION_CODE) {
+                        const upgRes = await this.execBinary(
+                            adbPath,
+                            ['-s', serial, 'install', '-r', bundledApk],
+                            90_000
+                        ).catch(() => null);
+                        if (upgRes && upgRes.exitCode === 0) {
+                            await this.execBinary(
+                                adbPath,
+                                ['-s', serial, 'uninstall', LEGACY_MCDK_ANDROID_PACKAGE],
+                                15_000
+                            ).catch(() => undefined);
+                            await this.wakeConnectorWithoutInterruptingGame(adbPath, serial);
+                            const rawModel = (await this.queryAdbDeviceModelName(adbPath, serial)) || serial;
+                            const sysApi = this.builtinEmulator?.getSnapshot().components.systemImageApi;
+                            const androidVer =
+                                sysApi === 34 ? 14 : sysApi === 33 ? 13 : sysApi === 32 || sysApi === 31 ? 12 : sysApi === 30 ? 11 : 15;
+                            const modelLabel = /\bsdk_gphone/i.test(rawModel) ? `Android ${androidVer}` : rawModel;
+                            void vscode.window.showInformationMessage(
+                                this.isZh
+                                    ? `[MCDevBench] 已将设备“${modelLabel}”上的旧版连接器自动更新至新版 ${APK_FILENAME}`
+                                    : `[MCDevBench] Automatically upgraded connector on "${modelLabel}" to ${APK_FILENAME}`
+                            );
+                        }
+                    }
                 }
 
                 const adbModelName = await this.queryAdbDeviceModelName(adbPath, serial);
@@ -2090,6 +3164,7 @@ export class NetherLinkManager implements vscode.Disposable {
         mappedSerial?: string;
         isBuiltinEmu: boolean;
         wasOnlyPairedDevice: boolean;
+        agentVersion?: string;
     }): Promise<void> {
         const adbPath = this.findAdbExecutable();
         if (!adbPath) {
@@ -2127,11 +3202,11 @@ export class NetherLinkManager implements vscode.Disposable {
 
         if (targetSerial) {
             this.autoPairCooldownBySerial.delete(targetSerial);
-            await this.execBinary(
-                adbPath,
-                ['-s', targetSerial, 'uninstall', NETHERLINK_ANDROID_PACKAGE],
-                25_000
-            ).catch(() => undefined);
+            const isLegacyOutdated = isConnectorAgentOutdated(info.agentVersion);
+            const primaryPkg = isLegacyOutdated ? LEGACY_MCDK_ANDROID_PACKAGE : NETHERLINK_ANDROID_PACKAGE;
+            await this.execBinary(adbPath, ['-s', targetSerial, 'uninstall', primaryPkg], 25_000).catch(
+                () => undefined
+            );
         }
 
         if (
@@ -2146,7 +3221,14 @@ export class NetherLinkManager implements vscode.Disposable {
         if (deviceIdOverride) {
             return deviceIdOverride;
         }
-        return pickTargetDevice(this.devices, this.selectedDeviceId)?.id;
+        const picked = pickTargetDevice(this.devices, this.selectedDeviceId);
+        if (picked && !picked.online) {
+            const firstOnline = this.devices.find(d => d.online);
+            if (firstOnline) {
+                return firstOnline.id;
+            }
+        }
+        return picked?.id;
     }
 
     private findAdbExecutable(): string | undefined {
@@ -2195,6 +3277,36 @@ export class NetherLinkManager implements vscode.Disposable {
             throw new Error(this.isZh ? '请先打开模组工作区文件夹' : 'Open a workspace folder first');
         }
         return folder.uri.fsPath;
+    }
+
+    private async runForDevice<T>(
+        deviceId: string | undefined,
+        actionName: string,
+        task: (resolvedDeviceId: string) => Promise<T>
+    ): Promise<T> {
+        const resolvedId = this.resolveEffectiveDeviceId(deviceId);
+        if (!resolvedId) {
+            throw new Error(this.isZh ? '当前没有可用的跨端测试设备' : 'No target cross-platform device available');
+        }
+        const existingAction = this.busyByDevice.get(resolvedId);
+        if (existingAction) {
+            const devName = this.devices.find(d => d.id === resolvedId)?.name || resolvedId;
+            throw new Error(
+                this.isZh
+                    ? `设备「${devName}」正在执行任务 (${existingAction})，请稍候...`
+                    : `Device "${devName}" is currently busy (${existingAction})`
+            );
+        }
+        this.busyByDevice.set(resolvedId, actionName);
+        try {
+            return await task(resolvedId);
+        } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            this.appendNoticeToLog(msg, 'error', resolvedId);
+            throw err;
+        } finally {
+            this.busyByDevice.delete(resolvedId);
+        }
     }
 
     private async runExclusive<T>(actionName: string, task: () => Promise<T>): Promise<T> {
@@ -2247,6 +3359,7 @@ export class NetherLinkManager implements vscode.Disposable {
         const env: NodeJS.ProcessEnv = {
             ...process.env,
             NLK_JSON: '1',
+            NLK_HOME: resolveNlkHomeDir(),
         };
         if (!env.NLK_ADB) {
             const adb = this.findAdbExecutable();

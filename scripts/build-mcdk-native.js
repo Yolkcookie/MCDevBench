@@ -76,12 +76,27 @@ function main() {
     }
 
     const runTests = process.argv.includes('--test');
+    const cacheFile = path.join(BUILD_DIR, 'CMakeCache.txt');
+    if (fs.existsSync(cacheFile)) {
+        const cacheText = fs.readFileSync(cacheFile, 'utf8');
+        const expectedDir = MCDEVTOOL_DIR.replace(/\\/g, '/').toLowerCase();
+        const homeMatch = /^CMAKE_HOME_DIRECTORY:INTERNAL=(.+)$/m.exec(cacheText);
+        if (homeMatch && homeMatch[1].trim().replace(/\\/g, '/').toLowerCase() !== expectedDir) {
+            console.log('[mcdk:build] 检测到工作区目录变更，正在清理旧 CMake 缓存...');
+            fs.rmSync(BUILD_DIR, { recursive: true, force: true });
+        }
+    }
     const py3 = resolvePython3();
     const { installerDir, vcvars, cmakeDir, ninjaDir } = resolveVisualStudioEnv();
 
-    const targets = ['mcdk', 'mcdk-api', 'gpu_hook'];
+    const targets = ['mcdk', 'mcdk-api', 'gpu_hook', 'mcdk_stdio_bridge'];
     if (runTests) {
-        targets.push('session_file_test', 'lane_layout_test', 'log_filter_test');
+        targets.push(
+            'session_file_test',
+            'lane_layout_test',
+            'log_filter_test',
+            'mcp_remote_security_and_stream_test'
+        );
     }
 
     const extraPath = [installerDir, cmakeDir, ninjaDir].filter(p => fs.existsSync(p)).join(';');
@@ -97,7 +112,12 @@ function main() {
     runCmdLine(buildCmd, MCDEVTOOL_DIR);
 
     if (runTests) {
-        for (const testBin of ['session_file_test.exe', 'lane_layout_test.exe', 'log_filter_test.exe']) {
+        for (const testBin of [
+            'session_file_test.exe',
+            'lane_layout_test.exe',
+            'log_filter_test.exe',
+            'mcp_remote_security_and_stream_test.exe',
+        ]) {
             const exePath = path.join(BUILD_DIR, 'tests', testBin);
             console.log(`[mcdk:test] 运行 ${testBin} ...`);
             runCmdLine(`"${exePath}"`, MCDEVTOOL_DIR);
@@ -107,11 +127,13 @@ function main() {
     const mcdkBuildOut = path.join(BUILD_DIR, 'tools', 'mcdk');
     const apiBuildOut = path.join(BUILD_DIR, 'tools', 'mcdk_api');
     const gpuHookBuildOut = path.join(BUILD_DIR, 'tools', 'gpu_hook');
+    const bridgeBuildOut = path.join(BUILD_DIR, 'tools', 'mcdk_stdio_bridge');
     copyIfExists(path.join(mcdkBuildOut, 'mcdk.exe'), path.join(BIN_OUT_DIR, 'mcdk.exe'));
     copyIfExists(path.join(mcdkBuildOut, 'mcdev-lane-shim.dll'), path.join(BIN_OUT_DIR, 'mcdev-lane-shim.dll'));
     copyIfExists(path.join(mcdkBuildOut, 'mcdev-tracy-bridge.dll'), path.join(BIN_OUT_DIR, 'mcdev-tracy-bridge.dll'));
     copyIfExists(path.join(apiBuildOut, 'mcdk-api.dll'), path.join(BIN_OUT_DIR, 'mcdk-api.dll'));
     copyIfExists(path.join(gpuHookBuildOut, 'gpu_hook.dll'), path.join(BIN_OUT_DIR, 'gpu_hook.dll'));
+    copyIfExists(path.join(bridgeBuildOut, 'mcdk_stdio_bridge.exe'), path.join(BIN_OUT_DIR, 'mcdk_stdio_bridge.exe'));
 
     const mcdkLicenseDir = path.join(BIN_OUT_DIR, 'licenses', 'mcdk');
     copyIfExists(path.join(MCDEVTOOL_DIR, 'LICENSE'), path.join(mcdkLicenseDir, 'LICENSE-MCDevTool.txt'));

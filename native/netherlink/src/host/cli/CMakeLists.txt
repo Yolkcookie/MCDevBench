@@ -7,6 +7,7 @@ add_library(nl_cli STATIC
     src/output.cpp
     src/app.cpp
     src/daemon_client.cpp
+    src/pc_agent_commands.cpp
     src/session_commands.cpp
 )
 add_library(NetherLink::cli ALIAS nl_cli)

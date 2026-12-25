@@ -41,7 +41,23 @@ export type ParsedStreamChunk =
     | { readonly kind: 'end'; readonly info: Record<string, unknown> };
 
 /**
- * 解析 NetherLink MCDK 独立状态目录路径（优先 NLK_HOME，其次 Windows %LOCALAPPDATA%\MCDK\NetherLink，与原版隔离）。
+ * 解析 MCDevBench (MCDB) 根目录（Windows 默认为 %LOCALAPPDATA%\MCDevBench）。
+ */
+export function resolveMcDevBenchAppDataRoot(env: NodeJS.ProcessEnv = process.env): string {
+    if (process.platform === 'win32') {
+        const localAppData = (env.LOCALAPPDATA || '').trim();
+        if (localAppData) {
+            return path.join(localAppData, 'MCDevBench');
+        }
+    }
+    if (process.platform === 'darwin') {
+        return path.join(os.homedir(), 'Library', 'Application Support', 'MCDevBench');
+    }
+    return path.join(os.homedir(), '.local', 'share', 'mcdevbench');
+}
+
+/**
+ * 解析跨端连接器独立状态目录路径（默认 %LOCALAPPDATA%\MCDevBench\NetherLink，首次访问自动迁移旧版 %LOCALAPPDATA%\MCDK\NetherLink）。
  */
 export function resolveNlkHomeDir(env: NodeJS.ProcessEnv = process.env): string {
     const explicit = (env.NLK_HOME || '').trim();
@@ -51,13 +67,55 @@ export function resolveNlkHomeDir(env: NodeJS.ProcessEnv = process.env): string 
     if (process.platform === 'win32') {
         const localAppData = (env.LOCALAPPDATA || '').trim();
         if (localAppData) {
-            return path.join(localAppData, 'MCDK', 'NetherLink');
+            const modern = path.join(localAppData, 'MCDevBench', 'NetherLink');
+            const legacy = path.join(localAppData, 'MCDK', 'NetherLink');
+            try {
+                if (!fs.existsSync(path.join(modern, 'trusted.json')) && fs.existsSync(legacy)) {
+                    fs.mkdirSync(modern, { recursive: true });
+                    for (const file of ['trusted.json', 'pc.json', 'usb.json']) {
+                        const src = path.join(legacy, file);
+                        const dst = path.join(modern, file);
+                        if (fs.existsSync(src) && !fs.existsSync(dst)) {
+                            fs.copyFileSync(src, dst);
+                        }
+                    }
+                }
+            } catch {
+                // ignore migration race
+            }
+            return modern;
         }
     }
     if (process.platform === 'darwin') {
-        return path.join(os.homedir(), 'Library', 'Application Support', 'MCDK', 'NetherLink');
+        return path.join(os.homedir(), 'Library', 'Application Support', 'MCDevBench', 'NetherLink');
     }
-    return path.join(os.homedir(), '.local', 'share', 'mcdk-netherlink');
+    return path.join(os.homedir(), '.local', 'share', 'mcdevbench-netherlink');
+}
+
+/**
+ * 检查本地 NetherLink 状态目录中是否已有历史配对过的设备记录（trusted.json 非空）。
+ * 若尚无任何已配对设备，启动 VS Code 时无需提前拉起 0.0.0.0:47120 守护进程，避免新用户无故触发 Windows 防火墙询问。
+ */
+export function hasPairedNlkDevices(homeDir = resolveNlkHomeDir()): boolean {
+    const file = path.join(homeDir, 'trusted.json');
+    try {
+        if (!fs.existsSync(file)) {
+            return false;
+        }
+        const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
+        if (Array.isArray(parsed)) {
+            return parsed.length > 0;
+        }
+        if (parsed && typeof parsed === 'object') {
+            const devices = (parsed as Record<string, unknown>).devices;
+            if (Array.isArray(devices)) {
+                return devices.length > 0;
+            }
+        }
+        return false;
+    } catch {
+        return false;
+    }
 }
 
 /**
@@ -95,6 +153,44 @@ export function encodeLengthPrefixedJson(payload: Record<string, unknown>): Buff
     frame.writeUInt32BE(body.length, 0);
     body.copy(frame, 4);
     return frame;
+}
+
+/**
+ * 封装与 NetherLink 实时流播放器完全同构的 24 字节头 `NLSV` 视频帧包。
+ */
+export function encodeNlsvVideoPacket(options: {
+    readonly codecId: 1 | 2 | 3;
+    readonly flags: number;
+    readonly width: number;
+    readonly height: number;
+    readonly fullWidth?: number;
+    readonly fullHeight?: number;
+    readonly ptsUs: number;
+    readonly payload: Buffer;
+}): Buffer {
+    const packet = Buffer.allocUnsafe(24 + options.payload.length);
+    packet[0] = 0x4e; // 'N'
+    packet[1] = 0x4c; // 'L'
+    packet[2] = 0x53; // 'S'
+    packet[3] = 0x56; // 'V'
+    packet[4] = options.codecId & 0xff;
+    packet[5] = options.flags & 0xff;
+    const w = Math.max(1, Math.min(65535, Math.trunc(options.width)));
+    const h = Math.max(1, Math.min(65535, Math.trunc(options.height)));
+    const fw = Math.max(1, Math.min(65535, Math.trunc(options.fullWidth || w)));
+    const fh = Math.max(1, Math.min(65535, Math.trunc(options.fullHeight || h)));
+    packet.writeUInt16BE(w, 6);
+    packet.writeUInt16BE(h, 8);
+    packet.writeUInt16BE(fw, 10);
+    packet.writeUInt16BE(fh, 12);
+    const pts = Math.max(0, Math.trunc(options.ptsUs));
+    const ptsHi = Math.floor(pts / 0x100000000) & 0xffff;
+    const ptsLo = pts >>> 0;
+    packet.writeUInt16BE(ptsHi, 14);
+    packet.writeUInt32BE(ptsLo, 16);
+    packet.writeUInt32BE(options.payload.length >>> 0, 20);
+    options.payload.copy(packet, 24);
+    return packet;
 }
 
 /**
@@ -198,6 +294,7 @@ export interface DaemonControlReply<T = Record<string, unknown>> {
  */
 export class DaemonControlClient {
     private socket?: net.Socket;
+    private pendingSocket?: net.Socket;
     private connectedToken?: string;
     private connectedPort?: number;
     private readBuffer: Buffer = Buffer.alloc(0);
@@ -293,10 +390,18 @@ export class DaemonControlClient {
     private connectSocket(info: NlkDaemonInfo): void {
         this.connecting = true;
         const sock = net.createConnection({ host: '127.0.0.1', port: info.port });
+        this.pendingSocket = sock;
         sock.setNoDelay(true);
 
         sock.once('connect', () => {
+            if (this.pendingSocket === sock) {
+                this.pendingSocket = undefined;
+            }
             this.connecting = false;
+            if (this.disposed) {
+                sock.destroy();
+                return;
+            }
             this.socket = sock;
             this.connectedPort = info.port;
             this.connectedToken = info.token;
@@ -329,11 +434,17 @@ export class DaemonControlClient {
         });
 
         sock.on('error', err => {
+            if (this.pendingSocket === sock) {
+                this.pendingSocket = undefined;
+            }
             this.connecting = false;
             this.dropSocket(err);
         });
 
         sock.on('close', () => {
+            if (this.pendingSocket === sock) {
+                this.pendingSocket = undefined;
+            }
             this.connecting = false;
             if (this.socket === sock) {
                 this.dropSocket(new Error('Daemon control socket closed'));
@@ -342,6 +453,12 @@ export class DaemonControlClient {
     }
 
     private dropSocket(reason: Error): void {
+        this.connecting = false;
+        const pendingSock = this.pendingSocket;
+        this.pendingSocket = undefined;
+        if (pendingSock && !pendingSock.destroyed) {
+            pendingSock.destroy();
+        }
         const sock = this.socket;
         this.socket = undefined;
         this.readBuffer = Buffer.alloc(0);
@@ -441,24 +558,69 @@ export class WsClientFrameDecoder {
     }
 }
 
+export interface PcStreamCapturedFrame {
+    readonly jpeg: Buffer;
+    readonly width: number;
+    readonly height: number;
+    readonly fullWidth: number;
+    readonly fullHeight: number;
+}
+
 export interface StreamServerCallbacks {
     readonly ensureStreamDaemon: () => Promise<NlkDaemonInfo | null>;
     readonly onStreamMeta?: (deviceId: string, meta: NlkStreamMeta) => void;
     readonly onStreamClosed?: (deviceId: string) => void;
+    readonly capturePcWindowFrame?: (
+        gameOrMcdkPid: number,
+        maxHeight: number
+    ) => Promise<PcStreamCapturedFrame | null>;
+    readonly postPcWindowInput?: (
+        gameOrMcdkPid: number,
+        command: Record<string, unknown>
+    ) => Promise<boolean | void>;
 }
 
 /**
  * 仅监听 127.0.0.1 随机端口的本地二进制 WebSocket 视频流网关：
  * 将 nlk daemon 的 device.stream 零 Base64、零落盘直推给 VS Code Webview WebCodecs / Canvas 渲染层。
  */
+export type CustomHttpRequestHandler = (
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    parsedUrl: URL
+) => boolean;
+
+export type CustomWsUpgradeHandler = (
+    req: http.IncomingMessage,
+    wsSocket: net.Socket,
+    initialBytes: Buffer,
+    parsedUrl: URL
+) => boolean;
+
 export class NetherLinkStreamServer {
     private server?: http.Server;
     private port = 0;
     private readonly authToken = crypto.randomBytes(16).toString('hex');
     private readonly activeSockets = new Set<net.Socket>();
+    private customHttpHandler?: CustomHttpRequestHandler;
+    private customWsHandler?: CustomWsUpgradeHandler;
     private disposed = false;
 
     constructor(private readonly callbacks: StreamServerCallbacks) {}
+
+    public setPopoutHandlers(
+        httpHandler?: CustomHttpRequestHandler,
+        wsHandler?: CustomWsUpgradeHandler
+    ): void {
+        this.customHttpHandler = httpHandler;
+        this.customWsHandler = wsHandler;
+    }
+
+    public verifyToken(givenToken: string): boolean {
+        const tokenBufA = Buffer.from(givenToken || '', 'utf8');
+        const tokenBufB = Buffer.from(this.authToken, 'utf8');
+        return tokenBufA.length === tokenBufB.length && crypto.timingSafeEqual(tokenBufA, tokenBufB);
+    }
 
     public async ensureStarted(): Promise<NlkStreamEndpointInfo> {
         if (this.disposed) {
@@ -472,7 +634,23 @@ export class NetherLinkStreamServer {
             };
         }
 
-        const srv = http.createServer((_req, res) => {
+        const srv = http.createServer((req, res) => {
+            const remote = req.socket?.remoteAddress || '';
+            if (remote !== '127.0.0.1' && remote !== '::ffff:127.0.0.1' && remote !== '::1') {
+                res.writeHead(403);
+                res.end();
+                return;
+            }
+            if (this.customHttpHandler) {
+                try {
+                    const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
+                    if (this.customHttpHandler(req, res, parsedUrl)) {
+                        return;
+                    }
+                } catch {
+                    // fallthrough
+                }
+            }
             res.writeHead(426, { 'Content-Type': 'text/plain' });
             res.end('Upgrade Required');
         });
@@ -520,9 +698,7 @@ export class NetherLinkStreamServer {
             }
             const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
             const givenToken = parsedUrl.searchParams.get('token') || '';
-            const tokenBufA = Buffer.from(givenToken, 'utf8');
-            const tokenBufB = Buffer.from(this.authToken, 'utf8');
-            if (tokenBufA.length !== tokenBufB.length || !crypto.timingSafeEqual(tokenBufA, tokenBufB)) {
+            if (!this.verifyToken(givenToken)) {
                 wsSocket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
                 wsSocket.destroy();
                 return;
@@ -552,6 +728,10 @@ export class NetherLinkStreamServer {
             );
 
             this.activeSockets.add(wsSocket);
+            if (this.customWsHandler && this.customWsHandler(req, wsSocket, head, parsedUrl)) {
+                wsSocket.once('close', () => this.activeSockets.delete(wsSocket));
+                return;
+            }
             const deviceId = (parsedUrl.searchParams.get('device') || '').trim();
             const codecsRaw = (parsedUrl.searchParams.get('codecs') || 'h265,h264,mjpeg')
                 .split(',')
@@ -560,6 +740,17 @@ export class NetherLinkStreamServer {
             const fps = Math.max(1, Math.min(60, Number(parsedUrl.searchParams.get('fps')) || 30));
             const maxEdge = Math.max(256, Math.min(1920, Number(parsedUrl.searchParams.get('maxEdge')) || 1088));
             const quality = Math.max(35, Math.min(92, Number(parsedUrl.searchParams.get('quality')) || 76));
+
+            if (deviceId.startsWith('pc:')) {
+                const pcPid = Number(deviceId.slice(3)) || 0;
+                await this.bridgeWebSocketToPcWindow(wsSocket, head, {
+                    deviceId,
+                    pcPid,
+                    fps,
+                    maxEdge,
+                });
+                return;
+            }
 
             await this.bridgeWebSocketToDaemon(wsSocket, head, {
                 deviceId,
@@ -694,6 +885,16 @@ export class NetherLinkStreamServer {
         let handshakeDone = false;
         let handshakeBuf: Buffer = Buffer.alloc(0);
         const packetSplitter = new StreamPacketSplitter();
+        let waitingKeyframe = false;
+        let lastKeyframeRequestAt = 0;
+
+        const requestFreshKeyframe = () => {
+            const now = Date.now();
+            if (!daemonSocket.destroyed && now - lastKeyframeRequestAt >= 200) {
+                lastKeyframeRequestAt = now;
+                daemonSocket.write(encodeLengthPrefixedJson({ op: 'keyframe' }));
+            }
+        };
 
         const forwardStreamChunks = (chunks: readonly ParsedStreamChunk[]) => {
             for (const item of chunks) {
@@ -701,17 +902,35 @@ export class NetherLinkStreamServer {
                     return;
                 }
                 if (item.kind === 'meta') {
+                    waitingKeyframe = false;
                     if (options.deviceId) {
                         this.callbacks.onStreamMeta?.(options.deviceId, item.meta);
                     }
                     sendWsJson({ type: 'meta', meta: item.meta });
                 } else if (item.kind === 'video') {
-                    // WebSocket 背压保护：若渲染进程瞬时未消费导致 socket 缓冲超 3MB，跳过当前视频包并向编码器请求新关键帧
-                    if (wsSocket.writableLength > 3 * 1024 * 1024) {
-                        if (!daemonSocket.destroyed) {
-                            daemonSocket.write(encodeLengthPrefixedJson({ op: 'keyframe' }));
-                        }
+                    const flags = item.packet.length >= 6 ? item.packet[5] : 0;
+                    const isConfig = (flags & 0x02) !== 0;
+                    const isKeyframe = (flags & 0x01) !== 0;
+
+                    // 编解码器初始化配置包 (SPS/PPS/VPS) 体积微小且对 WebCodecs 解码器不可或缺，始终无损透传
+                    if (isConfig) {
+                        wsSocket.write(encodeWsFrame(0x02, item.packet));
                         continue;
+                    }
+
+                    // WebSocket 背压保护：若渲染进程瞬时未消费导致缓冲超 3MB，跳过视频帧并等待下一个 IDR 关键帧再恢复，彻底杜绝丢参考帧引起的花屏
+                    if (wsSocket.writableLength > 3 * 1024 * 1024) {
+                        waitingKeyframe = true;
+                        requestFreshKeyframe();
+                        continue;
+                    }
+
+                    if (waitingKeyframe) {
+                        if (!isKeyframe) {
+                            requestFreshKeyframe();
+                            continue;
+                        }
+                        waitingKeyframe = false;
                     }
                     wsSocket.write(encodeWsFrame(0x02, item.packet));
                 } else if (item.kind === 'end') {
@@ -768,5 +987,180 @@ export class NetherLinkStreamServer {
                 cleanup();
             }
         });
+    }
+
+    /**
+     * 按需将本机/远端 PC 游戏后台窗口捕获（WGC/DWM）推流为与 NetherLink 同构的 NLSV MJPEG 流；
+     * 无观看者连接时零采集开销，WebSocket 断开时立即释放捕获循环与输入状态。
+     */
+    private async bridgeWebSocketToPcWindow(
+        wsSocket: net.Socket,
+        initialWsBytes: Buffer,
+        options: {
+            readonly deviceId: string;
+            readonly pcPid: number;
+            readonly fps: number;
+            readonly maxEdge: number;
+        }
+    ): Promise<void> {
+        const sendWsJson = (obj: Record<string, unknown>) => {
+            if (!wsSocket.destroyed) {
+                wsSocket.write(encodeWsFrame(0x01, Buffer.from(JSON.stringify(obj), 'utf8')));
+            }
+        };
+
+        const captureFn = this.callbacks.capturePcWindowFrame;
+        if (!captureFn || options.pcPid <= 0) {
+            sendWsJson({
+                type: 'error',
+                code: 'pc_stream_unavailable',
+                message: 'PC background window capture is unavailable on this host',
+            });
+            wsSocket.end(encodeWsFrame(0x08, Buffer.alloc(0)));
+            return;
+        }
+
+        let targetFps = Math.max(5, Math.min(30, options.fps || 24));
+        const maxHeight = Math.max(240, Math.min(900, Math.round((options.maxEdge * 9) / 16)));
+        const startedAtMs = Date.now();
+        let lastMetaKey = '';
+        let closed = false;
+        let captureInFlight = false;
+        let timer: NodeJS.Timeout | undefined;
+
+        const cleanup = () => {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            if (timer) {
+                clearInterval(timer);
+                timer = undefined;
+            }
+            this.activeSockets.delete(wsSocket);
+            if (!wsSocket.destroyed) {
+                wsSocket.destroy();
+            }
+            void this.callbacks.postPcWindowInput?.(options.pcPid, {
+                op: 'touch',
+                phase: 'cancel',
+            });
+            void this.callbacks.postPcWindowInput?.(options.pcPid, {
+                op: 'key',
+                action: 'release_all',
+            });
+            this.callbacks.onStreamClosed?.(options.deviceId);
+        };
+
+        wsSocket.on('close', cleanup);
+        wsSocket.on('error', cleanup);
+
+        const pumpSingleFrame = async () => {
+            if (closed || captureInFlight || wsSocket.destroyed) {
+                return;
+            }
+            if (wsSocket.writableLength > 2 * 1024 * 1024) {
+                return;
+            }
+            captureInFlight = true;
+            try {
+                const frame = await captureFn(options.pcPid, maxHeight);
+                if (closed || wsSocket.destroyed || !frame || frame.jpeg.length === 0) {
+                    return;
+                }
+                const metaKey = `${frame.width}x${frame.height}:${frame.fullWidth}x${frame.fullHeight}`;
+                if (metaKey !== lastMetaKey) {
+                    lastMetaKey = metaKey;
+                    const meta: NlkStreamMeta = {
+                        codec: 'mjpeg',
+                        encoder: 'wgc-wic-mjpeg',
+                        width: frame.width,
+                        height: frame.height,
+                        full_width: frame.fullWidth,
+                        full_height: frame.fullHeight,
+                        fps: targetFps,
+                    };
+                    this.callbacks.onStreamMeta?.(options.deviceId, meta);
+                    sendWsJson({ type: 'meta', meta });
+                }
+                const nlsv = encodeNlsvVideoPacket({
+                    codecId: 3,
+                    flags: 0x01,
+                    width: frame.width,
+                    height: frame.height,
+                    fullWidth: frame.fullWidth,
+                    fullHeight: frame.fullHeight,
+                    ptsUs: (Date.now() - startedAtMs) * 1000,
+                    payload: frame.jpeg,
+                });
+                wsSocket.write(encodeWsFrame(0x02, nlsv));
+            } catch {
+                // 窗口尚未创建或切换瞬间的单帧异常静默跳过，等待下一周期恢复
+            } finally {
+                captureInFlight = false;
+            }
+        };
+
+        const restartTimer = () => {
+            if (timer) {
+                clearInterval(timer);
+            }
+            const intervalMs = Math.max(33, Math.round(1000 / targetFps));
+            timer = setInterval(() => {
+                void pumpSingleFrame();
+            }, intervalMs);
+            timer.unref?.();
+        };
+
+        const wsDecoder = new WsClientFrameDecoder();
+        const handleClientBytes = (chunk: Buffer) => {
+            if (closed || chunk.length === 0) {
+                return;
+            }
+            try {
+                const frames = wsDecoder.push(chunk);
+                for (const frame of frames) {
+                    if (frame.opcode === 0x08) {
+                        cleanup();
+                        return;
+                    }
+                    if (frame.opcode === 0x09) {
+                        if (!wsSocket.destroyed) {
+                            wsSocket.write(encodeWsFrame(0x0a, frame.payload));
+                        }
+                        continue;
+                    }
+                    if (frame.opcode === 0x01) {
+                        const cmd = JSON.parse(frame.payload.toString('utf8')) as Record<string, unknown>;
+                        if (!cmd || typeof cmd.op !== 'string') {
+                            continue;
+                        }
+                        if (cmd.op === 'fps' && typeof cmd.fps === 'number') {
+                            targetFps = Math.max(5, Math.min(30, Math.round(cmd.fps)));
+                            if (!closed) {
+                                restartTimer();
+                            }
+                        } else if (cmd.op === 'keyframe') {
+                            void pumpSingleFrame();
+                        } else if (cmd.op === 'stop') {
+                            cleanup();
+                            return;
+                        } else if (cmd.op === 'touch' || cmd.op === 'key') {
+                            void this.callbacks.postPcWindowInput?.(options.pcPid, cmd);
+                        }
+                    }
+                }
+            } catch {
+                cleanup();
+            }
+        };
+
+        if (initialWsBytes.length > 0) {
+            handleClientBytes(initialWsBytes);
+        }
+        wsSocket.on('data', handleClientBytes);
+
+        restartTimer();
+        void pumpSingleFrame();
     }
 }

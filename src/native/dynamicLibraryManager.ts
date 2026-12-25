@@ -1,8 +1,20 @@
 import * as path from 'path';
 
-type KoffiFunction = ((...args: unknown[]) => unknown) & {
+export type KoffiFunction = ((...args: unknown[]) => unknown) & {
     async: (...args: unknown[]) => void;
 };
+
+export function invokeKoffiAsync<R>(fn: KoffiFunction, ...args: unknown[]): Promise<R> {
+    return new Promise<R>((resolve, reject) => {
+        fn.async(...args, (err: unknown, res: unknown) => {
+            if (err) {
+                reject(err instanceof Error ? err : new Error(String(err)));
+            } else {
+                resolve(res as R);
+            }
+        });
+    });
+}
 
 type KoffiLibrary = {
     func(definition: string): KoffiFunction;

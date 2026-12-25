@@ -26,6 +26,8 @@ function resolveNativeApiDllPath(): string | undefined {
     return fs.existsSync(candidate) ? candidate : undefined;
 }
 
+const queryProcessesFnCache = new WeakMap<object, any>();
+
 async function queryProcessesViaNativeDll(): Promise<NativeProcessSnapshot | undefined> {
     const dllPath = resolveNativeApiDllPath();
     if (!dllPath) {
@@ -33,7 +35,11 @@ async function queryProcessesViaNativeDll(): Promise<NativeProcessSnapshot | und
     }
     try {
         const rawJson = await dynamicLibraryManager.run<string | null>(dllPath, (library) => {
-            const fn = library.func('const char *mcdk_api_query_processes_json()');
+            let fn = queryProcessesFnCache.get(library);
+            if (!fn) {
+                fn = library.func('const char *mcdk_api_query_processes_json()');
+                queryProcessesFnCache.set(library, fn);
+            }
             return new Promise<string | null>((resolve, reject) => {
                 fn.async((err: unknown, res: unknown) => {
                     if (err) {
@@ -348,67 +354,4 @@ export async function isForegroundModpcRunning(forceRefresh = false): Promise<bo
     }
     const bgGamePids = collectBackgroundAutomationGamePidsSync();
     return running.some(proc => !bgGamePids.has(proc.pid));
-}
-
-async function queryMcdkHostPids(): Promise<number[]> {
-    const nativeSnap = await queryProcessesViaNativeDll();
-    if (nativeSnap) {
-        return nativeSnap.mcdkPids;
-    }
-    const script =
-        "Get-CimInstance Win32_Process -Filter \"Name='mcdk.exe'\" -ErrorAction SilentlyContinue | " +
-        'Select-Object ProcessId | ConvertTo-Json -Compress';
-    return runPowerShell(script).then(rows => {
-        if (!rows) {
-            return [];
-        }
-        const pids: number[] = [];
-        for (const row of rows) {
-            const pid = row.ProcessId;
-            if (typeof pid === 'number' && Number.isInteger(pid) && pid > 0) {
-                pids.push(pid);
-            }
-        }
-        return pids;
-    });
-}
-
-function forceKillPidsOnWindows(pids: readonly number[]): Promise<void> {
-    if (pids.length === 0 || process.platform !== 'win32') {
-        return Promise.resolve();
-    }
-    const args = ['/F', '/T'];
-    for (const pid of pids) {
-        args.push('/PID', String(pid));
-    }
-    return new Promise((resolve) => {
-        cp.execFile('taskkill.exe', args, { windowsHide: true }, () => resolve());
-    });
-}
-
-/**
- * 一键终止所有正在运行的 ModPC 游戏进程及关联的 mcdk.exe 守护进程，返回终止的游戏进程数量
- */
-export async function killAllModpcProcesses(): Promise<number> {
-    const [modpcProcesses, mcdkPids] = await Promise.all([
-        getRunningModpcProcesses(true),
-        queryMcdkHostPids()
-    ]);
-
-    const gamePids = modpcProcesses.map(p => p.pid);
-    const allPids = Array.from(new Set([...gamePids, ...mcdkPids]));
-
-    if (allPids.length > 0) {
-        await forceKillPidsOnWindows(allPids);
-        for (const pid of allPids) {
-            try {
-                process.kill(pid);
-            } catch {
-                // 进程已由 taskkill 结束
-            }
-        }
-    }
-
-    lastQuery = undefined;
-    return gamePids.length;
 }

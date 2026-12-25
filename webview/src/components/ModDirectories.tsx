@@ -69,7 +69,23 @@ export const ModDirectories: React.FC<Props> = ({
         }}
       >
         <span className="section-title">
-          <span className="codicon codicon-package"></span>
+          <span className="section-title-icon-box" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+              <path
+                d="M8 1.9L13.3 4.95V11.05L8 14.1L2.7 11.05V4.95L8 1.9Z"
+                stroke="currentColor"
+                strokeWidth="1.25"
+                strokeLinejoin="round"
+              />
+              <path
+                d="M2.7 4.95L8 8L13.3 4.95M8 8V14.1"
+                stroke="currentColor"
+                strokeWidth="1.25"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </span>
           {t.modDirectories}
           {hasOverflowingModDirs && (
             <span className="mod-directory-count">{modDirs.length}</span>

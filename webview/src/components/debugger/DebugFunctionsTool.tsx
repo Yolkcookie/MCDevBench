@@ -109,6 +109,9 @@ export function DebugFunctionsTool({ session, t }: DebugFunctionsToolProps) {
       if (message.type === 'debugFunctionsError') {
         setLoading(false);
         setDiscovering(false);
+        if (pending.action === 'execute') {
+          setExecution(undefined);
+        }
         setError(typeof message.message === 'string' ? message.message : t.hostBridgeRequestFailed);
       }
     };
@@ -133,6 +136,21 @@ export function DebugFunctionsTool({ session, t }: DebugFunctionsToolProps) {
     setExecution(undefined);
     setSavedNotice(false);
   }, [draft?.id]);
+
+  useEffect(() => {
+    if (!session?.connected || session.state !== 'game_ready') {
+      setExecution(previous =>
+        previous?.pending
+          ? {
+              pending: false,
+              ok: false,
+              output: t.hostBridgeDisconnected,
+              createdAt: previous.createdAt,
+            }
+          : previous
+      );
+    }
+  }, [session?.connected, session?.state, session?.connectionGeneration, t.hostBridgeDisconnected]);
 
   useEffect(() => () => {
     if (guideTimer.current !== undefined) {
@@ -625,7 +643,20 @@ export function DebugFunctionsTool({ session, t }: DebugFunctionsToolProps) {
                     );
                   })}
                 </section>
-                {error && <div className="debug-function-error">{error}</div>}
+                {error && (
+                  <div className="debug-function-error" role="alert">
+                    <span className="debug-error-text">{error}</span>
+                    <button
+                      type="button"
+                      className="debug-error-dismiss"
+                      title={t.dismissNotice}
+                      aria-label={t.dismissNotice}
+                      onClick={() => setError('')}
+                    >
+                      <span className="codicon codicon-close" />
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </section>
@@ -702,7 +733,20 @@ export function DebugFunctionsTool({ session, t }: DebugFunctionsToolProps) {
                       );
                     })}
                   </section>
-                  {error && <div className="debug-function-error">{error}</div>}
+                  {error && (
+                    <div className="debug-function-error" role="alert">
+                      <span className="debug-error-text">{error}</span>
+                      <button
+                        type="button"
+                        className="debug-error-dismiss"
+                        title={t.dismissNotice}
+                        aria-label={t.dismissNotice}
+                        onClick={() => setError('')}
+                      >
+                        <span className="codicon codicon-close" />
+                      </button>
+                    </div>
+                  )}
                   {!methodAvailable && <div className="debug-function-error">{t.hostBridgeMethodUnavailable}</div>}
                 </div>
 

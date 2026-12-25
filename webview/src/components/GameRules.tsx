@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { I18nText } from '../i18n';
 import { EXPERIMENT_DEFAULT_VALUES } from '../hooks/useExperimentDefaults';
 import { usePersistedBoolean } from '../hooks/usePersistedBoolean';
@@ -78,6 +78,11 @@ export const GameRules: React.FC<Props> = ({
   onExperimentChange,
 }) => {
   const [expanded, setExpanded] = usePersistedBoolean('section.worldRules', false);
+  const [numericDrafts, setNumericDrafts] = useState<Partial<Record<NumericRuleKey, string>>>({});
+
+  useEffect(() => {
+    setNumericDrafts({});
+  }, [data.game_rules]);
 
   const renderExtendedBooleanRule = (key: BooleanRuleKey, label: string) => {
     const checked = (data.game_rules?.[key] as boolean | undefined) ?? (EXTENDED_RULE_DEFAULTS[key] as boolean);
@@ -104,6 +109,7 @@ export const GameRules: React.FC<Props> = ({
     max: number,
   ) => {
     const currentVal = (data.game_rules?.[key] as number | undefined) ?? (EXTENDED_RULE_DEFAULTS[key] as number);
+    const draft = numericDrafts[key] !== undefined ? numericDrafts[key]! : String(currentVal);
     const id = `gr_${key}`;
     return (
       <div className="control-group" key={key}>
@@ -113,15 +119,33 @@ export const GameRules: React.FC<Props> = ({
           id={id}
           min={min}
           max={max}
-          value={currentVal}
+          value={draft}
           onChange={(e) => {
-            const parsed = Number.parseInt(e.target.value, 10);
-            if (Number.isNaN(parsed)) {
-              onGameRuleChange(key, EXTENDED_RULE_DEFAULTS[key]);
+            const raw = e.target.value;
+            setNumericDrafts((prev) => ({ ...prev, [key]: raw }));
+            if (raw.trim() === '') {
               return;
             }
-            const clamped = Math.max(min, Math.min(max, parsed));
-            onGameRuleChange(key, clamped);
+            const parsed = Number.parseInt(raw, 10);
+            if (!Number.isNaN(parsed)) {
+              const clamped = Math.max(min, Math.min(max, parsed));
+              onGameRuleChange(key, clamped);
+            }
+          }}
+          onBlur={() => {
+            const raw = (numericDrafts[key] ?? String(currentVal)).trim();
+            const parsed = Number.parseInt(raw, 10);
+            const finalVal = Number.isNaN(parsed)
+              ? (EXTENDED_RULE_DEFAULTS[key] as number)
+              : Math.max(min, Math.min(max, parsed));
+            setNumericDrafts((prev) => {
+              const next = { ...prev };
+              delete next[key];
+              return next;
+            });
+            if (finalVal !== currentVal) {
+              onGameRuleChange(key, finalVal);
+            }
           }}
         />
       </div>

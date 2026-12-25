@@ -1,10 +1,14 @@
+import * as crypto from 'crypto';
+import { compareSemver } from '../config/versionFingerprint';
 import { formatShortTime, LogLevel, ParsedLogLine, parseRawLogLine } from '../runtime/logParser';
 import {
+    NetherLinkPairingAddressItem,
     NetherLinkPairingOffer,
     NlkDeviceSummary,
     NlkEnvelope,
     NlkExecResult,
     NlkLogRecord,
+    RemotePcAgentStatus,
 } from './types';
 
 /**
@@ -61,6 +65,380 @@ export function isNlkGamePhaseLive(phase: string | undefined | null): boolean {
     return phase === 'launching' || phase === 'loading' || phase === 'in_world' || phase === 'reattaching';
 }
 
+function extractIpFromRemoteEndpoint(remote?: string | null): string {
+    const text = (remote || '').trim();
+    if (!text) {
+        return '';
+    }
+    if (text.startsWith('[')) {
+        const close = text.indexOf(']');
+        return close > 1 ? text.slice(1, close) : text;
+    }
+    const firstColon = text.indexOf(':');
+    const lastColon = text.lastIndexOf(':');
+    if (firstColon > 0 && firstColon === lastColon) {
+        return text.slice(0, firstColon);
+    }
+    return text;
+}
+
+function isLocalOrPrivateLanIp(rawIp: string): boolean {
+    let ip = rawIp.trim().toLowerCase();
+    if (!ip || ip === 'localhost' || ip === '::1') {
+        return true;
+    }
+    if (ip.startsWith('::ffff:')) {
+        ip = ip.slice('::ffff:'.length);
+    }
+    const v4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+    if (v4Match) {
+        const a = Number(v4Match[1]);
+        const b = Number(v4Match[2]);
+        if (a === 127 || (a === 169 && b === 254)) {
+            return true;
+        }
+        // RFC1918 私网局域网段
+        if (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)) {
+            return true;
+        }
+        // 100.64.0.0/10 (Tailscale / CGNAT) 及其他公网地址均归为跨网远程
+        return false;
+    }
+    if (ip.startsWith('fe80:')) {
+        return true;
+    }
+    // Tailscale IPv6 ULA 专用网段 fd7a:115c:a1e0::/48
+    if (ip.startsWith('fd7a:115c:')) {
+        return false;
+    }
+    if (ip.startsWith('fc') || ip.startsWith('fd')) {
+        return true;
+    }
+    return false;
+}
+
+/**
+ * 归一化设备连接路由类型：区分 USB 数据线、同网段局域网（LAN）与跨网远程（Tailscale / 公网）。
+ */
+export function classifyNlkDeviceRoute(
+    rawRoute?: string | null,
+    remoteEndpoint?: string | null,
+    isEmulator = false
+): 'usb' | 'lan' | 'remote' {
+    if (rawRoute === 'usb') {
+        return 'usb';
+    }
+    if (isEmulator) {
+        return 'lan';
+    }
+    if (rawRoute === 'remote') {
+        return 'remote';
+    }
+    const peerIp = extractIpFromRemoteEndpoint(remoteEndpoint);
+    if (peerIp && !isLocalOrPrivateLanIp(peerIp)) {
+        return 'remote';
+    }
+    return 'lan';
+}
+
+/**
+ * 结合本机网卡名称与 IP 段规则，将配对候选地址分类为“局域网 / 异地组网 (Tailscale 等) / 公网 / 本机模拟器”，
+ * 并过滤掉 Clash/Meta 代理 TUN 及无意义的本机内部虚拟桥接网卡噪音。
+ */
+export function classifyPairingAddresses(
+    rawAddresses: readonly string[] | undefined,
+    defaultPort = NETHERLINK_DEFAULT_PORT,
+    ipToAdapterMap: Readonly<Record<string, string>> = {}
+): NetherLinkPairingAddressItem[] {
+    if (!rawAddresses || rawAddresses.length === 0) {
+        return [];
+    }
+
+    interface Candidate extends NetherLinkPairingAddressItem {
+        readonly isVirtualBridge: boolean;
+    }
+
+    const seenIps = new Set<string>();
+    const candidates: Candidate[] = [];
+
+    for (const rawItem of rawAddresses) {
+        const trimmed = (rawItem || '').trim().replace(/^nl\+tcp:\/\//i, '');
+        if (!trimmed) {
+            continue;
+        }
+        let ip = trimmed;
+        let port = defaultPort;
+        if (trimmed.startsWith('[')) {
+            const close = trimmed.indexOf(']');
+            if (close > 1) {
+                ip = trimmed.slice(1, close);
+                const after = trimmed.slice(close + 1);
+                if (after.startsWith(':')) {
+                    const p = Number(after.slice(1));
+                    if (Number.isFinite(p) && p > 0) {
+                        port = p;
+                    }
+                }
+            }
+        } else {
+            const firstColon = trimmed.indexOf(':');
+            const lastColon = trimmed.lastIndexOf(':');
+            if (firstColon > 0 && firstColon === lastColon) {
+                ip = trimmed.slice(0, firstColon);
+                const p = Number(trimmed.slice(firstColon + 1));
+                if (Number.isFinite(p) && p > 0) {
+                    port = p;
+                }
+            }
+        }
+
+        const normIp = ip.trim();
+        if (!normIp || seenIps.has(normIp.toLowerCase())) {
+            continue;
+        }
+        seenIps.add(normIp.toLowerCase());
+
+        const formattedAddr = normIp.includes(':') ? `[${normIp}]:${port}` : `${normIp}:${port}`;
+
+        if (normIp === '10.0.2.2') {
+            candidates.push({
+                address: formattedAddr,
+                ip: normIp,
+                kind: 'emulator',
+                isVirtualBridge: false,
+            });
+            continue;
+        }
+
+        const rawAdapter = (ipToAdapterMap[normIp] || ipToAdapterMap[normIp.toLowerCase()] || '').trim();
+        // 过滤回环、链路本地及透明代理虚拟网卡（198.18.0.0/15, Clash/Meta/Mihomo/Sing-box）
+        const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(normIp);
+        if (v4) {
+            const a = Number(v4[1]);
+            const b = Number(v4[2]);
+            if (a === 127 || (a === 169 && b === 254) || (a === 198 && (b === 18 || b === 19))) {
+                continue;
+            }
+        }
+        if (/^(?:meta|clash|mihomo|sing-box|nekobox|tun\d*|utun\d*)\b/i.test(rawAdapter)) {
+            continue;
+        }
+
+        // 识别各类异地组网 / VPN 软件网卡（Tailscale / ZeroTier / EasyTier / Radmin / WireGuard / 蒲公英 / OpenVPN 等通用）
+        const vpnMatch =
+            /\b(Tailscale|ZeroTier|WireGuard|Radmin|Hamachi|EasyTier|Nebula|NetBird|OpenVPN|SoftEther|Wintun|Oray|PGY|PgyVisitor|TAP-Windows)\b/i.exec(
+                rawAdapter
+            ) || (/\bVPN\b/i.test(rawAdapter) ? [rawAdapter, rawAdapter] : null);
+        const isCgnatTailscale = Boolean(v4 && Number(v4[1]) === 100 && Number(v4[2]) >= 64 && Number(v4[2]) <= 127);
+        const isTailscaleV6 = normIp.toLowerCase().startsWith('fd7a:115c:');
+        if (vpnMatch || isCgnatTailscale || isTailscaleV6) {
+            const vpnName = vpnMatch
+                ? vpnMatch[1]
+                : rawAdapter || (isCgnatTailscale || isTailscaleV6 ? 'Tailscale' : undefined);
+            candidates.push({
+                address: formattedAddr,
+                ip: normIp,
+                kind: 'remote_vpn',
+                adapter: vpnName,
+                isVirtualBridge: false,
+            });
+            continue;
+        }
+
+        const isVirtualBridge = /\b(?:vEthernet|WSL|Hyper-V|Docker|VMware|VirtualBox|vboxnet)\b/i.test(rawAdapter);
+        if (isLocalOrPrivateLanIp(normIp)) {
+            candidates.push({
+                address: formattedAddr,
+                ip: normIp,
+                kind: 'lan',
+                adapter: rawAdapter || undefined,
+                isVirtualBridge,
+            });
+        } else {
+            candidates.push({
+                address: formattedAddr,
+                ip: normIp,
+                kind: 'public',
+                adapter: rawAdapter || undefined,
+                isVirtualBridge: false,
+            });
+        }
+    }
+
+    const hasRealNetwork = candidates.some(
+        c => !c.isVirtualBridge && (c.kind === 'lan' || c.kind === 'remote_vpn' || c.kind === 'public')
+    );
+    const filtered = candidates.filter(c => !(hasRealNetwork && c.isVirtualBridge));
+
+    const orderWeight: Record<NetherLinkPairingAddressItem['kind'], number> = {
+        lan: 1,
+        remote_vpn: 2,
+        public: 3,
+        emulator: 4,
+    };
+    filtered.sort((a, b) => orderWeight[a.kind] - orderWeight[b.kind]);
+
+    return filtered.map(({ address, ip, kind, adapter }) => ({
+        address,
+        ip,
+        kind,
+        ...(adapter ? { adapter } : {}),
+    }));
+}
+
+const PAIR_LINK_CIPHER_VERSION = 0x01;
+const PAIR_LINK_NONCE_BYTES = 12;
+const PAIR_LINK_TAG_BYTES = 12;
+const PAIR_LINK_ENC_KEY = Buffer.from('MCDevBench-PairLink-EncKey-2026!', 'utf8');
+const PAIR_LINK_MAC_KEY = Buffer.from('MCDevBench-PairLink-MacKey-2026!', 'utf8');
+
+function toBase64UrlNoPad(buf: Buffer): string {
+    return buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function fromBase64UrlNoPad(text: string): Buffer | null {
+    const cleaned = text.trim();
+    if (!cleaned || !/^[A-Za-z0-9\-_]+$/.test(cleaned)) {
+        return null;
+    }
+    const std = cleaned.replace(/-/g, '+').replace(/_/g, '/');
+    const padLen = (4 - (std.length % 4)) % 4;
+    if (padLen === 3) {
+        return null;
+    }
+    const decoded = Buffer.from(std + '='.repeat(padLen), 'base64');
+    if (toBase64UrlNoPad(decoded) !== cleaned) {
+        return null;
+    }
+    return decoded;
+}
+
+function xorPairLinkKeystream(input: Buffer, nonce: Buffer): Buffer {
+    const out = Buffer.allocUnsafe(input.length);
+    let offset = 0;
+    let counter = 0;
+    while (offset < input.length) {
+        const counterBuf = Buffer.allocUnsafe(4);
+        counterBuf.writeUInt32BE(counter >>> 0, 0);
+        const block = crypto
+            .createHmac('sha256', PAIR_LINK_ENC_KEY)
+            .update(nonce)
+            .update(counterBuf)
+            .digest();
+        const chunk = Math.min(32, input.length - offset);
+        for (let i = 0; i < chunk; i++) {
+            out[offset + i] = input[offset + i] ^ block[i];
+        }
+        offset += chunk;
+        counter += 1;
+    }
+    return out;
+}
+
+/**
+ * 将明文配对链接（`mcdevbench://pair?v=1&...`）加密为不含任何明文 IP / 电脑名 / 令牌的认证密文链接：
+ * `mcdevbench://pair?c=<Base64URL>`（HMAC-SHA256-CTR + 96-bit HMAC-SHA256 Tag）。
+ */
+export function encryptPairingUri(plainUri: string, fixedNonce?: Buffer): string {
+    const trimmed = (plainUri || '').trim();
+    const qIdx = trimmed.indexOf('?');
+    if (qIdx < 0 || qIdx === trimmed.length - 1) {
+        return trimmed;
+    }
+    const queryStr = trimmed.slice(qIdx + 1);
+    if (queryStr.startsWith('c=')) {
+        return trimmed;
+    }
+    const nonce =
+        fixedNonce && fixedNonce.length === PAIR_LINK_NONCE_BYTES
+            ? Buffer.from(fixedNonce)
+            : crypto.randomBytes(PAIR_LINK_NONCE_BYTES);
+    const plainBytes = Buffer.from(queryStr, 'utf8');
+    const cipherBytes = xorPairLinkKeystream(plainBytes, nonce);
+    const verBuf = Buffer.from([PAIR_LINK_CIPHER_VERSION]);
+    const tag = crypto
+        .createHmac('sha256', PAIR_LINK_MAC_KEY)
+        .update(verBuf)
+        .update(nonce)
+        .update(cipherBytes)
+        .digest()
+        .subarray(0, PAIR_LINK_TAG_BYTES);
+    const packet = Buffer.concat([verBuf, nonce, cipherBytes, tag]);
+    return `mcdevbench://pair?c=${toBase64UrlNoPad(packet)}`;
+}
+
+/**
+ * 解密 `mcdevbench://pair?c=<Base64URL>` 密文配对链接，还原为明文 `mcdevbench://pair?v=1&...`（若本就是明文则原样返回；验签失败返回 null）。
+ */
+export function decryptPairingUri(cipherOrPlainUri: string): string | null {
+    const match = /(?:mcdevbench|netherlink(?:-mcdk)?):\/\/pair\?[^\s"'<>]+/i.exec(cipherOrPlainUri || '');
+    if (!match) {
+        return null;
+    }
+    const extracted = match[0];
+    const qIdx = extracted.indexOf('?');
+    if (qIdx < 0) {
+        return null;
+    }
+    const qs = extracted.slice(qIdx + 1);
+    if (!qs.startsWith('c=')) {
+        return extracted;
+    }
+    const rawB64 = qs.slice(2).split('&')[0];
+    const packet = fromBase64UrlNoPad(rawB64);
+    const minLen = 1 + PAIR_LINK_NONCE_BYTES + 1 + PAIR_LINK_TAG_BYTES;
+    if (!packet || packet.length < minLen || packet[0] !== PAIR_LINK_CIPHER_VERSION) {
+        return null;
+    }
+    const verBuf = packet.subarray(0, 1);
+    const nonce = packet.subarray(1, 1 + PAIR_LINK_NONCE_BYTES);
+    const cipherBytes = packet.subarray(1 + PAIR_LINK_NONCE_BYTES, packet.length - PAIR_LINK_TAG_BYTES);
+    const givenTag = packet.subarray(packet.length - PAIR_LINK_TAG_BYTES);
+    const expectedTag = crypto
+        .createHmac('sha256', PAIR_LINK_MAC_KEY)
+        .update(verBuf)
+        .update(nonce)
+        .update(cipherBytes)
+        .digest()
+        .subarray(0, PAIR_LINK_TAG_BYTES);
+    if (!crypto.timingSafeEqual(givenTag, expectedTag)) {
+        return null;
+    }
+    const plainBytes = xorPairLinkKeystream(cipherBytes, nonce);
+    return `mcdevbench://pair?${plainBytes.toString('utf8')}`;
+}
+
+/**
+ * 构建供“复制远程配对链接”使用的加密通用配对 URI（PE 手机连接器与远程 Windows PC 均可自动解密识别）：
+ * 自动附带主开发机名称并剔除仅本机有效的模拟器回环别名，输出 `mcdevbench://pair?c=<密文>`。
+ */
+export function buildShareablePairingUri(
+    baseUri: string | undefined,
+    pcName?: string,
+    fixedNonce?: Buffer
+): string | undefined {
+    const trimmed = (baseUri || '').trim();
+    if (!trimmed) {
+        return undefined;
+    }
+    const qIdx = trimmed.indexOf('?');
+    if (qIdx < 0) {
+        return trimmed;
+    }
+    const prefix = trimmed.slice(0, qIdx + 1);
+    const parts = trimmed.slice(qIdx + 1).split('&').filter(Boolean);
+    const epParts = parts.filter(p => p.startsWith('ep='));
+    const hasNonEmulatorEp = epParts.some(p => !decodeURIComponent(p).includes('//10.0.2.2:'));
+    const cleanedParts = hasNonEmulatorEp
+        ? parts.filter(p => !(p.startsWith('ep=') && decodeURIComponent(p).includes('//10.0.2.2:')))
+        : parts;
+    let normalized = `${prefix}${cleanedParts.join('&')}`;
+    if (pcName && pcName.trim() && !/[?&]pc=/i.test(normalized)) {
+        normalized += `&pc=${encodeURIComponent(pcName.trim())}`;
+    }
+    return encryptPairingUri(normalized, fixedNonce);
+}
+
 /**
  * 从 nlk pair 返回结果（通常为退出码 10 needs_user_action + data）提取配对信息
  */
@@ -97,6 +475,7 @@ export function extractPairingOffer(
         open: Boolean(code || address),
         code,
         uri,
+        shareUri: buildShareablePairingUri(uri, pcName),
         qrRows: qrRows && qrRows.length > 0 ? qrRows : undefined,
         address,
         addresses,
@@ -212,6 +591,93 @@ export function pickTargetDevice(
 }
 
 /**
+ * 判定内嵌配对二维码面板是否应当自动收起：
+ * - 忽略打开配对前就已经在线的设备（baselineOnlineIds），避免已有在线设备导致二维码刚打开就被误关闭；
+ * - 仅当检测到新设备配对上线，或 daemon 明确报告配对口已关闭（消费令牌/超时/取消）时才收起。
+ */
+export function resolvePairingCompletion(options: {
+    readonly daemonPairingOpen?: boolean;
+    readonly devices: readonly NlkDeviceSummary[];
+    readonly baselineOnlineIds: ReadonlySet<string>;
+}): {
+    readonly shouldDismiss: boolean;
+    readonly newlyOnlineDevice?: NlkDeviceSummary;
+} {
+    const newlyOnlineDevice = options.devices.find(
+        d => d.online && !options.baselineOnlineIds.has(d.id)
+    );
+    if (newlyOnlineDevice) {
+        return {
+            shouldDismiss: true,
+            newlyOnlineDevice,
+        };
+    }
+    if (options.daemonPairingOpen === false) {
+        return {
+            shouldDismiss: true,
+        };
+    }
+    return {
+        shouldDismiss: false,
+    };
+}
+
+/**
+ * 选择点击“运行游戏（跨端）”时的目标设备：
+ * - 若用户显式选中的设备离线或未运行游戏，直接以该设备为目标；
+ * - 若当前选中设备已在运行游戏，且列表中存在其他在线但尚未运行游戏的空闲设备，自动调度到下一台空闲在线设备以支持多设备连续启动；
+ * - 若所有在线设备均已在运行游戏，则复用当前选中设备。
+ */
+export function pickLaunchTargetDevice(
+    devices: readonly NlkDeviceSummary[],
+    preferredId: string
+): NlkDeviceSummary | undefined {
+    if (devices.length === 0) {
+        return undefined;
+    }
+    const explicitSelected = preferredId
+        ? devices.find(d => d.id === preferredId || d.name === preferredId)
+        : undefined;
+    const primary = explicitSelected ?? pickTargetDevice(devices, '');
+    if (!primary || !primary.online) {
+        return primary;
+    }
+    if (!isNlkGamePhaseLive(primary.game?.phase)) {
+        return primary;
+    }
+    const nextIdleOnline = devices.find(
+        d => d.online && d.id !== primary.id && !isNlkGamePhaseLive(d.game?.phase)
+    );
+    return nextIdleOnline ?? primary;
+}
+
+/**
+ * 选择代码保存同步或全局热重载时的目标设备列表：
+ * - 指定了单台 deviceIdOverride 时，仅返回该设备；
+ * - 未指定时，优先返回全部“在线且正在运行游戏”的设备（支持多台真机/模拟器同时热重载），若无运行中设备则回退到当前选中的在线设备。
+ */
+export function pickSyncTargetDevices(
+    devices: readonly NlkDeviceSummary[],
+    preferredId: string,
+    deviceIdOverride?: string
+): NlkDeviceSummary[] {
+    if (deviceIdOverride) {
+        const matched = devices.find(
+            d => d.id === deviceIdOverride || d.name === deviceIdOverride
+        );
+        return matched ? [matched] : [];
+    }
+    const liveOnline = devices.filter(
+        d => d.online && isNlkGamePhaseLive(d.game?.phase)
+    );
+    if (liveOnline.length > 0) {
+        return liveOnline;
+    }
+    const single = pickTargetDevice(devices, preferredId);
+    return single && single.online ? [single] : [];
+}
+
+/**
  * 将 nlk exec 的结果格式化为便于阅读的多段文本
  */
 export function formatNlkExecOutput(result: NlkExecResult): string {
@@ -232,23 +698,47 @@ export function formatNlkExecOutput(result: NlkExecResult): string {
     return sections.join('\n');
 }
 
-/** 插件随附定制版 NetherLink MCDK 的独立 Android 包名（与官方原版 dev.netherlink 隔离并存） */
-export const NETHERLINK_ANDROID_PACKAGE = 'dev.netherlink.mcdk';
+/** 插件随附 MCDevBench 连接器的全新独立 Android 包名（与官方原版 dev.netherlink 及旧版 dev.netherlink.mcdk 彻底隔离并存） */
+export const NETHERLINK_ANDROID_PACKAGE = 'dev.mcdevbench.app';
+
+/** 旧版 v0.2.x 定制连接器 Android 包名（同样监听 47120，升级至 0.3.0 时应自动清理以避免双连接器同时抢占守护进程） */
+export const LEGACY_MCDK_ANDROID_PACKAGE = 'dev.netherlink.mcdk';
 
 /** USB 自动配对唤醒的显式 Activity 组件名 */
-export const NETHERLINK_LAUNCHER_COMPONENT = 'dev.netherlink.mcdk/dev.netherlink.app.LauncherActivity';
+export const NETHERLINK_LAUNCHER_COMPONENT = 'dev.mcdevbench.app/dev.netherlink.app.LauncherActivity';
 
-/** 定制版独立配对 URI 协议前缀 */
-export const NETHERLINK_PAIR_URI_PREFIX = 'netherlink-mcdk://pair?v=1';
+/** MCDevBench 独立配对 URI 协议前缀 */
+export const NETHERLINK_PAIR_URI_PREFIX = 'mcdevbench://pair?v=1';
 
 /** 定制版桌面守护进程独立默认监听端口（与官方原版 47100 隔离） */
 export const NETHERLINK_DEFAULT_PORT = 47120;
 
-/** 插件随附定制版 APK 文件名 */
-export const BUNDLED_NETHERLINK_APK_NAME = 'NetherLink-MCDK-0.2.4.apk';
+/** 插件随附定制版连接器 APK 文件名 */
+export const BUNDLED_NETHERLINK_APK_NAME = 'MCDevBench-0.3.0.apk';
 
-/** 插件随附增强版 NetherLink MCDK APK 的 Android versionCode（0.2.4 -> 9） */
-export const BUNDLED_NETHERLINK_VERSION_CODE = 9;
+/** 插件随附定制版 MCDevBench 连接器 APK 的 Android versionCode（0.3.0 独立包名版 + 密文远程配对链接自动识别 -> 20） */
+export const BUNDLED_NETHERLINK_VERSION_CODE = 20;
+
+/** 当前桌面端配套的最新手机端连接器语义化版本号（低于此版本时提示更新至新版 MCDevBench 连接器） */
+export const BUNDLED_NETHERLINK_MIN_AGENT_VERSION = '0.3.0';
+
+/**
+ * 判断设备上报的 agent_version 是否为旧版连接器（例如 v0.2.4 NetherLink MCDK）。
+ */
+export function isConnectorAgentOutdated(
+    agentVersion: string | undefined | null,
+    minVersion = BUNDLED_NETHERLINK_MIN_AGENT_VERSION
+): boolean {
+    if (typeof agentVersion !== 'string') {
+        return false;
+    }
+    const cleaned = agentVersion.trim().replace(/^v/i, '');
+    if (!cleaned) {
+        return false;
+    }
+    const cmp = compareSemver(cleaned, minVersion);
+    return cmp !== null && cmp < 0;
+}
 
 /**
  * 检测 adb install 输出是否为签名不一致或版本降级冲突（如设备已装官方原版签名 dev.netherlink）。
@@ -257,6 +747,92 @@ export function isApkSignatureConflictError(adbOutput: string): boolean {
     return /INSTALL_FAILED_UPDATE_INCOMPATIBLE|INSTALL_PARSE_FAILED_INCONSISTENT_CERTIFICATES|INSTALL_FAILED_VERSION_DOWNGRADE|signatures do not match/i.test(
         adbOutput
     );
+}
+
+/**
+ * 判断设备是否为通过 `nlk pc-agent` 接入的远程 Windows PC 节点。
+ */
+export function isRemoteWindowsPcDevice(
+    dev: Pick<NlkDeviceSummary, 'platform' | 'isRemotePc'> | undefined | null
+): boolean {
+    return Boolean(dev && (dev.isRemotePc === true || dev.platform === 'windows_pc'));
+}
+
+/**
+ * 将远程设备链路底层返回的英文错误消息本地化为用户易读提示。
+ */
+export function localizeRemotePcLinkError(
+    rawError: string | undefined | null,
+    isZh = true
+): string | null {
+    const text = (rawError || '').trim();
+    if (!text) {
+        return null;
+    }
+    if (!isZh) {
+        return text;
+    }
+    if (/link token was not accepted/i.test(text)) {
+        return '配对码或配对链接无效或已过期（主开发机可能已刷新配对码或解除了配对），请核对后重试';
+    }
+    if (/Timed out connecting to master PC/i.test(text)) {
+        return '连接主开发机超时，请检查主开发机 IP 地址、47120 端口与防火墙/异地组网状态';
+    }
+    if (/Encrypted pairing link is invalid or corrupted/i.test(text)) {
+        return '密文配对链接无效或已损坏，请在主开发机重新点击“复制远程配对链接”';
+    }
+    if (/Pairing rejected or timed out/i.test(text)) {
+        return '配对请求被拒绝或已超时，请在主开发机刷新配对码后重试';
+    }
+    return text;
+}
+
+/**
+ * 将 `nlk pc-agent status --json` 返回的 data 归一化为前端与宿主共享的 RemotePcAgentStatus。
+ */
+export function parseRemotePcAgentStatus(
+    data: Record<string, unknown> | undefined | null
+): RemotePcAgentStatus | null {
+    if (!data || typeof data !== 'object') {
+        return null;
+    }
+    const link = (data.link && typeof data.link === 'object' ? data.link : {}) as Record<string, unknown>;
+    const game = (data.game && typeof data.game === 'object' ? data.game : {}) as Record<string, unknown>;
+    const pairedPc = (data.paired_pc && typeof data.paired_pc === 'object'
+        ? data.paired_pc
+        : null) as Record<string, unknown> | null;
+    const rawLastErr = link.last_error as Record<string, unknown> | string | undefined;
+    const lastError =
+        typeof rawLastErr === 'string'
+            ? rawLastErr
+            : rawLastErr && typeof rawLastErr.message === 'string'
+              ? rawLastErr.message
+              : null;
+    const eps = Array.isArray(data.endpoints)
+        ? data.endpoints.filter((item): item is string => typeof item === 'string')
+        : [];
+    const endpoint =
+        typeof link.endpoint === 'string' && link.endpoint
+            ? link.endpoint
+            : eps.length > 0
+              ? eps[0]
+              : null;
+
+    return {
+        running: data.running === true,
+        configured: data.configured === true,
+        deviceId: typeof data.device_id === 'string' ? data.device_id : '',
+        deviceName: typeof data.device_name === 'string' ? data.device_name : '',
+        linkState: typeof link.state === 'string' ? link.state : data.running === true ? 'idle' : 'stopped',
+        endpoint,
+        pairedPcName: pairedPc && typeof pairedPc.name === 'string' ? pairedPc.name : null,
+        rttMs: typeof link.rtt_ms === 'number' ? link.rtt_ms : null,
+        gamePhase: typeof game.phase === 'string' ? game.phase : 'none',
+        worldName: typeof game.world_name === 'string' ? game.world_name : null,
+        mcdkAvailable: typeof data.mcdk_available === 'boolean' ? data.mcdk_available : undefined,
+        captureAvailable: typeof data.capture_available === 'boolean' ? data.capture_available : undefined,
+        lastError,
+    };
 }
 
 /**

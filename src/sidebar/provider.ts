@@ -5,8 +5,10 @@ import * as cp from 'child_process';
 import { getNonce } from '../utils';
 import { ensureMcdevDirectory } from '../utils/mcdevDirectory';
 import {
+    MCDEV_ROOT_SETTING_KEY,
     McdevConfigSnapshot,
     McdevConfigStore,
+    McdevGlobalSettings,
     getGlobalSettings,
     isDebugKeybindingField,
     migrateLegacyProjectDebugKeybindings,
@@ -16,8 +18,9 @@ import {
 } from '../config';
 import { McdkProcessManager, ParsedLogLine } from '../runtime';
 import { GameViewportPanel } from '../viewport/gameViewportPanel';
-import { NetherLinkManager, isNlkGamePhaseLive } from '../netherlink';
+import { NetherLinkManager, CrossPlatformRevealMode, decryptPairingUri, isNlkGamePhaseLive } from '../netherlink';
 import { BuiltinEmulatorManager, EmulatorDevicePreset, EmulatorGpuMode } from '../emulator';
+import { McpDeployManager } from '../mcp/mcpDeployManager';
 import { HostBridgeManager } from '../hostBridge';
 import {
     getGameExecutablePaths,
@@ -26,6 +29,13 @@ import {
 import { countRunningModpcProcesses } from '../debugger/ptvsd/processDetector';
 
 const GAME_COUNT_POLL_INTERVAL_MS = 2500;
+const CODE_REVIEW_TIMEOUT_MS = 90_000;
+
+export interface SidebarLaunchCallbacks {
+    readonly onRunPcGame?: () => Promise<void>;
+    readonly onLaunchGameDebugger?: () => Promise<void>;
+    readonly onStartBreakpointDebug?: () => Promise<void>;
+}
 
 /**
  * 侧边栏 Webview 提供者，用于可视化编辑 .mcdev.json
@@ -34,6 +44,7 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
     private _view?: vscode.WebviewView;
     private _activeWebview?: vscode.Webview;
     private _configSubscription?: vscode.Disposable;
+    private _workspaceFoldersSubscription?: vscode.Disposable;
     private _runtimeSubscriptions: vscode.Disposable[] = [];
     private _visibilitySubscription?: vscode.Disposable;
     private _reviewProcess?: cp.ChildProcess;
@@ -42,8 +53,13 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
     private _quickRefreshTimers: NodeJS.Timeout[] = [];
     private _lastPostedGameCount?: number;
     private _gameCountRefreshInFlight = false;
+    private _selfSaveDepth = 0;
+    private _boundWorkspacePath?: string;
+    private _lastGlobalSettings?: McdevGlobalSettings;
+    private _launchCallbacks?: SidebarLaunchCallbacks;
     private _hostBridgeManager?: HostBridgeManager;
     private _emulatorManager?: BuiltinEmulatorManager;
+    private _mcpDeployManager?: McpDeployManager;
     
     constructor(
         private readonly _extensionUri: vscode.Uri,
@@ -52,14 +68,61 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
         private readonly _viewportPanel?: GameViewportPanel,
         private readonly _netherLinkManager?: NetherLinkManager,
         hostBridgeManager?: HostBridgeManager,
-        emulatorManager?: BuiltinEmulatorManager
+        emulatorManager?: BuiltinEmulatorManager,
+        mcpDeployManager?: McpDeployManager
     ) {
         this._hostBridgeManager = hostBridgeManager;
         this._emulatorManager = emulatorManager;
+        this._mcpDeployManager = mcpDeployManager;
     }
 
     public setHostBridgeManager(manager: HostBridgeManager | undefined): void {
         this._hostBridgeManager = manager;
+    }
+
+    public setLaunchCallbacks(callbacks: SidebarLaunchCallbacks): void {
+        this._launchCallbacks = callbacks;
+    }
+
+    public revealDeviceManagement(mode: CrossPlatformRevealMode = 'devices'): void {
+        void vscode.commands.executeCommand('mcdev-tools.sidebar.focus').then(undefined, () => undefined);
+        if (this._activeWebview) {
+            void this._activeWebview.postMessage({
+                type: 'revealDeviceManagement',
+                mode,
+            });
+        }
+    }
+
+    public async handleRunCrossPlatform(): Promise<void> {
+        const manager = this._netherLinkManager;
+        if (!manager) {
+            return;
+        }
+        const readiness = manager.checkLaunchReadiness();
+        if (!readiness.ready) {
+            this.revealDeviceManagement(readiness.revealMode ?? 'devices');
+            if (readiness.message) {
+                void vscode.window.showWarningMessage(readiness.message);
+            }
+            return;
+        }
+        const targetDeviceId = readiness.targetDevice?.id;
+        try {
+            if (targetDeviceId && manager.getSnapshot().selectedDeviceId !== targetDeviceId) {
+                await manager.selectDevice(targetDeviceId);
+            }
+            await manager.launchGame({ fresh: false, deviceId: targetDeviceId });
+        } catch (err) {
+            const text = err instanceof Error ? err.message : String(err);
+            vscode.window.showErrorMessage(`NetherLink: ${text}`);
+            if (this._activeWebview) {
+                void this._activeWebview.postMessage({
+                    type: 'netherlinkState',
+                    snapshot: manager.getSnapshot(),
+                });
+            }
+        }
     }
 
     public resolveWebviewView(
@@ -90,6 +153,16 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
             this.setupRuntimeLogSubscriptions(webview);
             this.setupGameCountPolling(webviewView);
 
+            this._workspaceFoldersSubscription?.dispose();
+            this._workspaceFoldersSubscription = vscode.workspace.onDidChangeWorkspaceFolders(() => {
+                if (!this._activeWebview) {
+                    return;
+                }
+                this.configureWebview(this._activeWebview);
+                this.setupConfigSubscription(this._activeWebview);
+                void this.handleReady(this._activeWebview);
+            });
+
             // Clean up watcher when view is disposed
             webviewView.onDidDispose(() => {
                 this.dispose();
@@ -97,19 +170,6 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
         } catch (err) {
             console.error('resolveWebviewView top-level error', err);
         }
-    }
-
-    public resolveWebviewPanel(panel: vscode.WebviewPanel): void {
-        const webview = panel.webview;
-        this._activeWebview = webview;
-        this._lastPostedGameCount = undefined;
-        this.configureWebview(webview);
-        webview.html = this.getHtmlForWebview(webview);
-        this.setupMessageHandler(webview);
-        this.setupConfigSubscription(webview);
-        this.setupRuntimeLogSubscriptions(webview);
-        this.startGameCountTimer();
-        panel.onDidDispose(() => this.dispose());
     }
 
     public async refreshRunningGameCount(force = false): Promise<void> {
@@ -153,6 +213,8 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
         this._messageSubscription = undefined;
         this._configSubscription?.dispose();
         this._configSubscription = undefined;
+        this._workspaceFoldersSubscription?.dispose();
+        this._workspaceFoldersSubscription = undefined;
         for (const sub of this._runtimeSubscriptions.splice(0)) {
             sub.dispose();
         }
@@ -240,9 +302,21 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
             } else if (msg?.type === 'updateSkinPreview') {
                 await this.handleUpdateSkinPreview(webview, msg.path);
             } else if (msg?.type === 'runGame') {
-                await vscode.commands.executeCommand('mcdev-tools.runGame');
+                await this.commitPendingConfigIfPresent(webview, msg.pendingContent);
+                if (this._launchCallbacks?.onRunPcGame) {
+                    await this._launchCallbacks.onRunPcGame();
+                } else {
+                    await vscode.commands.executeCommand('mcdev-tools.runGame');
+                }
+            } else if (msg?.type === 'runCrossPlatform') {
+                await this.commitPendingConfigIfPresent(webview, msg.pendingContent);
+                await this.handleRunCrossPlatform();
             } else if (msg?.type === 'startDebug') {
-                await vscode.commands.executeCommand('mcdev-tools.startDebug');
+                await this.commitPendingConfigIfPresent(webview, msg.pendingContent);
+                await this._launchCallbacks?.onStartBreakpointDebug?.();
+            } else if (msg?.type === 'launchGameDebugger') {
+                await this.commitPendingConfigIfPresent(webview, msg.pendingContent);
+                await this._launchCallbacks?.onLaunchGameDebugger?.();
             } else if (msg?.type === 'browseGameExecutable') {
                 await this.handleBrowseGameExecutable(webview, msg.currentPath);
             } else if (msg?.type === 'getGameExecutablePaths') {
@@ -253,16 +327,6 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
                 await this.handleCodeReview(webview, msg);
             } else if (msg?.type === 'openReviewReport') {
                 await this.handleOpenReviewReport(msg.path);
-            } else if (msg?.type === 'openGameDebugger') {
-                await vscode.commands.executeCommand('mcdev-tools.openGameDebugger');
-            } else if (msg?.type === 'openPerfLimiter') {
-                await vscode.commands.executeCommand('mcdev-tools.openPerfLimiter');
-            } else if (msg?.type === 'launchGameDebugger') {
-                await vscode.commands.executeCommand('mcdev-tools.launchGameDebugger');
-            } else if (msg?.type === 'stopAllGames') {
-                await vscode.commands.executeCommand('mcdev-tools.stopAllGames');
-            } else if (msg?.type === 'openPluginSettings') {
-                await vscode.commands.executeCommand('workbench.action.openSettings', '@ext:Yolkcookie.mcdev-tools');
             } else if (msg?.type === 'clearRuntimeLogs') {
                 if (typeof msg.sessionId === 'string' && this._processManager) {
                     if (msg.removeIfExited) {
@@ -283,18 +347,16 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
                 if (typeof msg.sessionId === 'string') {
                     this._viewportPanel?.selectActiveSession(msg.sessionId);
                 }
-            } else if (msg?.type === 'dockAllGameViewports') {
+            } else if (msg?.type === 'dockGameSession') {
+                if (typeof msg.sessionId === 'string' && this._viewportPanel) {
+                    await this._viewportPanel.dockSession(msg.sessionId);
+                }
+            } else if (msg?.type === 'popOutGameSession') {
                 if (this._viewportPanel) {
-                    this._viewportPanel.dockAllAndOpenTab(
+                    await this._viewportPanel.popOutSession(
                         typeof msg.sessionId === 'string' ? msg.sessionId : undefined
                     );
-                } else {
-                    await vscode.commands.executeCommand('mcdev-tools.openGameViewport');
                 }
-            } else if (msg?.type === 'popOutAllGameViewports') {
-                this._viewportPanel?.popOutAllAndCloseTab();
-            } else if (msg?.type === 'calibrateGameViewport') {
-                await this._viewportPanel?.calibrateViewport();
             } else if (msg?.type === 'setHideSystemLogs') {
                 if (typeof msg.hide === 'boolean') {
                     await setGlobalHideSystemLogs(msg.hide);
@@ -313,6 +375,8 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
                 await this.handleNetherLinkAction(webview, msg);
             } else if (msg?.type === 'emulatorAction') {
                 await this.handleEmulatorAction(webview, msg);
+            } else if (msg?.type === 'mcpDeployAction') {
+                await this.handleMcpDeployAction(webview, msg);
             } else if (msg?.type === 'log') {
                 const prefix = `[Webview ${msg.level || 'log'}]`;
                 if (msg.level === 'error') {
@@ -347,6 +411,12 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
                 debugKeybindings: globalSettings.debugKeybindings,
                 gameExecutableDiscoverySupported: isGameExecutableDiscoverySupported
             });
+            if (this._mcpDeployManager) {
+                void webview.postMessage({
+                    type: 'mcpDeployState',
+                    snapshot: this._mcpDeployManager.getSnapshot(),
+                });
+            }
             return;
         }
 
@@ -396,6 +466,34 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
         }
     }
 
+    private async writeConfigWithSelfGuard(workspacePath: string, content: string) {
+        this._selfSaveDepth += 1;
+        try {
+            return await this._configStore.write(workspacePath, content);
+        } finally {
+            this._selfSaveDepth = Math.max(0, this._selfSaveDepth - 1);
+        }
+    }
+
+    private async commitPendingConfigIfPresent(webview: vscode.Webview, pendingContent: unknown): Promise<void> {
+        if (typeof pendingContent !== 'string') {
+            return;
+        }
+        const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
+        if (!workspaceFolder) {
+            return;
+        }
+        if (this._boundWorkspacePath && normalizeWorkspacePath(workspaceFolder.uri.fsPath) !== this._boundWorkspacePath) {
+            return;
+        }
+        try {
+            await this.writeConfigWithSelfGuard(workspaceFolder.uri.fsPath, pendingContent);
+            await webview.postMessage({ type: 'saved' });
+        } catch (e) {
+            console.warn('Pre-launch config save failed:', e);
+        }
+    }
+
     /**
      * 处理 save 消息（当且仅当存在非默认配置项时写入 .mcdev.json；全默认空对象时不生成并自动清理旧空文件）
      */
@@ -405,8 +503,12 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
             vscode.window.showErrorMessage('请先打开工作区以保存 .mcdev.json');
             return;
         }
+        if (this._boundWorkspacePath && normalizeWorkspacePath(workspaceFolder.uri.fsPath) !== this._boundWorkspacePath) {
+            await this.handleReady(webview);
+            return;
+        }
         try {
-            const result = await this._configStore.write(workspaceFolder.uri.fsPath, content);
+            const result = await this.writeConfigWithSelfGuard(workspaceFolder.uri.fsPath, content);
             await webview.postMessage({ type: 'saved' });
             if (result === 'written') {
                 vscode.window.showInformationMessage('.mcdev.json 已保存');
@@ -438,6 +540,22 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
         }
     }
 
+    private async buildSkinPreviewUri(webview: vscode.Webview, filePath: string): Promise<string | undefined> {
+        try {
+            const st = await fs.promises.stat(filePath);
+            if (!st.isFile()) {
+                return undefined;
+            }
+            if (st.size <= 2 * 1024 * 1024) {
+                const buf = await fs.promises.readFile(filePath);
+                return `data:image/png;base64,${buf.toString('base64')}`;
+            }
+            return webview.asWebviewUri(vscode.Uri.file(filePath)).toString();
+        } catch {
+            return undefined;
+        }
+    }
+
     /**
      * 处理皮肤文件选择
      */
@@ -456,12 +574,12 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
 
         if (result && result.length > 0) {
             const fileUri = result[0];
-            const webviewUri = webview.asWebviewUri(fileUri);
+            const previewUri = await this.buildSkinPreviewUri(webview, fileUri.fsPath);
 
             webview.postMessage({
                 type: 'skinSelected',
                 path: fileUri.fsPath,
-                previewUri: webviewUri.toString()
+                previewUri
             });
         }
     }
@@ -480,18 +598,11 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
             return;
         }
 
-        try {
-            let filePath = skinPath;
-            if (!path.isAbsolute(filePath)) {
-                filePath = path.join(workspaceFolder.uri.fsPath, filePath);
-            }
-            const fileUri = vscode.Uri.file(filePath);
-            const webviewUri = webview.asWebviewUri(fileUri);
-            webview.postMessage({ type: 'skinPreview', previewUri: webviewUri.toString() });
-        } catch (e) {
-            console.error('Failed to build skin preview URI:', e);
-            webview.postMessage({ type: 'skinPreview', previewUri: undefined });
-        }
+        const filePath = path.isAbsolute(skinPath.trim())
+            ? skinPath.trim()
+            : path.join(workspaceFolder.uri.fsPath, skinPath.trim());
+        const previewUri = await this.buildSkinPreviewUri(webview, filePath);
+        webview.postMessage({ type: 'skinPreview', previewUri });
     }
 
     /**
@@ -628,16 +739,31 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
             const child = cp.spawn(executablePath, args, {
                 cwd: workspacePath,
                 windowsHide: true,
-                stdio: ['ignore', 'pipe', 'pipe'],
+                stdio: ['ignore', 'ignore', 'pipe'],
             });
             this._reviewProcess = child;
             sendStatus('running');
+
+            const timeoutTimer = setTimeout(() => {
+                if (finished) return;
+                finished = true;
+                this._reviewProcess = undefined;
+                try {
+                    child.kill();
+                } catch {
+                    // ignore
+                }
+                sendStatus('error');
+                vscode.window.showErrorMessage('代码诊断超时（超过 90 秒），已自动终止。');
+            }, CODE_REVIEW_TIMEOUT_MS);
+            timeoutTimer.unref?.();
 
             child.stderr.on('data', (chunk: Buffer) => {
                 if (stderr.length < 32768) stderr += chunk.toString('utf8');
             });
 
             child.once('error', (error) => {
+                clearTimeout(timeoutTimer);
                 if (finished) return;
                 finished = true;
                 this._reviewProcess = undefined;
@@ -646,6 +772,7 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
             });
 
             child.once('close', (code) => {
+                clearTimeout(timeoutTimer);
                 if (finished) return;
                 finished = true;
                 this._reviewProcess = undefined;
@@ -657,23 +784,31 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
                     return;
                 }
 
-                try {
-                    const report = fs.readFileSync(reportPath, 'utf8');
-                    const overview = report.match(
-                        /^\|\s*\*\*\d+\*\*[^|]*\|\s*\*\*\d+\*\*[^|]*\|\s*\*\*(\d+)\*\*/m
-                    );
-                    if (!overview) {
-                        throw new Error('无法从 Markdown 概览中解析诊断数量。');
+                void (async () => {
+                    let fh: fs.promises.FileHandle | undefined;
+                    try {
+                        fh = await fs.promises.open(reportPath, 'r');
+                        const headBuf = Buffer.alloc(16384);
+                        const { bytesRead } = await fh.read(headBuf, 0, headBuf.length, 0);
+                        const reportHead = headBuf.subarray(0, bytesRead).toString('utf8');
+                        const overview = reportHead.match(
+                            /^\|\s*\*\*\d+\*\*[^|]*\|\s*\*\*\d+\*\*[^|]*\|\s*\*\*(\d+)\*\*/m
+                        );
+                        if (!overview) {
+                            throw new Error('无法从 Markdown 概览中解析诊断数量。');
+                        }
+                        const issueCount = Number.parseInt(overview[1], 10);
+                        sendStatus(issueCount > 0 ? 'issues' : 'clean', {
+                            issueCount,
+                            outputPath: reportPath,
+                        });
+                    } catch (error) {
+                        sendStatus('error');
+                        vscode.window.showErrorMessage(`诊断报告读取失败：${String(error)}`);
+                    } finally {
+                        await fh?.close().catch(() => undefined);
                     }
-                    const issueCount = Number.parseInt(overview[1], 10);
-                    sendStatus(issueCount > 0 ? 'issues' : 'clean', {
-                        issueCount,
-                        outputPath: reportPath,
-                    });
-                } catch (error) {
-                    sendStatus('error');
-                    vscode.window.showErrorMessage(`诊断报告读取失败：${String(error)}`);
-                }
+                })();
             });
         } catch (error) {
             this._reviewProcess = undefined;
@@ -742,31 +877,39 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
                 });
             }),
             vscode.workspace.onDidChangeConfiguration(evt => {
-                if (evt.affectsConfiguration('mcdev-tools.logFilter.hideSystemLogs')) {
+                if (!evt.affectsConfiguration(MCDEV_ROOT_SETTING_KEY)) {
+                    return;
+                }
+                const prev = this._lastGlobalSettings;
+                const next = getGlobalSettings();
+                this._lastGlobalSettings = next;
+
+                if (!prev || prev.hideSystemLogs !== next.hideSystemLogs) {
                     void webview.postMessage({
                         type: 'hideSystemLogsChanged',
-                        hideSystemLogs: getGlobalSettings().hideSystemLogs,
+                        hideSystemLogs: next.hideSystemLogs,
                     });
                 }
-                if (evt.affectsConfiguration('mcdev-tools.logFilter.enabled')) {
+                if (!prev || prev.logFilter.enabled !== next.logFilter.enabled) {
                     void webview.postMessage({
                         type: 'logFilterEnabledChanged',
-                        logFilterEnabled: getGlobalSettings().logFilter.enabled,
+                        logFilterEnabled: next.logFilter.enabled,
                     });
                 }
-                if (
-                    evt.affectsConfiguration('mcdev-tools.logFilter.rules') ||
-                    evt.affectsConfiguration('mcdev-tools.logFilter.mode') ||
-                    evt.affectsConfiguration('mcdev-tools.logFilter.keepError') ||
-                    evt.affectsConfiguration('mcdev-tools.logFilter.ignoreCase')
-                ) {
+                const filterRulesChanged =
+                    !prev ||
+                    prev.logFilter.mode !== next.logFilter.mode ||
+                    prev.logFilter.keepError !== next.logFilter.keepError ||
+                    prev.logFilter.ignoreCase !== next.logFilter.ignoreCase ||
+                    JSON.stringify(prev.logFilter.rules) !== JSON.stringify(next.logFilter.rules);
+                if (filterRulesChanged) {
                     this._processManager?.recomputeAllSessionFilters();
                     this.postInitialRuntimeSessions(webview);
                 }
-                if (evt.affectsConfiguration('mcdev-tools.debugKeybindings')) {
+                if (!prev || JSON.stringify(prev.debugKeybindings) !== JSON.stringify(next.debugKeybindings)) {
                     void webview.postMessage({
                         type: 'debugKeybindingsChanged',
-                        debugKeybindings: getGlobalSettings().debugKeybindings,
+                        debugKeybindings: next.debugKeybindings,
                     });
                 }
             })
@@ -776,6 +919,16 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
                 this._netherLinkManager.onDidChangeState(snapshot => {
                     void webview.postMessage({
                         type: 'netherlinkState',
+                        snapshot,
+                    });
+                })
+            );
+        }
+        if (this._mcpDeployManager) {
+            this._runtimeSubscriptions.push(
+                this._mcpDeployManager.onDidChangeState(snapshot => {
+                    void webview.postMessage({
+                        type: 'mcpDeployState',
                         snapshot,
                     });
                 })
@@ -821,11 +974,16 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
         this._configSubscription = undefined;
         const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
         if (!workspaceFolder) {
+            this._boundWorkspacePath = undefined;
             return;
         }
 
         const currentWorkspacePath = normalizeWorkspacePath(workspaceFolder.uri.fsPath);
+        this._boundWorkspacePath = currentWorkspacePath;
         this._configSubscription = this._configStore.onDidChange(async workspacePath => {
+            if (this._selfSaveDepth > 0) {
+                return;
+            }
             if (normalizeWorkspacePath(workspacePath) !== currentWorkspacePath) {
                 return;
             }
@@ -847,10 +1005,10 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
         const skinPath = snapshot.config.skin_info?.skin;
         let skinPreviewUri: string | undefined;
         if (snapshot.exists && typeof skinPath === 'string' && skinPath.trim()) {
-            const filePath = path.isAbsolute(skinPath)
-                ? skinPath
-                : path.join(workspaceFolder.uri.fsPath, skinPath);
-            skinPreviewUri = webview.asWebviewUri(vscode.Uri.file(filePath)).toString();
+            const filePath = path.isAbsolute(skinPath.trim())
+                ? skinPath.trim()
+                : path.join(workspaceFolder.uri.fsPath, skinPath.trim());
+            skinPreviewUri = await this.buildSkinPreviewUri(webview, filePath);
         }
 
         if (snapshot.exists && snapshot.config.debug_options) {
@@ -858,6 +1016,7 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
         }
 
         const globalSettings = getGlobalSettings();
+        this._lastGlobalSettings = globalSettings;
         await webview.postMessage({
             type: 'init',
             content: JSON.stringify(snapshot.config),
@@ -879,6 +1038,18 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
                 snapshot: this._netherLinkManager.getSnapshot(),
             });
             void this._netherLinkManager.refreshStatus(false);
+        }
+        if (this._mcpDeployManager) {
+            const mcpCfg = snapshot.config.mcp_server_config;
+            this._mcpDeployManager.setServerEndpointHint(
+                mcpCfg?.server_ip,
+                mcpCfg?.server_port,
+                mcpCfg?.auth_token
+            );
+            void webview.postMessage({
+                type: 'mcpDeployState',
+                snapshot: this._mcpDeployManager.getSnapshot(),
+            });
         }
         void this.refreshRunningGameCount(true);
     }
@@ -907,9 +1078,9 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
                     if (kind === 'world') {
                         await nlkManager?.reloadGame('world', deviceId);
                     } else if (kind === 'scripts') {
-                        await nlkManager?.syncMods('python');
+                        await nlkManager?.syncMods('python', deviceId);
                     } else if (kind === 'addons') {
-                        await nlkManager?.syncMods('addons');
+                        await nlkManager?.syncMods('addons', deviceId);
                     }
                     return;
                 }
@@ -1007,6 +1178,9 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
                 case 'closePairing':
                     manager.dismissPairing();
                     break;
+                case 'clearError':
+                    manager.clearError();
+                    break;
                 case 'setUsb':
                     await manager.setUsbRoute(Boolean(msg.enabled));
                     break;
@@ -1032,22 +1206,70 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
                     manager.requestManualCapture(typeof msg.deviceId === 'string' ? msg.deviceId : undefined);
                     break;
                 case 'launch':
-                    await manager.launchGame({ fresh: Boolean(msg.fresh) });
+                    await manager.launchGame({
+                        fresh: Boolean(msg.fresh),
+                        deviceId: typeof msg.deviceId === 'string' ? msg.deviceId : undefined,
+                    });
                     break;
                 case 'stop':
-                    await manager.stopGame();
+                    await manager.stopGame(typeof msg.deviceId === 'string' ? msg.deviceId : undefined);
                     break;
                 case 'sync':
-                    await manager.syncMods('auto');
+                    await manager.syncMods('auto', typeof msg.deviceId === 'string' ? msg.deviceId : undefined);
                     break;
                 case 'reload': {
                     const kind = msg.kind === 'addons' || msg.kind === 'world' ? msg.kind : 'python';
-                    await manager.reloadGame(kind);
+                    await manager.reloadGame(kind, typeof msg.deviceId === 'string' ? msg.deviceId : undefined);
                     break;
                 }
                 case 'apk':
                     await manager.installOrExportApk();
                     break;
+                case 'updateConnector':
+                    await manager.updateOrExportConnectorForDevice(
+                        typeof msg.deviceId === 'string' ? msg.deviceId : undefined
+                    );
+                    break;
+                case 'pairRemotePc':
+                    await manager.pairAsRemotePc(
+                        typeof msg.host === 'string' ? msg.host : '',
+                        typeof msg.code === 'string' ? msg.code : undefined,
+                        typeof msg.deviceName === 'string' ? msg.deviceName : undefined
+                    );
+                    break;
+                case 'reconnectRemotePc':
+                    await manager.reconnectRemotePc();
+                    break;
+                case 'disconnectRemotePc':
+                    await manager.disconnectRemotePc();
+                    break;
+                case 'setRemoteDeviceName':
+                    if (typeof msg.deviceName === 'string') {
+                        await manager.setLocalDeviceName(msg.deviceName);
+                    }
+                    break;
+                case 'copyText':
+                    if (typeof msg.text === 'string' && msg.text) {
+                        await vscode.env.clipboard.writeText(msg.text);
+                    }
+                    break;
+                case 'inspectClipboardPairingUri': {
+                    let clip = '';
+                    try {
+                        clip = (await vscode.env.clipboard.readText()) || '';
+                    } catch {
+                        clip = '';
+                    }
+                    const match = /(?:mcdevbench|netherlink(?:-mcdk)?):\/\/pair\?[^\s"'<>]+/i.exec(clip);
+                    if (match && match[0] && decryptPairingUri(match[0])) {
+                        await webview.postMessage({
+                            type: 'netherlinkClipboardPairUri',
+                            uri: match[0],
+                            manual: Boolean(msg.manual),
+                        });
+                    }
+                    break;
+                }
             }
         } catch (err) {
             const text = err instanceof Error ? err.message : String(err);
@@ -1056,6 +1278,40 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
                 type: 'netherlinkState',
                 snapshot: manager.getSnapshot(),
             });
+        }
+    }
+
+    private async handleMcpDeployAction(webview: vscode.Webview, msg: any): Promise<void> {
+        const mgr = this._mcpDeployManager;
+        if (!mgr) {
+            return;
+        }
+        const action = typeof msg?.action === 'string' ? msg.action : '';
+        switch (action) {
+            case 'refresh':
+                await webview.postMessage({
+                    type: 'mcpDeployState',
+                    snapshot: mgr.getSnapshot(),
+                });
+                break;
+            case 'installBridge':
+                await mgr.installBridge();
+                break;
+            case 'uninstallBridge':
+                await mgr.uninstallBridge();
+                break;
+            case 'copyConfig':
+                await mgr.copyConfigToClipboard();
+                break;
+            case 'openDir':
+                await mgr.openDeployDirectory();
+                break;
+            case 'openAssistantGithub':
+                await mgr.openAssistantGithub();
+                break;
+            case 'clearError':
+                mgr.clearError();
+                break;
         }
     }
 
@@ -1107,11 +1363,14 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
                 case 'installConnector':
                     await emu.installConnectorApk();
                     break;
+                case 'clearError':
+                    emu.clearError();
+                    break;
             }
         } catch (err) {
             const text = err instanceof Error ? err.message : String(err);
             const isZh = vscode.env.language.toLowerCase().startsWith('zh');
-            vscode.window.showErrorMessage(`${isZh ? '内置模拟器' : 'Built-in Emulator'}: ${text}`);
+            vscode.window.showErrorMessage(`${isZh ? '安卓模拟器' : 'Android Emulator'}: ${text}`);
             if (this._netherLinkManager) {
                 await webview.postMessage({
                     type: 'netherlinkState',
@@ -1141,7 +1400,7 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
     <meta charset="utf-8" />
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}'; style-src ${webview.cspSource} 'unsafe-inline'; font-src ${webview.cspSource}; img-src ${webview.cspSource} data:;">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>MC Dev Tools</title>
+    <title>MCDevBench</title>
     <link href="${codiconsUri}" rel="stylesheet" />
     <link href="${styleUri}" rel="stylesheet" />
 </head>

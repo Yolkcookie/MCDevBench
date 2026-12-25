@@ -1,19 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { i18n } from './i18n';
 import {
   ManagedRuntimeSession,
   NetherLinkSimulatorFrame,
   NetherLinkStateSnapshot,
   NetherLinkStreamCodecMode,
-  NlkExecResult,
-  NlkUiControl,
-  NlkUiQueryResult,
 } from './types';
 import {
   NetherLinkStreamPlayer,
   StreamRenderMetrics,
 } from './utils/netherlinkStreamPlayer';
 import { vscode } from './vscode';
+import { EmulatorMobileIcon } from './components/PlatformIcons';
 import './GameViewportApp.css';
 
 interface TouchRipple {
@@ -41,29 +38,8 @@ interface LiveTouchSession {
 
 const TOUCH_SLOP_PX = 5;
 const LIVE_TOUCH_KEEPALIVE_MS = 3000;
-
+const LIVE_TOUCH_MAX_HOLD_MS = 60_000;
 const NETHERLINK_PREFIX = 'netherlink-';
-
-const CODE_TEMPLATES: Array<{ labelZh: string; labelEn: string; side: 'client' | 'server'; code: string }> = [
-  {
-    labelZh: '服务端世界与玩家列表',
-    labelEn: 'Server Level & Players',
-    side: 'server',
-    code: 'import mod.server.extraServerApi as s\n_result = {"level": s.GetLevelId(), "players": s.GetPlayerList()}',
-  },
-  {
-    labelZh: '客户端顶层 UI 与本地玩家',
-    labelEn: 'Client Top UI & Player',
-    side: 'client',
-    code: 'import mod.client.extraClientApi as c\n_result = {"top_ui": c.GetTopUI(), "player": c.GetLocalPlayerId()}',
-  },
-  {
-    labelZh: '本地玩家脚下坐标',
-    labelEn: 'Local Player Position',
-    side: 'client',
-    code: 'import mod.client.extraClientApi as c\ncomp = c.GetEngineCompFactory().CreatePos(c.GetLocalPlayerId())\n_result = comp.GetFootPos()',
-  },
-];
 
 function extractDeviceId(sessionId?: string | null): string | null {
   if (typeof sessionId === 'string' && sessionId.startsWith(NETHERLINK_PREFIX)) {
@@ -80,12 +56,66 @@ function isEditableElement(target: EventTarget | null): boolean {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
 }
 
+function getSessionPlatformIcon(session: ManagedRuntimeSession): string {
+  if (session.platform === 'emulator') {
+    return 'codicon-vm';
+  }
+  if (session.platform === 'remote_pc' || session.platform === 'pc') {
+    return 'codicon-device-desktop';
+  }
+  if (session.platform === 'phone' || Boolean(extractDeviceId(session.id))) {
+    return 'codicon-device-mobile';
+  }
+  return 'codicon-device-desktop';
+}
+
+const PC_STREAM_KEY_MAP: Record<string, string> = {
+  KeyW: 'w',
+  KeyA: 'a',
+  KeyS: 's',
+  KeyD: 'd',
+  KeyE: 'e',
+  KeyQ: 'q',
+  KeyF: 'f',
+  KeyR: 'r',
+  KeyT: 't',
+  Space: 'space',
+  ShiftLeft: 'lshift',
+  ShiftRight: 'rshift',
+  ControlLeft: 'lctrl',
+  ControlRight: 'rctrl',
+  Escape: 'esc',
+  Enter: 'enter',
+  Backspace: 'backspace',
+  Tab: 'tab',
+  ArrowUp: 'up',
+  ArrowDown: 'down',
+  ArrowLeft: 'left',
+  ArrowRight: 'right',
+  Digit1: '1',
+  Digit2: '2',
+  Digit3: '3',
+  Digit4: '4',
+  Digit5: '5',
+  Digit6: '6',
+  Digit7: '7',
+  Digit8: '8',
+  Digit9: '9',
+  F1: 'f1',
+  F2: 'f2',
+  F3: 'f3',
+  F4: 'f4',
+  F5: 'f5',
+};
+
 export default function GameViewportApp() {
   const isZh = document.documentElement.lang.toLowerCase().startsWith('zh');
-  const t = i18n[isZh ? 'zh' : 'en'] || i18n.en;
+  const standaloneSessionId = document.body.dataset.standaloneSession || '';
+  const isStandalonePopout = Boolean(standaloneSessionId);
 
   const [sessions, setSessions] = useState<ManagedRuntimeSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [pcStreamingFallback, setPcStreamingFallback] = useState<boolean>(false);
   const [nlkSnapshot, setNlkSnapshot] = useState<NetherLinkStateSnapshot | null>(null);
   const [framesByDevice, setFramesByDevice] = useState<Record<string, NetherLinkSimulatorFrame>>({});
   const [debugKeybindings, setDebugKeybindings] = useState<Record<string, unknown>>({});
@@ -93,20 +123,11 @@ export default function GameViewportApp() {
   const [streamMetricsByDevice, setStreamMetricsByDevice] = useState<Record<string, StreamRenderMetrics>>({});
   const [legacyFallbackByDevice, setLegacyFallbackByDevice] = useState<Record<string, string>>({});
   const [dismissedApkBanner, setDismissedApkBanner] = useState(false);
-
-  // 右侧可选调试抽屉（默认收起，保持和本地电脑运行视口一致的纯净全画面）
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const [drawerTab, setDrawerTab] = useState<'ui' | 'exec'>('ui');
-  const [uiTree, setUiTree] = useState<NlkUiQueryResult | null>(null);
-  const [hoveredControl, setHoveredControl] = useState<NlkUiControl | null>(null);
-  const [uiSearchText, setUiSearchText] = useState('');
-  const [uiShowAll, setUiShowAll] = useState(false);
-
-  const [execSide, setExecSide] = useState<'client' | 'server'>('client');
-  const [execCode, setExecCode] = useState(CODE_TEMPLATES[0].code);
-  const [execOutput, setExecOutput] = useState('');
-  const [execResultMeta, setExecResultMeta] = useState<NlkExecResult | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionErrorsByDevice, setActionErrorsByDevice] = useState<Record<string, string>>({});
+  const [stageInnerSize, setStageInnerSize] = useState<{ width: number; height: number }>({
+    width: 0,
+    height: 0,
+  });
 
   const [ripples, setRipples] = useState<TouchRipple[]>([]);
 
@@ -117,30 +138,79 @@ export default function GameViewportApp() {
   const liveTouchRef = useRef<LiveTouchSession | null>(null);
   const rippleSeqRef = useRef(1);
   const lastKeyDispatchAtRef = useRef<Record<string, number>>({});
+  const pressedControlKeysRef = useRef<Set<string>>(new Set());
 
-  const runningSessions = useMemo(
-    () => sessions.filter((s) => s.state === 'running'),
-    [sessions],
-  );
+  const visibleSessions = useMemo(() => {
+    if (isStandalonePopout) {
+      return sessions.filter((s) => s.id === standaloneSessionId && s.state === 'running');
+    }
+    return sessions.filter((s) => s.state === 'running' && s.docked);
+  }, [sessions, isStandalonePopout, standaloneSessionId]);
 
-  const activeSession = useMemo(
-    () =>
-      runningSessions.find((s) => s.id === activeSessionId) ??
-      runningSessions[runningSessions.length - 1] ??
-      null,
-    [runningSessions, activeSessionId],
-  );
+  const activeSession: ManagedRuntimeSession | null = useMemo(() => {
+    if (isStandalonePopout) {
+      const fallbackSession: ManagedRuntimeSession = {
+        id: standaloneSessionId,
+        label: document.title || 'Mobile',
+        mcdkPid: 0,
+        platform: 'phone',
+        state: 'running',
+        exitCode: null,
+        startedAt: 0,
+        docked: false,
+        isDebug: false,
+        lineCount: 0,
+      };
+      return sessions.find((s) => s.id === standaloneSessionId) ?? fallbackSession;
+    }
+    return (
+      visibleSessions.find((s) => s.id === activeSessionId) ??
+      visibleSessions[visibleSessions.length - 1] ??
+      null
+    );
+  }, [isStandalonePopout, standaloneSessionId, sessions, visibleSessions, activeSessionId]);
 
   const activeNlkDeviceId = useMemo(
     () => extractDeviceId(activeSession?.id),
     [activeSession],
   );
+  const activeNlkDeviceIdRef = useRef<string | null>(activeNlkDeviceId);
+  activeNlkDeviceIdRef.current = activeNlkDeviceId;
 
   const isCrossPlatformTab = Boolean(activeNlkDeviceId);
-  const activeFrame = activeNlkDeviceId ? framesByDevice[activeNlkDeviceId] ?? null : null;
-  const activeStreamMetrics = activeNlkDeviceId ? streamMetricsByDevice[activeNlkDeviceId] ?? null : null;
-  const legacyReason = activeNlkDeviceId ? legacyFallbackByDevice[activeNlkDeviceId] ?? '' : '';
+  const activePcStreamDeviceId = useMemo(() => {
+    if (isCrossPlatformTab || !activeSession || activeSession.state !== 'running' || activeSession.mcdkPid <= 0) {
+      return null;
+    }
+    if (pcStreamingFallback || isStandalonePopout) {
+      return `pc:${activeSession.mcdkPid}`;
+    }
+    return null;
+  }, [isCrossPlatformTab, activeSession, pcStreamingFallback, isStandalonePopout]);
+  const isPcStreamTab = Boolean(activePcStreamDeviceId);
+  const activeStreamTargetId = activeNlkDeviceId ?? activePcStreamDeviceId;
+  const isLiveStreamSurface = isCrossPlatformTab || isPcStreamTab;
+
+  const activeFrame = activeStreamTargetId ? framesByDevice[activeStreamTargetId] ?? null : null;
+  const activeStreamMetrics = activeStreamTargetId ? streamMetricsByDevice[activeStreamTargetId] ?? null : null;
+  const legacyReason = activeStreamTargetId ? legacyFallbackByDevice[activeStreamTargetId] ?? '' : '';
   const isLegacyStreamFallback = Boolean(legacyReason);
+  const actionError = activeNlkDeviceId ? actionErrorsByDevice[activeNlkDeviceId] ?? null : null;
+
+  const clearCurrentActionError = useCallback(() => {
+    const devId = activeNlkDeviceIdRef.current;
+    if (!devId) {
+      return;
+    }
+    setActionErrorsByDevice((prev) => {
+      if (!(devId in prev)) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next[devId];
+      return next;
+    });
+  }, []);
 
   const activeNlkDevice = useMemo(() => {
     if (!nlkSnapshot || !activeNlkDeviceId) {
@@ -150,25 +220,30 @@ export default function GameViewportApp() {
   }, [nlkSnapshot, activeNlkDeviceId]);
 
   const inWorld = Boolean(
-    isCrossPlatformTab &&
-      (activeNlkDevice ? activeNlkDevice.online && activeNlkDevice.game?.phase === 'in_world' : activeSession?.state === 'running'),
+    isPcStreamTab
+      ? activeSession?.state === 'running'
+      : isCrossPlatformTab &&
+          (activeNlkDevice
+            ? activeNlkDevice.online && activeNlkDevice.game?.phase === 'in_world'
+            : activeSession?.state === 'running'),
   );
 
-  const rawCodecMode =
-    activeNlkDeviceId && nlkSnapshot?.deviceCodecModes?.[activeNlkDeviceId] !== undefined
-      ? nlkSnapshot.deviceCodecModes[activeNlkDeviceId]
-      : nlkSnapshot?.streamCodecMode;
+  const rawCodecMode = activeNlkDeviceId
+    ? (nlkSnapshot?.deviceCodecModes?.[activeNlkDeviceId] ?? 'auto')
+    : nlkSnapshot?.streamCodecMode;
   const desiredCodecMode: NetherLinkStreamCodecMode =
-    rawCodecMode === 'h265' || rawCodecMode === 'h264' || rawCodecMode === 'mjpeg'
-      ? rawCodecMode
-      : 'auto';
+    (activeNlkDevice?.isEmulator || activeNlkDevice?.isRemotePc) &&
+    (rawCodecMode === 'h265' || rawCodecMode === 'h264')
+      ? 'mjpeg'
+      : rawCodecMode === 'h265' || rawCodecMode === 'h264' || rawCodecMode === 'mjpeg'
+        ? rawCodecMode
+        : 'auto';
   const desiredCodecModeRef = useRef(desiredCodecMode);
   desiredCodecModeRef.current = desiredCodecMode;
 
-  const rawSelectedFps =
-    activeNlkDeviceId && nlkSnapshot?.deviceStreamFps?.[activeNlkDeviceId] !== undefined
-      ? nlkSnapshot.deviceStreamFps[activeNlkDeviceId]
-      : nlkSnapshot?.streamFps;
+  const rawSelectedFps = activeNlkDeviceId
+    ? (nlkSnapshot?.deviceStreamFps?.[activeNlkDeviceId] ?? 0)
+    : nlkSnapshot?.streamFps;
   const selectedFpsOption =
     rawSelectedFps !== undefined && [0, 60, 45, 30, 15].includes(rawSelectedFps) ? rawSelectedFps : 0;
 
@@ -179,7 +254,13 @@ export default function GameViewportApp() {
     if (selectedFpsOption > 0) {
       return selectedFpsOption;
     }
-    return activeNlkDevice?.route === 'usb' ? 50 : 35;
+    if (activeNlkDevice?.route === 'usb') {
+      return 50;
+    }
+    if (activeNlkDevice?.route === 'remote') {
+      return 25;
+    }
+    return 35;
   }, [selectedFpsOption, activeNlkDevice?.route]);
   const desiredStreamFpsRef = useRef(desiredStreamFps);
   desiredStreamFpsRef.current = desiredStreamFps;
@@ -190,19 +271,41 @@ export default function GameViewportApp() {
       return;
     }
     const rect = el.getBoundingClientRect();
-    if (rect.width >= 32 && rect.height >= 32) {
-      vscode.postMessage({
-        type: 'metrics',
-        anchorLeft: rect.left,
-        anchorTop: rect.top,
-        anchorWidth: rect.width,
-        anchorHeight: rect.height,
-        webviewWidth: window.innerWidth,
-        webviewHeight: window.innerHeight,
-        dpr: window.devicePixelRatio || 1,
-      });
-    }
+    const dpr = window.devicePixelRatio || 1;
+    setStageInnerSize((prev) => {
+      const innerW = Math.max(0, rect.width - 16);
+      const innerH = Math.max(0, rect.height - 16);
+      if (Math.abs(prev.width - innerW) < 0.5 && Math.abs(prev.height - innerH) < 0.5) {
+        return prev;
+      }
+      return { width: innerW, height: innerH };
+    });
+
+    const tooSmall = rect.width < 32 || rect.height < 32;
+    vscode.postMessage({
+      type: 'metrics',
+      anchorLeft: tooSmall ? 0 : rect.left,
+      anchorTop: tooSmall ? 0 : rect.top,
+      anchorWidth: tooSmall ? 0 : rect.width,
+      anchorHeight: tooSmall ? 0 : rect.height,
+      webviewWidth: window.innerWidth,
+      webviewHeight: window.innerHeight,
+      dpr,
+    });
   }, []);
+
+  // 指针经过主视口时顺带触发宿主光标坐标校准（彻底解决开启右侧栏/底部终端/左分屏时的偏移）
+  const handleStagePointerCalibrate = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    if (isStandalonePopout) {
+      return;
+    }
+    vscode.postMessage({
+      type: 'pointerCalibrate',
+      clientX: e.clientX,
+      clientY: e.clientY,
+      dpr: window.devicePixelRatio || 1,
+    });
+  }, [isStandalonePopout]);
 
   // 订阅宿主消息
   useEffect(() => {
@@ -215,6 +318,9 @@ export default function GameViewportApp() {
         case 'sessionsState':
           setSessions(Array.isArray(msg.sessions) ? (msg.sessions as ManagedRuntimeSession[]) : []);
           setActiveSessionId(typeof msg.activeSessionId === 'string' ? msg.activeSessionId : null);
+          if (typeof msg.pcStreamingFallback === 'boolean') {
+            setPcStreamingFallback(msg.pcStreamingFallback);
+          }
           window.requestAnimationFrame(() => sendMetrics());
           break;
         case 'requestMetrics':
@@ -234,16 +340,15 @@ export default function GameViewportApp() {
             }));
           }
           break;
-        case 'netherlinkUiTree':
-          setUiTree(msg.data as NlkUiQueryResult);
+        case 'netherlinkActionError': {
+          const devId =
+            (typeof msg.deviceId === 'string' && msg.deviceId) ||
+            activeNlkDeviceIdRef.current ||
+            'default';
+          const errText = typeof msg.error === 'string' ? msg.error : 'Operation failed';
+          setActionErrorsByDevice((prev) => ({ ...prev, [devId]: errText }));
           break;
-        case 'netherlinkExecResult':
-          setExecResultMeta(msg.result as NlkExecResult);
-          setExecOutput(typeof msg.formatted === 'string' ? msg.formatted : '');
-          break;
-        case 'netherlinkActionError':
-          setActionError(typeof msg.error === 'string' ? msg.error : 'Operation failed');
-          break;
+        }
         case 'debugKeybindings':
           if (msg.debugOptions && typeof msg.debugOptions === 'object') {
             setDebugKeybindings(msg.debugOptions as Record<string, unknown>);
@@ -258,7 +363,9 @@ export default function GameViewportApp() {
           }
           break;
         case 'netherlinkForceKeyframe':
-          streamPlayerRef.current?.requestKeyframe();
+          if (!msg.deviceId || msg.deviceId === activeNlkDeviceIdRef.current) {
+            streamPlayerRef.current?.requestKeyframe();
+          }
           break;
       }
     };
@@ -268,7 +375,7 @@ export default function GameViewportApp() {
     return () => window.removeEventListener('message', onMessage);
   }, [sendMetrics]);
 
-  // 监听主视口几何变化以对齐本地 PC 内嵌窗口
+  // 监听主视口几何与跨显示器 DPI 变化以对齐本地 PC 内嵌窗口
   useEffect(() => {
     const el = anchorRef.current;
     if (!el) {
@@ -280,22 +387,39 @@ export default function GameViewportApp() {
     ro.observe(el);
     ro.observe(document.documentElement);
 
+    let mqCleanup: (() => void) | undefined;
+    const watchDpr = () => {
+      mqCleanup?.();
+      if (typeof window.matchMedia !== 'function') {
+        return;
+      }
+      const mq = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+      const onDprChange = () => {
+        sendMetrics();
+        watchDpr();
+      };
+      mq.addEventListener('change', onDprChange);
+      mqCleanup = () => mq.removeEventListener('change', onDprChange);
+    };
+    watchDpr();
+
     sendMetrics();
     const t1 = window.setTimeout(sendMetrics, 60);
     const t2 = window.setTimeout(sendMetrics, 200);
     return () => {
       ro.disconnect();
+      mqCleanup?.();
       window.clearTimeout(t1);
       window.clearTimeout(t2);
     };
-  }, [sendMetrics, drawerOpen, isCrossPlatformTab]);
+  }, [sendMetrics, isCrossPlatformTab]);
 
-  // 建立 H.265 -> H.264 -> MJPEG 自适应实时画面流（仅在旧版 APK 不支持实时流时自动回退下方单帧轮询）
+  // 建立 H.265 -> H.264 -> MJPEG 自适应实时画面流（含 Remote-SSH 下 PC 后台窗口 MJPEG 流回退）
   useEffect(() => {
     if (
-      !isCrossPlatformTab ||
+      !isLiveStreamSurface ||
       !inWorld ||
-      !activeNlkDeviceId ||
+      !activeStreamTargetId ||
       !streamEndpoint ||
       isLegacyStreamFallback
     ) {
@@ -306,35 +430,39 @@ export default function GameViewportApp() {
       return;
     }
 
-    const devId = activeNlkDeviceId;
+    const devId = activeStreamTargetId;
     const player = new NetherLinkStreamPlayer(canvasEl, {
       onMetrics: (metrics) => {
         setStreamMetricsByDevice((prev) => ({ ...prev, [devId]: metrics }));
       },
       onLegacyFallbackRequired: (reason) => {
         setLegacyFallbackByDevice((prev) => ({ ...prev, [devId]: reason || 'legacy' }));
-        vscode.postMessage({
-          type: 'netherlinkStreamStatus',
-          deviceId: devId,
-          active: false,
-          fallbackCapture: true,
-        });
+        if (isCrossPlatformTab) {
+          vscode.postMessage({
+            type: 'netherlinkStreamStatus',
+            deviceId: devId,
+            active: false,
+            fallbackCapture: true,
+          });
+        }
       },
     });
 
     streamPlayerRef.current = player;
-    vscode.postMessage({
-      type: 'netherlinkStreamStatus',
-      deviceId: devId,
-      active: true,
-    });
+    if (isCrossPlatformTab) {
+      vscode.postMessage({
+        type: 'netherlinkStreamStatus',
+        deviceId: devId,
+        active: true,
+      });
+    }
     void player.connect({
       wsBaseUrl: streamEndpoint.wsUrl,
       token: streamEndpoint.token,
       deviceId: devId,
-      fps: desiredStreamFpsRef.current,
-      codecMode: desiredCodecModeRef.current,
-      maxEdge: 960,
+      fps: isPcStreamTab ? 24 : desiredStreamFpsRef.current,
+      codecMode: isPcStreamTab ? 'mjpeg' : desiredCodecModeRef.current,
+      maxEdge: isPcStreamTab ? 1280 : activeNlkDevice?.route === 'remote' ? 800 : 960,
     });
 
     return () => {
@@ -342,15 +470,24 @@ export default function GameViewportApp() {
         streamPlayerRef.current = null;
       }
       player.dispose();
-      vscode.postMessage({
-        type: 'netherlinkStreamStatus',
-        deviceId: devId,
-        active: false,
-      });
+      if (isCrossPlatformTab) {
+        vscode.postMessage({
+          type: 'netherlinkStreamStatus',
+          deviceId: devId,
+          active: false,
+        });
+      }
     };
-  }, [isCrossPlatformTab, inWorld, activeNlkDeviceId, streamEndpoint, isLegacyStreamFallback]);
+  }, [
+    isLiveStreamSurface,
+    isCrossPlatformTab,
+    isPcStreamTab,
+    inWorld,
+    activeStreamTargetId,
+    streamEndpoint,
+    isLegacyStreamFallback,
+  ]);
 
-  // 左侧面板切换编码模式或帧率档位时，动态热更新编码器与目标帧率
   useEffect(() => {
     streamPlayerRef.current?.updateTargetFps(desiredStreamFps);
   }, [desiredStreamFps]);
@@ -359,7 +496,7 @@ export default function GameViewportApp() {
     streamPlayerRef.current?.updateCodecMode(desiredCodecMode);
   }, [desiredCodecMode]);
 
-  // 旧版 APK 兼容保底：仅当实时流不可用（isLegacyStreamFallback）时启用单帧轮询
+  // 旧版 APK 兼容保底：仅当实时流不可用时启用单帧轮询
   useEffect(() => {
     if (!isCrossPlatformTab || !inWorld || !isLegacyStreamFallback) {
       return;
@@ -386,12 +523,8 @@ export default function GameViewportApp() {
     };
   }, [isCrossPlatformTab, inWorld, isLegacyStreamFallback, activeNlkDeviceId, lastFrameAt, lastCaptureElapsedMs]);
 
-  // 跨端测试标签激活时：支持键盘直接控制（WASD 移动、空格跳跃、方向键转视角、E 背包、Esc/Backspace 返回）
+  // 键盘快捷键与跨端控制（支持多键同按跟踪、失焦自动释放、PC 顶栏焦点热重载转发）
   useEffect(() => {
-    if (!isCrossPlatformTab || !inWorld) {
-      return;
-    }
-
     const shouldThrottle = (code: string, minIntervalMs: number): boolean => {
       const now = Date.now();
       const prev = lastKeyDispatchAtRef.current[code] ?? 0;
@@ -413,27 +546,61 @@ export default function GameViewportApp() {
         const pyKey = typeof debugKeybindings.reload_key === 'string' ? debugKeybindings.reload_key : '';
         const worldKey = typeof debugKeybindings.reload_world_key === 'string' ? debugKeybindings.reload_world_key : '';
         const addonKey = typeof debugKeybindings.reload_addon_key === 'string' ? debugKeybindings.reload_addon_key : '';
+        const shaderKey = typeof debugKeybindings.reload_shaders_key === 'string' ? debugKeybindings.reload_shaders_key : '';
 
-        if (crossKey && keyCodeStr === crossKey) {
+        const matchKind =
+          crossKey && keyCodeStr === crossKey
+            ? 'crossPlatformSync'
+            : pyKey && keyCodeStr === pyKey
+              ? 'scripts'
+              : worldKey && keyCodeStr === worldKey
+                ? 'world'
+                : addonKey && keyCodeStr === addonKey
+                  ? 'addons'
+                  : shaderKey && keyCodeStr === shaderKey
+                    ? 'shaders'
+                    : null;
+
+        if (matchKind) {
           e.preventDefault();
-          vscode.postMessage({ type: 'netherlinkHotReloadShortcut', deviceId: activeNlkDeviceId, kind: 'crossPlatformSync' });
+          if (isCrossPlatformTab) {
+            vscode.postMessage({
+              type: 'netherlinkHotReloadShortcut',
+              deviceId: activeNlkDeviceId,
+              kind: matchKind,
+            });
+          } else if (activeSession) {
+            vscode.postMessage({
+              type: 'pcHotReloadShortcut',
+              sessionId: activeSession.id,
+              kind: matchKind,
+            });
+          }
           return;
         }
-        if (pyKey && keyCodeStr === pyKey) {
+      }
+
+      const isRemotePcLiveStream = Boolean(
+        isPcStreamTab ||
+          (isCrossPlatformTab &&
+            activeNlkDevice?.isRemotePc &&
+            streamPlayerRef.current?.isConnected &&
+            !isLegacyStreamFallback),
+      );
+      if (isRemotePcLiveStream && inWorld) {
+        const mappedKey = PC_STREAM_KEY_MAP[e.code];
+        if (mappedKey) {
           e.preventDefault();
-          vscode.postMessage({ type: 'netherlinkHotReloadShortcut', deviceId: activeNlkDeviceId, kind: 'scripts' });
-          return;
+          if (!e.repeat) {
+            pressedControlKeysRef.current.add(e.code);
+            streamPlayerRef.current?.sendKey(mappedKey, 'down');
+          }
         }
-        if (worldKey && keyCodeStr === worldKey) {
-          e.preventDefault();
-          vscode.postMessage({ type: 'netherlinkHotReloadShortcut', deviceId: activeNlkDeviceId, kind: 'world' });
-          return;
-        }
-        if (addonKey && keyCodeStr === addonKey) {
-          e.preventDefault();
-          vscode.postMessage({ type: 'netherlinkHotReloadShortcut', deviceId: activeNlkDeviceId, kind: 'addons' });
-          return;
-        }
+        return;
+      }
+
+      if (!isCrossPlatformTab || !inWorld) {
+        return;
       }
 
       switch (e.code) {
@@ -442,6 +609,7 @@ export default function GameViewportApp() {
         case 'KeyS':
         case 'KeyD': {
           e.preventDefault();
+          pressedControlKeysRef.current.add(e.code);
           if (e.repeat && shouldThrottle(e.code, 420)) {
             return;
           }
@@ -477,6 +645,7 @@ export default function GameViewportApp() {
         case 'ArrowLeft':
         case 'ArrowRight': {
           e.preventDefault();
+          pressedControlKeysRef.current.add(e.code);
           if (e.repeat && shouldThrottle(e.code, 180)) {
             return;
           }
@@ -525,7 +694,13 @@ export default function GameViewportApp() {
     };
 
     const handleKeyUp = (e: KeyboardEvent) => {
-      if (isEditableElement(e.target)) {
+      if (isPcStreamTab || (isCrossPlatformTab && activeNlkDevice?.isRemotePc)) {
+        const mappedKey = PC_STREAM_KEY_MAP[e.code];
+        if (mappedKey && pressedControlKeysRef.current.has(e.code)) {
+          e.preventDefault();
+          pressedControlKeysRef.current.delete(e.code);
+          streamPlayerRef.current?.sendKey(mappedKey, 'up');
+        }
         return;
       }
       if (
@@ -539,17 +714,44 @@ export default function GameViewportApp() {
         e.code === 'ArrowRight'
       ) {
         delete lastKeyDispatchAtRef.current[e.code];
-        vscode.postMessage({ type: 'netherlinkKeyRelease', deviceId: activeNlkDeviceId });
+        pressedControlKeysRef.current.delete(e.code);
+        if (isCrossPlatformTab && pressedControlKeysRef.current.size === 0) {
+          vscode.postMessage({ type: 'netherlinkKeyRelease', deviceId: activeNlkDeviceId });
+        }
+      }
+    };
+
+    const releaseAllKeysOnBlur = () => {
+      if (pressedControlKeysRef.current.size > 0) {
+        pressedControlKeysRef.current.clear();
+        lastKeyDispatchAtRef.current = {};
+        if (isPcStreamTab || (isCrossPlatformTab && activeNlkDevice?.isRemotePc)) {
+          streamPlayerRef.current?.sendKey('', 'release_all');
+        } else if (isCrossPlatformTab && activeNlkDeviceId) {
+          vscode.postMessage({ type: 'netherlinkKeyRelease', deviceId: activeNlkDeviceId });
+        }
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
+    window.addEventListener('blur', releaseAllKeysOnBlur);
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
+      window.removeEventListener('blur', releaseAllKeysOnBlur);
+      releaseAllKeysOnBlur();
     };
-  }, [isCrossPlatformTab, inWorld, activeNlkDeviceId, debugKeybindings]);
+  }, [
+    isCrossPlatformTab,
+    isPcStreamTab,
+    isLegacyStreamFallback,
+    activeNlkDevice?.isRemotePc,
+    inWorld,
+    activeNlkDeviceId,
+    activeSession,
+    debugKeybindings,
+  ]);
 
   const spawnRipple = useCallback((x: number, y: number, kind: 'tap' | 'hold') => {
     const id = rippleSeqRef.current++;
@@ -559,7 +761,34 @@ export default function GameViewportApp() {
     }, 620);
   }, []);
 
-  const toNormalizedPoint = (clientX: number, clientY: number): [number, number] | null => {
+  // 计算精确贴合画面宽高比的外层画布尺寸（消除 width: 100% 造成的左右黑边偏移）
+  const liveVideoAspect = useMemo(() => {
+    const w = activeStreamMetrics?.fullWidth || activeStreamMetrics?.width || activeFrame?.width || 16;
+    const h = activeStreamMetrics?.fullHeight || activeStreamMetrics?.height || activeFrame?.height || 9;
+    return w > 0 && h > 0 ? w / h : 16 / 9;
+  }, [activeStreamMetrics, activeFrame]);
+
+  const fittedCanvasBoxStyle = useMemo((): React.CSSProperties => {
+    const availW = stageInnerSize.width;
+    const availH = stageInnerSize.height;
+    if (availW > 16 && availH > 16) {
+      let fitW = availW;
+      let fitH = fitW / liveVideoAspect;
+      if (fitH > availH) {
+        fitH = availH;
+        fitW = fitH * liveVideoAspect;
+      }
+      return {
+        width: `${Math.max(1, Math.floor(fitW))}px`,
+        height: `${Math.max(1, Math.floor(fitH))}px`,
+      };
+    }
+    return {
+      aspectRatio: `${liveVideoAspect}`,
+    };
+  }, [stageInnerSize, liveVideoAspect]);
+
+  const toNormalizedPoint = (clientX: number, clientY: number, clampOutside = false): [number, number] | null => {
     const el = canvasRef.current;
     if (!el) {
       return null;
@@ -568,8 +797,37 @@ export default function GameViewportApp() {
     if (rect.width <= 0 || rect.height <= 0) {
       return null;
     }
-    const x = Math.min(0.999, Math.max(0.001, (clientX - rect.left) / rect.width));
-    const y = Math.min(0.999, Math.max(0.001, (clientY - rect.top) / rect.height));
+
+    // 二次校验内部真实渲染内容矩形（处理首帧尚未更新 Metrics 时的 object-fit: contain 留边）
+    let contentLeft = rect.left;
+    let contentTop = rect.top;
+    let contentW = rect.width;
+    let contentH = rect.height;
+
+    const canvasEl = streamCanvasRef.current;
+    const mediaW = canvasEl && canvasEl.width > 0 ? canvasEl.width : activeFrame?.width ?? 0;
+    const mediaH = canvasEl && canvasEl.height > 0 ? canvasEl.height : activeFrame?.height ?? 0;
+    if (mediaW > 0 && mediaH > 0) {
+      const mediaAspect = mediaW / mediaH;
+      const boxAspect = rect.width / rect.height;
+      if (Math.abs(boxAspect - mediaAspect) > 0.01) {
+        if (boxAspect > mediaAspect) {
+          contentW = rect.height * mediaAspect;
+          contentLeft = rect.left + (rect.width - contentW) / 2;
+        } else {
+          contentH = rect.width / mediaAspect;
+          contentTop = rect.top + (rect.height - contentH) / 2;
+        }
+      }
+    }
+
+    const rawX = (clientX - contentLeft) / contentW;
+    const rawY = (clientY - contentTop) / contentH;
+    if (!clampOutside && (rawX < 0 || rawX > 1 || rawY < 0 || rawY > 1)) {
+      return null;
+    }
+    const x = Math.min(0.999, Math.max(0.001, rawX));
+    const y = Math.min(0.999, Math.max(0.001, rawY));
     return [x, y];
   };
 
@@ -592,18 +850,32 @@ export default function GameViewportApp() {
     }
   }, []);
 
+  // 切换窗口、隐藏标签页或失焦时立即释放触控，防止 3s 保活定时器使游戏内触控永久卡死
   useEffect(() => {
+    const onBlur = () => cleanupLiveTouchSession(true);
+    const onVisChange = () => {
+      if (document.hidden) {
+        cleanupLiveTouchSession(true);
+      }
+    };
+    window.addEventListener('blur', onBlur);
+    document.addEventListener('visibilitychange', onVisChange);
     return () => {
+      window.removeEventListener('blur', onBlur);
+      document.removeEventListener('visibilitychange', onVisChange);
       cleanupLiveTouchSession(true);
     };
   }, [cleanupLiveTouchSession, activeNlkDeviceId, inWorld]);
 
-  // 实时触控流：按下立即触发 ACTION_DOWN，拖动实时同步发送 ACTION_MOVE（无轨迹划线），松手立即触发 ACTION_UP
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!inWorld || e.button !== 0) {
       return;
     }
-    const pt = toNormalizedPoint(e.clientX, e.clientY);
+    // 单指实时触控通道：若已有主触控指按下，忽略第二指抢占避免第一指断触
+    if (liveTouchRef.current && liveTouchRef.current.pointerId !== e.pointerId) {
+      return;
+    }
+    const pt = toNormalizedPoint(e.clientX, e.clientY, false);
     if (!pt) {
       return;
     }
@@ -611,9 +883,9 @@ export default function GameViewportApp() {
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
-      // 忽略异常
+      // ignore
     }
-    setActionError(null);
+    clearCurrentActionError();
 
     const player = streamPlayerRef.current;
     const isLiveStreamTouch = Boolean(player && player.isConnected && !isLegacyStreamFallback);
@@ -639,6 +911,10 @@ export default function GameViewportApp() {
       player!.sendTouch('down', pt[0], pt[1]);
       session.keepAliveTimer = window.setInterval(() => {
         if (liveTouchRef.current === session) {
+          if (Date.now() - session.startedAt >= LIVE_TOUCH_MAX_HOLD_MS) {
+            cleanupLiveTouchSession(true);
+            return;
+          }
           streamPlayerRef.current?.sendTouch('move', session.curX, session.curY);
         }
       }, LIVE_TOUCH_KEEPALIVE_MS);
@@ -650,7 +926,7 @@ export default function GameViewportApp() {
     if (!session || session.pointerId !== e.pointerId) {
       return;
     }
-    const pt = toNormalizedPoint(e.clientX, e.clientY);
+    const pt = toNormalizedPoint(e.clientX, e.clientY, true);
     if (!pt) {
       return;
     }
@@ -684,7 +960,7 @@ export default function GameViewportApp() {
     if (!session || session.pointerId !== e.pointerId) {
       return;
     }
-    const pt = toNormalizedPoint(e.clientX, e.clientY) ?? [session.curX, session.curY];
+    const pt = toNormalizedPoint(e.clientX, e.clientY, true) ?? [session.curX, session.curY];
     const heldMs = Date.now() - session.startedAt;
     cleanupLiveTouchSession(false);
 
@@ -700,7 +976,6 @@ export default function GameViewportApp() {
       return;
     }
 
-    // 旧版未升级 APK 的兼容保底路径（同样无划线）
     const dist = Math.hypot(pt[0] - session.startX, pt[1] - session.startY);
     if (dist >= 0.035) {
       vscode.postMessage({
@@ -733,57 +1008,28 @@ export default function GameViewportApp() {
     cleanupLiveTouchSession(true);
   };
 
-  const queryUi = (overrideText?: string, overrideAll?: boolean) => {
-    setActionError(null);
-    vscode.postMessage({
-      type: 'netherlinkQueryUi',
-      deviceId: activeNlkDeviceId,
-      text: overrideText !== undefined ? overrideText : uiSearchText,
-      all: overrideAll !== undefined ? overrideAll : uiShowAll,
-      limit: 80,
-    });
-  };
-
-  const runExec = () => {
-    if (!execCode.trim()) {
-      return;
-    }
-    setActionError(null);
-    vscode.postMessage({
-      type: 'netherlinkExec',
-      deviceId: activeNlkDeviceId,
-      side: execSide,
-      code: execCode,
-    });
-  };
-
-  const highlightStyle = useMemo((): React.CSSProperties | null => {
-    const canvas = uiTree?.canvas;
-    const box = hoveredControl?.box;
-    if (!canvas || !box || canvas[0] <= 0 || canvas[1] <= 0) {
-      return null;
-    }
-    return {
-      left: `${(box[0] / canvas[0]) * 100}%`,
-      top: `${(box[1] / canvas[1]) * 100}%`,
-      width: `${(box[2] / canvas[0]) * 100}%`,
-      height: `${(box[3] / canvas[1]) * 100}%`,
-    };
-  }, [hoveredControl, uiTree]);
-
   return (
     <div className="gv-root">
-      {/* 统一多实例标签栏（同时容纳电脑本地运行实例与跨端测试实例） */}
+      {/* 统一多实例标签栏 */}
       <div className="gv-bar">
         <div className="gv-tabs" role="tablist">
-          {runningSessions.length === 0 ? (
+          {isStandalonePopout ? (
+            <div className="gv-tab active" style={{ cursor: 'default', paddingRight: 8 }}>
+              {activeSession?.platform === 'emulator' ? (
+                <EmulatorMobileIcon className="gv-tab-platform-icon" />
+              ) : (
+                <span className={`codicon ${activeSession ? getSessionPlatformIcon(activeSession) : 'codicon-device-mobile'} gv-tab-platform-icon`} />
+              )}
+              <span>{activeSession?.label || 'Mobile'}</span>
+              {activeNlkDevice?.name ? <span>· {activeNlkDevice.name}</span> : null}
+            </div>
+          ) : visibleSessions.length === 0 ? (
             <div className="gv-idle-label">
               <span className="gv-dot idle" />
-              <span>{isZh ? '游戏未在运行' : 'No Running Game'}</span>
+              <span>{isZh ? '暂无内嵌中的游戏实例' : 'No Docked Game Instance'}</span>
             </div>
           ) : (
-            runningSessions.map((s) => {
-              const isNlk = Boolean(extractDeviceId(s.id));
+            visibleSessions.map((s) => {
               const isActive = activeSession?.id === s.id;
               return (
                 <div
@@ -800,11 +1046,13 @@ export default function GameViewportApp() {
                     }
                   }}
                 >
-                  <span
-                    className={`codicon ${
-                      isNlk ? 'codicon-device-mobile' : 'codicon-device-desktop'
-                    } gv-tab-platform-icon`}
-                  />
+                  {s.platform === 'emulator' ? (
+                    <EmulatorMobileIcon className="gv-tab-platform-icon" />
+                  ) : (
+                    <span
+                      className={`codicon ${getSessionPlatformIcon(s)} gv-tab-platform-icon`}
+                    />
+                  )}
                   <span>{s.label}</span>
                   <button
                     type="button"
@@ -824,22 +1072,12 @@ export default function GameViewportApp() {
         </div>
 
         <div className="gv-bar-right">
-          {isCrossPlatformTab ? (
-            <>
-              <span className="gv-hint">
-                {isZh
-                  ? '鼠标点击/长按/实时拖动 · WASD 移动 · 方向键视角 · Space 跳跃 · E 背包 · Esc 返回'
-                  : 'Mouse tap/hold/drag · WASD move · Arrows look · Space jump · E bag · Esc back'}
-              </span>
-              <button
-                type="button"
-                className={`gv-drawer-toggle${drawerOpen ? ' active' : ''}`}
-                title={isZh ? '展开 / 收起跨端 UI 控件树与 Python 控制台' : 'Toggle Mobile UI Tree & Python Console'}
-                onClick={() => setDrawerOpen((v) => !v)}
-              >
-                <span className="codicon codicon-layout-sidebar-right" />
-              </button>
-            </>
+          {isLiveStreamSurface ? (
+            <span className="gv-hint">
+              {isZh
+                ? '鼠标点击/长按/实时拖动 · WASD 移动 · 方向键视角 · Space 跳跃 · E 背包 · Esc 返回'
+                : 'Mouse tap/hold/drag · WASD move · Arrows look · Space jump · E bag · Esc back'}
+            </span>
           ) : (
             <span className="gv-hint">{isZh ? '游戏内按 Esc 可释放鼠标光标' : 'Press Esc in-game to release cursor'}</span>
           )}
@@ -851,13 +1089,13 @@ export default function GameViewportApp() {
           <span className="codicon codicon-info" />
           <span>
             {isZh
-              ? '当前手机端 NetherLink 为旧版本，覆盖安装新版手机端 APK 即可启用 H.265 / H.264 实时流画面。'
-              : 'Update the mobile NetherLink APK to unlock H.265 / H.264 real-time streaming.'}
+              ? '当前手机端连接器为旧版本，更新至新版 MCDevBench 连接器即可启用 H.265 / H.264 实时流画面。'
+              : 'Update the mobile MCDevBench connector APK to unlock H.265 / H.264 real-time streaming.'}
           </span>
           <button
             type="button"
             className="gv-banner-action"
-            onClick={() => vscode.postMessage({ type: 'netherlinkInstallApk' })}
+            onClick={() => vscode.postMessage({ type: 'netherlinkInstallApk', deviceId: activeNlkDeviceId })}
           >
             {isZh ? '安装/导出新版 APK' : 'Update APK'}
           </button>
@@ -871,31 +1109,32 @@ export default function GameViewportApp() {
         <div className="gv-error-banner">
           <span className="codicon codicon-warning" />
           <span>{actionError}</span>
-          <button type="button" onClick={() => setActionError(null)}>
+          <button type="button" onClick={clearCurrentActionError}>
             <span className="codicon codicon-close" />
           </button>
         </div>
       )}
 
       {/* 主视口区 */}
-      <div className="gv-body">
+      <div className="gv-body" onPointerEnter={handleStagePointerCalibrate}>
         <div
           id="mcdk-viewport-anchor"
           ref={anchorRef}
           className="gv-stage"
           role="region"
           aria-label="MCDK_VIEWPORT_ANCHOR"
+          onPointerMove={
+            !isLiveStreamSurface
+              ? handleStagePointerCalibrate
+              : undefined
+          }
         >
-          {isCrossPlatformTab ? (
+          {isLiveStreamSurface ? (
             inWorld && streamEndpoint && !isLegacyStreamFallback ? (
               <div
                 ref={canvasRef}
                 className="gv-nlk-canvas is-live-stream"
-                style={{
-                  aspectRatio: `${activeStreamMetrics?.fullWidth || activeStreamMetrics?.width || 16} / ${
-                    activeStreamMetrics?.fullHeight || activeStreamMetrics?.height || 9
-                  }`,
-                }}
+                style={fittedCanvasBoxStyle}
                 onPointerDown={handlePointerDown}
                 onPointerMove={handlePointerMove}
                 onPointerUp={handlePointerUp}
@@ -911,12 +1150,6 @@ export default function GameViewportApp() {
                   </div>
                 )}
 
-                {highlightStyle && (
-                  <div className="gv-ui-highlight" style={highlightStyle}>
-                    <span>{hoveredControl?.text || hoveredControl?.path}</span>
-                  </div>
-                )}
-
                 {ripples.map((r) => (
                   <span
                     key={r.id}
@@ -929,7 +1162,7 @@ export default function GameViewportApp() {
               <div
                 ref={canvasRef}
                 className="gv-nlk-canvas"
-                style={{ aspectRatio: `${activeFrame.width} / ${activeFrame.height}` }}
+                style={fittedCanvasBoxStyle}
                 onPointerDown={handlePointerDown}
                 onPointerMove={handlePointerMove}
                 onPointerUp={handlePointerUp}
@@ -937,12 +1170,6 @@ export default function GameViewportApp() {
                 onLostPointerCapture={handlePointerCancel}
               >
                 <img src={activeFrame.imageDataUrl} alt="Cross-Platform Game Screen" draggable={false} />
-
-                {highlightStyle && (
-                  <div className="gv-ui-highlight" style={highlightStyle}>
-                    <span>{hoveredControl?.text || hoveredControl?.path}</span>
-                  </div>
-                )}
 
                 {ripples.map((r) => (
                   <span
@@ -971,16 +1198,16 @@ export default function GameViewportApp() {
                 </div>
               </div>
             )
-          ) : runningSessions.length === 0 ? (
+          ) : visibleSessions.length === 0 ? (
             <div className="gv-placeholder-card">
               <span className="codicon codicon-vm" />
               <div className="gv-placeholder-title">
-                {isZh ? '当前没有正在运行的游戏实例' : 'No Running Game Instance'}
+                {isZh ? '当前没有内嵌中的游戏实例' : 'No Docked Game Instance'}
               </div>
               <div className="gv-placeholder-desc">
                 {isZh
-                  ? '在左侧 MCDK 面板点击“运行游戏”或“跨端测试 → 启动测试”后，画面将自动在此标签页中展示。'
-                  : 'Launch a PC game or Cross-Platform Test from the MCDK sidebar to view it here.'}
+                  ? '在左侧 MCDevBench 面板点击“运行游戏 (PC)”或“运行游戏 (PE)”后，画面将自动在此标签页中展示。'
+                  : 'Launch a PC game or Cross-Platform Test from the MCDevBench sidebar to view it here.'}
               </div>
             </div>
           ) : (
@@ -997,193 +1224,6 @@ export default function GameViewportApp() {
             </div>
           )}
         </div>
-
-        {/* 可选折叠调试抽屉：手机 UI 控件树 & 双端 Python 执行 */}
-        {isCrossPlatformTab && drawerOpen && (
-          <aside className="gv-drawer">
-            <div className="gv-drawer-tabs">
-              <button
-                type="button"
-                className={drawerTab === 'ui' ? 'active' : ''}
-                onClick={() => setDrawerTab('ui')}
-              >
-                <span className="codicon codicon-inspect" />
-                <span>{isZh ? 'UI 控件树' : 'UI Tree'}</span>
-              </button>
-              <button
-                type="button"
-                className={drawerTab === 'exec' ? 'active' : ''}
-                onClick={() => setDrawerTab('exec')}
-              >
-                <span className="codicon codicon-code" />
-                <span>{isZh ? 'Python 执行' : 'Python'}</span>
-              </button>
-            </div>
-
-            {drawerTab === 'ui' ? (
-              <div className="gv-drawer-pane">
-                <div className="gv-ui-search-row">
-                  <input
-                    type="text"
-                    value={uiSearchText}
-                    onChange={(e) => setUiSearchText(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && inWorld) {
-                        queryUi();
-                      }
-                    }}
-                    placeholder={isZh ? '按文字过滤控件...' : 'Filter controls...'}
-                  />
-                  <button type="button" className="btn-primary" disabled={!inWorld} onClick={() => queryUi()}>
-                    <span className="codicon codicon-refresh" />
-                  </button>
-                </div>
-
-                <div className="gv-ui-filter-bar">
-                  <label className="gv-inline-check">
-                    <input
-                      type="checkbox"
-                      checked={uiShowAll}
-                      onChange={(e) => {
-                        const next = e.target.checked;
-                        setUiShowAll(next);
-                        if (inWorld) {
-                          queryUi(uiSearchText, next);
-                        }
-                      }}
-                    />
-                    <span>{isZh ? '包含非交互节点' : 'Include non-interactive'}</span>
-                  </label>
-                  {uiTree && (
-                    <small>
-                      {uiTree.controls.length} / {uiTree.count}
-                    </small>
-                  )}
-                </div>
-
-                <div className="gv-ui-list">
-                  {!uiTree ? (
-                    <div className="gv-pane-empty">
-                      {isZh
-                        ? '点击右上角刷新枚举当前可见控件，悬停可在画面高亮触控边界。'
-                        : 'Click refresh to inspect visible controls and highlight bounds.'}
-                    </div>
-                  ) : uiTree.controls.length === 0 ? (
-                    <div className="gv-pane-empty">
-                      {isZh ? '未找到匹配的可见控件' : 'No matching visible controls'}
-                    </div>
-                  ) : (
-                    uiTree.controls.map((ctrl) => (
-                      <div
-                        key={ctrl.path}
-                        className="gv-ui-item"
-                        onMouseEnter={() => setHoveredControl(ctrl)}
-                        onMouseLeave={() => setHoveredControl((prev) => (prev?.path === ctrl.path ? null : prev))}
-                      >
-                        <div className="gv-ui-item-head">
-                          <span className="gv-ui-type">{ctrl.type}</span>
-                          {ctrl.text && <strong className="gv-ui-text">{ctrl.text}</strong>}
-                          <button
-                            type="button"
-                            className="gv-ui-click-btn"
-                            disabled={!inWorld}
-                            onClick={() =>
-                              vscode.postMessage({
-                                type: 'netherlinkClickUi',
-                                deviceId: activeNlkDeviceId,
-                                path: ctrl.path,
-                                screen: uiTree.screen,
-                                all: uiShowAll,
-                              })
-                            }
-                          >
-                            {isZh ? '点击' : 'Click'}
-                          </button>
-                        </div>
-                        <div className="gv-ui-path" title={ctrl.path}>
-                          {ctrl.path}
-                        </div>
-                      </div>
-                    ))
-                  )}
-                </div>
-              </div>
-            ) : (
-              <div className="gv-drawer-pane">
-                <div className="gv-segmented">
-                  <button
-                    type="button"
-                    className={execSide === 'client' ? 'active' : ''}
-                    onClick={() => setExecSide('client')}
-                  >
-                    {t.hostBridgeClient}
-                  </button>
-                  <button
-                    type="button"
-                    className={execSide === 'server' ? 'active' : ''}
-                    onClick={() => setExecSide('server')}
-                  >
-                    {t.hostBridgeServer}
-                  </button>
-                </div>
-
-                <div className="gv-template-chips">
-                  {CODE_TEMPLATES.map((tpl) => (
-                    <button
-                      key={tpl.labelEn}
-                      type="button"
-                      className="nl-preset-chip"
-                      onClick={() => {
-                        setExecSide(tpl.side);
-                        setExecCode(tpl.code);
-                      }}
-                    >
-                      {isZh ? tpl.labelZh : tpl.labelEn}
-                    </button>
-                  ))}
-                </div>
-
-                <textarea
-                  className="gv-code-editor"
-                  value={execCode}
-                  onChange={(e) => setExecCode(e.target.value)}
-                  onKeyDown={(e) => {
-                    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && inWorld) {
-                      e.preventDefault();
-                      runExec();
-                    }
-                  }}
-                  placeholder={isZh ? '输入 Python 2 代码（赋值给 _result 可取回返回值）' : 'Enter Python code...'}
-                />
-
-                <div className="gv-exec-actions">
-                  <small>Ctrl+Enter</small>
-                  <button type="button" className="btn-primary" disabled={!inWorld} onClick={runExec}>
-                    <span className="codicon codicon-play" />
-                    <span>{t.hostBridgeExecute}</span>
-                  </button>
-                </div>
-
-                <div className="gv-exec-output">
-                  <div className="gv-exec-output-head">
-                    <span>
-                      {t.hostBridgeResult}
-                      {execResultMeta?.duration_ms !== undefined ? ` (${execResultMeta.duration_ms} ms)` : ''}
-                    </span>
-                    {execOutput && (
-                      <button type="button" className="btn-icon" onClick={() => setExecOutput('')}>
-                        <span className="codicon codicon-clear-all" />
-                      </button>
-                    )}
-                  </div>
-                  <pre className={execResultMeta?.exception ? 'has-error' : ''}>
-                    {execOutput || t.hostBridgeNoResult}
-                  </pre>
-                </div>
-              </div>
-            )}
-          </aside>
-        )}
       </div>
     </div>
   );
