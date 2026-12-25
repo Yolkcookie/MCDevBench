@@ -46,7 +46,8 @@ function resolveCodeCli() {
 
 async function buildPackageAndInstall() {
     const pkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf8'));
-    const vsixName = `${pkg.name}-${pkg.version}.vsix`;
+    const baseLabel = String(pkg.displayName || 'MCDevBench').replace(/[^A-Za-z0-9._-]+/g, '') || 'MCDevBench';
+    const vsixName = `${baseLabel}-${pkg.version}.vsix`;
     const vsixPath = path.join(ROOT_DIR, vsixName);
     const localVsceBin = path.join(
         ROOT_DIR,
@@ -55,7 +56,18 @@ async function buildPackageAndInstall() {
         IS_WIN ? 'vsce.cmd' : 'vsce'
     );
 
-    console.log(`\n[mcdev-tools] 正在编译并打包 ${vsixName} ...`);
+    // 自动清理根目录下旧命名的 mcdev-tools-*.vsix 构建产物
+    try {
+        for (const entry of fs.readdirSync(ROOT_DIR)) {
+            if (/^mcdev-tools-.*\.vsix$/i.test(entry)) {
+                fs.rmSync(path.join(ROOT_DIR, entry), { force: true });
+            }
+        }
+    } catch {
+        // ignore
+    }
+
+    console.log(`\n[MCDevBench] 正在编译并打包 ${vsixName} ...`);
     if (fs.existsSync(localVsceBin)) {
         // vsce package 会自动触发 package.json 中的 vscode:prepublish (compile + compile:webview)
         await runCommand(`"${localVsceBin}"`, ['package', '--out', `"${vsixPath}"`]);
@@ -65,16 +77,24 @@ async function buildPackageAndInstall() {
     }
 
     const codeCli = resolveCodeCli();
-    if (pkg.publisher && pkg.publisher.toLowerCase() !== 'dofes') {
-        const listRes = cp.spawnSync(`${codeCli} --list-extensions`, { encoding: 'utf8', shell: true });
-        if (listRes.status === 0 && (listRes.stdout || '').toLowerCase().includes('dofes.mcdev-tools')) {
-            console.log('[mcdev-tools] 检测到旧发布者扩展 dofes.mcdev-tools，正在自动卸载以避免命令冲突...');
-            cp.spawnSync(`${codeCli} --uninstall-extension dofes.mcdev-tools`, { stdio: 'inherit', shell: true });
+    const selfId = `${String(pkg.publisher || '').toLowerCase()}.${String(pkg.name || '').toLowerCase()}`;
+    const legacyExtIds = ['dofes.mcdev-tools', 'yolkcookie.mcdev-tools'].filter(id => id !== selfId);
+    const listRes = cp.spawnSync(`${codeCli} --list-extensions`, { encoding: 'utf8', shell: true });
+    if (listRes.status === 0 && listRes.stdout) {
+        const installedLower = listRes.stdout
+            .split(/\r?\n/)
+            .map(s => s.trim().toLowerCase())
+            .filter(Boolean);
+        for (const legacyId of legacyExtIds) {
+            if (installedLower.includes(legacyId)) {
+                console.log(`[MCDevBench] 检测到旧扩展 ID ${legacyId}，正在自动卸载以避免命令与面板冲突...`);
+                cp.spawnSync(`${codeCli} --uninstall-extension ${legacyId}`, { stdio: 'inherit', shell: true });
+            }
         }
     }
-    console.log(`[mcdev-tools] 正在安装扩展到 VS Code (${vsixName}) ...`);
+    console.log(`[MCDevBench] 正在安装扩展到 VS Code (${vsixName}) ...`);
     await runCommand(codeCli, ['--install-extension', `"${vsixPath}"`, '--force']);
-    console.log(`[mcdev-tools] 编译并自动安装完成: ${pkg.publisher}.${pkg.name}@${pkg.version}`);
+    console.log(`[MCDevBench] 编译并自动安装完成: ${pkg.publisher}.${pkg.name}@${pkg.version}`);
 }
 
 function startWatchMode() {

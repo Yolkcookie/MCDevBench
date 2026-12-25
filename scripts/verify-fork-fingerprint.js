@@ -43,7 +43,7 @@ const pkgRepoUrl = String((pkg.repository && pkg.repository.url) || pkg.reposito
 const UPSTREAM_EDITION_ID = 'MCDevBench-' + 'Yolkcookie';
 const UPSTREAM_SECRET = 'Yolkcookie::' + 'MCDevBench::EditionFingerprintSecret::v2';
 const UPSTREAM_PUBLISHER = 'Yolkcookie';
-const UPSTREAM_REPO_SLUG = 'Yolkcookie/' + 'MCDevTool';
+const UPSTREAM_REPO_SLUG = 'Yolkcookie/' + 'MCDevBench';
 
 const isForkedIdentity =
     pkgPublisher.toLowerCase() !== UPSTREAM_PUBLISHER.toLowerCase() ||

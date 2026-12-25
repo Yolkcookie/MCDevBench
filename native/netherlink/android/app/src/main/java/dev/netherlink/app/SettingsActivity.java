@@ -132,7 +132,7 @@ public final class SettingsActivity extends NlActivity {
                 R.drawable.ic_link,
                 p.accent,
                 "开源仓库（GitHub）",
-                "github.com/Yolkcookie/MCDevTool · 长按复制链接",
+                "github.com/Yolkcookie/MCDevBench · 长按复制链接",
                 null,
                 v -> openUrl(GITHUB_URL)
         );

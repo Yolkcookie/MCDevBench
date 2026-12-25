@@ -2,7 +2,7 @@ import * as https from 'https';
 import { compareSemver, getCurrentExtensionVersion } from '../config/versionFingerprint';
 
 export const MCDEVBENCH_REPO_OWNER = 'Yolkcookie';
-export const MCDEVBENCH_REPO_NAME = 'MCDevTool';
+export const MCDEVBENCH_REPO_NAME = 'MCDevBench';
 export const MCDEVBENCH_GITHUB_URL = `https://github.com/${MCDEVBENCH_REPO_OWNER}/${MCDEVBENCH_REPO_NAME}`;
 export const MCDEVBENCH_RELEASES_URL = `${MCDEVBENCH_GITHUB_URL}/releases`;
 export const MCDEVBENCH_LATEST_RELEASE_API = `https://api.github.com/repos/${MCDEVBENCH_REPO_OWNER}/${MCDEVBENCH_REPO_NAME}/releases/latest`;

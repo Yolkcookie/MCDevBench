@@ -43,24 +43,41 @@ export async function checkAndNotifyLegacyUpgradeOnActivate(options: {
     const isZh = vscode.env.language.toLowerCase().startsWith('zh');
     const currentVersion = getCurrentExtensionVersion();
 
-    // 1. 检测是否同时启用了旧版冲突扩展（如 Dofes.mcdev-tools）
+    // 1. 检测是否同时启用了旧版冲突扩展（如旧扩展 ID Yolkcookie.mcdev-tools 或 Dofes.mcdev-tools）
     const selfId = context.extension.id.toLowerCase();
-    const conflictingLegacyExt = vscode.extensions.all.find(ext => {
+    const conflictingLegacyExts = vscode.extensions.all.filter(ext => {
         const id = ext.id.toLowerCase();
-        return id !== selfId && (id === 'dofes.mcdev-tools' || id.endsWith('.mcdev-tools'));
+        return id !== selfId && (id === 'dofes.mcdev-tools' || id === 'yolkcookie.mcdev-tools' || id.endsWith('.mcdev-tools'));
     });
-    if (conflictingLegacyExt) {
+    if (conflictingLegacyExts.length > 0) {
+        const legacyIdList = conflictingLegacyExts.map(e => e.id).join(', ');
+        const uninstallBtn = isZh ? '一键卸载旧版并重载' : 'Uninstall Legacy & Reload';
         const openExtBtn = isZh ? '管理冲突扩展' : 'Manage Extensions';
         void vscode.window
             .showWarningMessage(
                 isZh
-                    ? `[MCDevBench] 检测到同时安装了旧版扩展 "${conflictingLegacyExt.id}"，建议禁用或卸载旧版以避免命令与调试端口冲突。`
-                    : `[MCDevBench] Legacy extension "${conflictingLegacyExt.id}" is also installed. Please disable or uninstall it to avoid conflicts.`,
+                    ? `[MCDevBench] 检测到同时安装了旧版扩展 (${legacyIdList})。由于新版已启用独立扩展 ID "Yolkcookie.mcdevbench"，请卸载旧版以避免命令与调试端口冲突。`
+                    : `[MCDevBench] Legacy extension (${legacyIdList}) is still installed alongside "Yolkcookie.mcdevbench". Please uninstall the legacy extension to avoid conflicts.`,
+                uninstallBtn,
                 openExtBtn
             )
-            .then(picked => {
-                if (picked === openExtBtn) {
-                    void vscode.commands.executeCommand('workbench.extensions.search', conflictingLegacyExt.id);
+            .then(async picked => {
+                if (picked === uninstallBtn) {
+                    try {
+                        for (const ext of conflictingLegacyExts) {
+                            await vscode.commands.executeCommand('workbench.extensions.uninstallExtension', ext.id);
+                        }
+                        await vscode.commands.executeCommand('workbench.action.reloadWindow');
+                    } catch (err) {
+                        void vscode.window.showErrorMessage(
+                            isZh
+                                ? `自动卸载旧版扩展失败: ${err instanceof Error ? err.message : String(err)}`
+                                : `Failed to uninstall legacy extension: ${err instanceof Error ? err.message : String(err)}`
+                        );
+                        void vscode.commands.executeCommand('workbench.extensions.search', conflictingLegacyExts[0].id);
+                    }
+                } else if (picked === openExtBtn) {
+                    void vscode.commands.executeCommand('workbench.extensions.search', conflictingLegacyExts[0].id);
                 }
             });
     }
@@ -560,7 +577,7 @@ function buildSimpleAboutAndLicenseHtml(params: {
       <img src="${iconUri}" alt="MCDevBench" />
       <div class="header-info">
         <h1>MCDevBench (MCDB) <span class="ver">v${escapeHtml(version)}</span></h1>
-        <p>基于 MCDevTool 与 NetherLink 深度整合的网易我的世界 PC/PE 多平台一体化 VS Code 研发工作台。</p>
+        <p>基于 MCDevTool 与 NetherLink 深度整合的网易《我的世界》PC / PE / 远程设备一体化 VS Code 研发工作台。</p>
         <div class="actions">
           <button id="btnCheckUpdate">检查更新</button>
           <button class="secondary" id="btnOpenGithub">GitHub 仓库</button>

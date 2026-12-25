@@ -21,9 +21,9 @@ import dev.netherlink.BuildConfig;
  * 手机端在线检查更新器：请求 GitHub Releases API 比对当前 APK 版本与最新发布版本。
  */
 public final class UpdateChecker {
-    public static final String GITHUB_REPO_URL = "https://github.com/Yolkcookie/MCDevTool";
+    public static final String GITHUB_REPO_URL = "https://github.com/Yolkcookie/MCDevBench";
     public static final String RELEASES_PAGE_URL = GITHUB_REPO_URL + "/releases";
-    private static final String LATEST_API_URL = "https://api.github.com/repos/Yolkcookie/MCDevTool/releases/latest";
+    private static final String LATEST_API_URL = "https://api.github.com/repos/Yolkcookie/MCDevBench/releases/latest";
 
     public enum Status { UP_TO_DATE, UPDATE_AVAILABLE, NO_RELEASE, ERROR }
 

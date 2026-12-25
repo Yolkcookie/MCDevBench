@@ -1,14 +1,14 @@
 {
-    "name": "mcdev-tools",
+    "name": "mcdevbench",
     "displayName": "MCDevBench",
-    "description": "基于 MCDevTool 与 NetherLink 深度整合的网易我的世界 PC/PE 多平台一体化 VS Code 研发工作台。",
+    "description": "基于 MCDevTool 与 NetherLink 深度整合的网易《我的世界》PC / PE / 远程设备一体化 VS Code 研发工作台。",
     "version": "0.3.0",
     "license": "MIT AND BSD-3-Clause",
     "author": "Yolkcookie",
     "publisher": "Yolkcookie",
     "repository": {
         "type": "git",
-        "url": "https://github.com/Yolkcookie/MCDevTool"
+        "url": "https://github.com/Yolkcookie/MCDevBench"
     },
     "icon": "images/icon.png",
     "engines": {

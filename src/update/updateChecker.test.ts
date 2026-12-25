@@ -19,16 +19,16 @@ test('evaluateGithubReleasePayload detects newer release and extracts VSIX/APK a
             tag_name: 'v0.4.0',
             name: 'MCDevBench v0.4.0',
             body: '全新手机端连接器界面',
-            html_url: 'https://github.com/Yolkcookie/MCDevTool/releases/tag/v0.4.0',
+            html_url: 'https://github.com/Yolkcookie/MCDevBench/releases/tag/v0.4.0',
             assets: [
                 {
-                    name: 'mcdev-tools-0.4.0.vsix',
-                    browser_download_url: 'https://github.com/Yolkcookie/MCDevTool/releases/download/v0.4.0/mcdev-tools-0.4.0.vsix',
+                    name: 'MCDevBench-0.4.0.vsix',
+                    browser_download_url: 'https://github.com/Yolkcookie/MCDevBench/releases/download/v0.4.0/MCDevBench-0.4.0.vsix',
                     size: 10485760,
                 },
                 {
                     name: 'MCDevBench-0.4.0.apk',
-                    browser_download_url: 'https://github.com/Yolkcookie/MCDevTool/releases/download/v0.4.0/MCDevBench-0.4.0.apk',
+                    browser_download_url: 'https://github.com/Yolkcookie/MCDevBench/releases/download/v0.4.0/MCDevBench-0.4.0.apk',
                     size: 1120000,
                 },
             ],
@@ -38,7 +38,7 @@ test('evaluateGithubReleasePayload detects newer release and extracts VSIX/APK a
 
     assert.equal(result.status, 'update_available');
     assert.equal(result.latestVersion, '0.4.0');
-    assert.equal(result.vsixAsset?.name, 'mcdev-tools-0.4.0.vsix');
+    assert.equal(result.vsixAsset?.name, 'MCDevBench-0.4.0.vsix');
     assert.equal(result.apkAsset?.name, 'MCDevBench-0.4.0.apk');
 });
 

@@ -32,7 +32,7 @@ export const FORK_FINGERPRINT_SECRET = 'Yolkcookie::MCDevBench::EditionFingerpri
 export const FORK_BOUND_PUBLISHER = 'Yolkcookie';
 
 /** 与当前魔改版指纹绑定的 GitHub owner/repo 标识（衍生魔改时必须同步更新） */
-export const FORK_BOUND_REPO_SLUG = 'Yolkcookie/MCDevTool';
+export const FORK_BOUND_REPO_SLUG = 'Yolkcookie/MCDevBench';
 
 /** 第二代嵌套指纹协议前缀（区别于旧版 v0.2.4 废弃的 mcfp1 扁平指纹） */
 export const FINGERPRINT_SCHEME_PREFIX = 'mcfp2';
@@ -43,7 +43,7 @@ export const EDITION_SEGMENT_BYTES = 6;
 const UPSTREAM_DEFAULT_EDITION_ID = 'MCDevBench-' + 'Yolkcookie';
 const UPSTREAM_DEFAULT_SECRET = 'Yolkcookie::' + 'MCDevBench::EditionFingerprintSecret::v2';
 const UPSTREAM_DEFAULT_PUBLISHER = 'Yolkcookie';
-const UPSTREAM_DEFAULT_REPO_SLUG = 'Yolkcookie/' + 'MCDevTool';
+const UPSTREAM_DEFAULT_REPO_SLUG = 'Yolkcookie/' + 'MCDevBench';
 
 /**
  * 根据魔改版标识与密钥派生固定 8 字符的「魔改版本指纹段」。
