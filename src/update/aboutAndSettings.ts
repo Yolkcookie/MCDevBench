@@ -584,7 +584,7 @@ function buildSimpleAboutAndLicenseHtml(params: {
       <img src="${iconUri}" alt="MCDevBench" />
       <div class="header-info">
         <h1>MCDevBench (MCDB) <span class="ver">v${escapeHtml(version)}</span></h1>
-        <p>基于 MCDevTool 与 NetherLink 深度整合的网易《我的世界》PC / PE / 远程设备一体化 VS Code 研发工作台。</p>
+        <p>网易《我的世界》ModSDK 多平台一体化 VS Code 研发工作台 —— 集成本地 PC 免启动器运行、PE 真机投屏、Win64 APK 动态转译器、安卓模拟器、远程 PC 联调、双端热重载、UI / Python / 原生性能剖析、低配机模拟与 AI MCP 调试桥。</p>
         <div class="actions">
           <button id="btnCheckUpdate">检查更新</button>
           <button class="secondary" id="btnOpenGithub">GitHub 仓库</button>
