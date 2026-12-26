@@ -27,8 +27,11 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.security.SecureRandom;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.List;
 
+import dev.netherlink.app.scan.PairingUri;
+import dev.netherlink.app.scan.PcFinder;
 import dev.netherlink.runtime.DevRuntime;
 
 /**
@@ -133,6 +136,9 @@ final class AgentController {
     /** 由 AgentService.onCreate 调用：启动原生 agent、恢复会话、恢复 PC 链路。返回运行时端口（失败为 0）。 */
     synchronized int start(ChangeListener listener) {
         changeListener = listener;
+        if (PcFinder.isEmulator()) {
+            DevRuntime.enableAutoConfirm(app);
+        }
         if (runtimePort <= 0) {
             NativeAgent.setDataDirs(app);
             runtimePort = NativeAgent.start();
@@ -163,8 +169,24 @@ final class AgentController {
 
     // ---- 游戏生命周期 --------------------------------------------------------
 
+    /**
+     * 结束或替换活动游戏进程前，优先通知 :game 退出当前本地存档正常刷盘关闭 LevelDB，防止 SIGKILL 留下 0 字节损坏数据库。
+     */
+    private void prepareGracefulGameExitLocked() {
+        IGameClient client = gameClient;
+        if (client == null) {
+            return;
+        }
+        try {
+            client.controlStream("{\"op\":\"prepare_exit\"}");
+        } catch (RemoteException | RuntimeException ignored) {
+            // 进程已退出或未响应时由后续 killGameProcess 兜底
+        }
+    }
+
     synchronized JSONObject launch(GameLauncher.Request request) {
-        // 新的启动替换旧会话：旧进程由 GameLauncher 结束，旧会话按"被替换"收尾
+        // 新的启动替换旧会话：先通知旧游戏优雅刷盘退出世界，再结束旧进程
+        prepareGracefulGameExitLocked();
         JSONObject replaced = session("replace_live", args("reason", "replaced", "message", "被新的启动替换"));
         if (replaced != null && !replaced.optString("replaced").isEmpty()) {
             unlinkClient();
@@ -191,6 +213,9 @@ final class AgentController {
         try {
             String current = currentSessionId();
             boolean hasClient = gameClient != null && current != null && current.equals(clientSession);
+            if (hasClient) {
+                prepareGracefulGameExitLocked();
+            }
             JSONObject stopped = session("stop", args("has_client", hasClient));
             if (stopped == null || !stopped.optBoolean("stopped")) {
                 return new JSONObject().put("ok", true).put("stopped", false);
@@ -436,6 +461,68 @@ final class AgentController {
 
     // 配对码有总时限；恢复和直接设置长期凭据时不能因为电脑暂时离线而停止重连。
     enum LinkMode { PAIR, RESTORE, SAVE }
+
+    /** 纯后台唤醒 PC 链路：在模拟器快照恢复或重插 USB 隧道后立即尝试重连已保存的电脑。 */
+    synchronized void wakePcConnection() {
+        DevRuntime.enableAutoConfirm(app);
+        JSONObject saved = readJson(new File(app.getFilesDir(), LINK_SETTINGS));
+        if (saved == null || runtimePort <= 0) {
+            return;
+        }
+        NativeAgent.retryPcIfWaiting();
+        if (linkEndpoint == null || linkEndpoint.isEmpty()) {
+            connectPc(saved.optString("endpoint"), saved.optString("token"), LinkMode.RESTORE);
+        }
+    }
+
+    /** 纯后台消费配对 URI（支持明文与密文 URI），优先直连 USB 回环与模拟器宿主机 10.0.2.2，避免全网卡探测超时与 Activity 跳屏。 */
+    synchronized JSONObject pairPcFromUri(String rawUri) {
+        DevRuntime.enableAutoConfirm(app);
+        PairingUri parsed = PairingUri.parse(rawUri);
+        if (parsed == null) {
+            return failure("invalid_argument", "无效的配对 URI");
+        }
+        List<String> chosen = new ArrayList<>();
+        for (String endpoint : parsed.endpoints) {
+            if (PairingUri.isLoopback(endpoint) && !chosen.contains(endpoint)) {
+                chosen.add(endpoint);
+            }
+        }
+        List<String> lan = parsed.lanEndpoints();
+        if (PcFinder.isEmulator()) {
+            for (String endpoint : lan) {
+                if (endpoint.startsWith("nl+tcp://10.0.2.2:") && !chosen.contains(endpoint)) {
+                    chosen.add(endpoint);
+                }
+            }
+            for (String endpoint : lan) {
+                if (!chosen.contains(endpoint)) {
+                    chosen.add(endpoint);
+                }
+            }
+        } else {
+            if (lan.size() > 1) {
+                lan.removeIf(endpoint -> endpoint.startsWith("nl+tcp://10.0.2.2:"));
+            }
+            if (!chosen.isEmpty()) {
+                // 已有 USB 127.0.0.1 回环隧道排在首位，无需阻塞扫描 LAN 网卡，直接将其余地址排在后面作为拔线备选
+                for (String endpoint : lan) {
+                    if (!chosen.contains(endpoint)) {
+                        chosen.add(endpoint);
+                    }
+                }
+            } else if (!lan.isEmpty()) {
+                String first = PcFinder.firstReachable(lan);
+                chosen.add(first);
+                lan.remove(first);
+                chosen.addAll(lan);
+            }
+        }
+        if (chosen.isEmpty()) {
+            return failure("invalid_argument", "配对 URI 中没有可用端点");
+        }
+        return connectPc(String.join(",", chosen), parsed.token, LinkMode.PAIR);
+    }
 
     synchronized JSONObject connectPc(String endpoint, String token, LinkMode mode) {
         if (endpoint == null || endpoint.isEmpty() || token == null || token.isEmpty()) {

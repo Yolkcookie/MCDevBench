@@ -123,7 +123,7 @@ export interface InlineLogLine {
   filtered?: boolean;
 }
 
-export type RuntimeSessionPlatform = 'pc' | 'phone' | 'emulator' | 'remote_pc';
+export type RuntimeSessionPlatform = 'pc' | 'phone' | 'emulator' | 'apk_translator' | 'remote_pc';
 
 export interface ManagedRuntimeSession {
   id: string;
@@ -367,6 +367,7 @@ export interface SavedDebugFunction extends DiscoveredDebugFunction {
 
 export interface NlkDeviceGameSummary {
   phase: string;
+  boot_stage?: string;
   session?: string | null;
   world_id?: string | null;
   world_name?: string | null;
@@ -378,9 +379,11 @@ export interface NlkDeviceSummary {
   name: string;
   online: boolean;
   paired: boolean;
-  platform?: 'windows_pc' | 'android' | string;
+  platform?: 'windows_pc' | 'win64_apk' | 'android' | string;
   isRemotePc?: boolean;
+  isApkTranslator?: boolean;
   isEmulator?: boolean;
+  emulatorRunning?: boolean;
   agent_version?: string;
   agentOutdated?: boolean;
   remote?: string;
@@ -391,7 +394,7 @@ export interface NlkDeviceSummary {
 
 export interface DeviceManagementRevealRequest {
   seq: number;
-  mode: 'devices' | 'pair' | 'emulator';
+  mode: 'devices' | 'pair' | 'translator' | 'emulator';
 }
 
 export interface NlkUsbDeviceItem {
@@ -451,6 +454,33 @@ export interface RemotePcAgentStatus {
   lastError?: string | null;
 }
 
+export type NetherLinkLaunchStepId =
+  | 'boot_device'
+  | 'start_connector'
+  | 'sync_mods'
+  | 'boot_engine'
+  | 'enter_world'
+  | 'connect_stream';
+
+export interface NetherLinkLaunchStepItem {
+  id: NetherLinkLaunchStepId;
+  label: string;
+  state: 'pending' | 'active' | 'done';
+}
+
+export interface NetherLinkLaunchProgress {
+  sessionId: string;
+  deviceId: string;
+  deviceName?: string;
+  platform: 'apk_translator' | 'emulator' | 'phone' | 'remote_pc';
+  title: string;
+  detail: string;
+  startedAtMs: number;
+  stepIndex: number;
+  totalSteps: number;
+  steps: NetherLinkLaunchStepItem[];
+}
+
 export interface NetherLinkStateSnapshot {
   available: boolean;
   nlkPath: string;
@@ -470,6 +500,8 @@ export interface NetherLinkStateSnapshot {
   deviceCodecModes?: Record<string, NetherLinkStreamCodecMode>;
   streamFps?: number;
   deviceStreamFps?: Record<string, number>;
+  streamMaxEdge?: number;
+  deviceStreamMaxEdge?: Record<string, number>;
   streamCodecs?: Record<string, string>;
   pairing: NetherLinkPairingOffer | null;
   busyAction: string | null;
@@ -478,7 +510,40 @@ export interface NetherLinkStateSnapshot {
   lastError?: string;
   localDeviceName?: string;
   builtinEmulator?: BuiltinEmulatorSnapshot;
+  apkTranslator?: ApkTranslatorSnapshot;
   remotePcAgent?: RemotePcAgentStatus | null;
+  launchProgressBySession?: Record<string, NetherLinkLaunchProgress>;
+}
+
+export type ApkTranslatorJitMode = 'dual' | 'single' | 'nemc';
+export type AngleDiscoverySource = 'configured' | 'vscode' | 'android_runtime' | 'android_sdk' | 'browser' | 'none';
+
+export interface ApkTranslatorSnapshot {
+  supported: boolean;
+  hostBinaryReady: boolean;
+  angleReady: boolean;
+  angleDir: string;
+  angleSource: AngleDiscoverySource;
+  apkPath: string;
+  apkValid: boolean;
+  apkFileName: string;
+  apkSizeMB: number;
+  runtimeDir: string;
+  jitMode: ApkTranslatorJitMode;
+  daemonRunning: boolean;
+  pid: number;
+  paired: boolean;
+  online: boolean;
+  deviceId: string;
+  deviceName: string;
+  gamePhase: string;
+  gameRunning: boolean;
+  windowVisible: boolean;
+  engineVersion?: string;
+  gameSemVer?: string;
+  busyAction: string | null;
+  lastMessage?: string;
+  lastError?: string;
 }
 
 export type EmulatorDevicePreset = 'low' | 'mid' | 'high';
@@ -556,7 +621,7 @@ export interface BuiltinEmulatorSnapshot {
   lastError?: string;
 }
 
-export type PerfProcessKind = 'pc_game' | 'android_emulator';
+export type PerfProcessKind = 'pc_game' | 'android_emulator' | 'apk_translator';
 
 export interface PerfProcessInfo {
   pid: number;
@@ -649,4 +714,13 @@ export interface NlkExecResult {
     traceback: string;
   } | null;
   duration_ms?: number;
+}
+
+export interface PcDevpackUpdateUiState {
+  hasUpdate: boolean;
+  latestVersion?: string;
+  localVersion?: string;
+  showNewBadge: boolean;
+  showMessageBanner: boolean;
+  checking?: boolean;
 }

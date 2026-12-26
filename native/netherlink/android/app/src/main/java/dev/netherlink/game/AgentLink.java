@@ -42,6 +42,7 @@ final class AgentLink implements ServiceConnection {
     private final GameGesture gestures = new GameGesture();
     private final String sessionId;
     private final Listener listener;
+    private final Runnable gracefulQuitRunner;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ArrayDeque<String[]> pending = new ArrayDeque<>();
     private volatile IAgentService agent;
@@ -79,6 +80,14 @@ final class AgentLink implements ServiceConnection {
                     if ("touch".equals(op)) {
                         return gestures.dispatchLiveTouch(activity, params);
                     }
+                    if ("prepare_exit".equals(op)) {
+                        gestures.cancelLiveTouch();
+                        ScreenStreamer.stopCurrent();
+                        if (gracefulQuitRunner != null) {
+                            gracefulQuitRunner.run();
+                        }
+                        return "{\"ok\":true}";
+                    }
                     if ("stop".equals(op)) {
                         gestures.cancelLiveTouch();
                     }
@@ -91,10 +100,11 @@ final class AgentLink implements ServiceConnection {
 
     private final Runnable agentLost = this::onAgentLost;
 
-    AgentLink(Activity activity, String sessionId, Listener listener) {
+    AgentLink(Activity activity, String sessionId, Listener listener, Runnable gracefulQuitRunner) {
         this.activity = activity;
         this.sessionId = sessionId;
         this.listener = listener;
+        this.gracefulQuitRunner = gracefulQuitRunner;
     }
 
     private void onAgentLost() {

@@ -11,6 +11,7 @@ import {
   ManagedRuntimeSession,
   McpDeploySnapshot,
   NetherLinkStateSnapshot,
+  PcDevpackUpdateUiState,
 } from './types';
 import { ModDirectories } from './components/ModDirectories';
 import { LauncherSettings } from './components/LauncherSettings';
@@ -112,6 +113,7 @@ function App() {
   const [logFilterEnabled, setLogFilterEnabled] = useState<boolean>(true);
   const [netherLinkSnapshot, setNetherLinkSnapshot] = useState<NetherLinkStateSnapshot | null>(null);
   const [mcpDeploySnapshot, setMcpDeploySnapshot] = useState<McpDeploySnapshot | null>(null);
+  const [pcDevpackUpdate, setPcDevpackUpdate] = useState<PcDevpackUpdateUiState | null>(null);
   const [revealRequest, setRevealRequest] = useState<DeviceManagementRevealRequest | null>(null);
   const savedBaselineRef = useRef<SavedBaselineSnapshot>({
     rawData: {},
@@ -280,9 +282,17 @@ function App() {
           }
           break;
         }
+        case 'pcDevpackUpdateState': {
+          if (msg.state && typeof msg.state === 'object') {
+            setPcDevpackUpdate(msg.state as PcDevpackUpdateUiState);
+          }
+          break;
+        }
         case 'revealDeviceManagement': {
           const mode =
-            msg.mode === 'emulator' || msg.mode === 'pair' ? msg.mode : 'devices';
+            msg.mode === 'translator' || msg.mode === 'emulator' || msg.mode === 'pair'
+              ? msg.mode
+              : 'devices';
           setRevealRequest((prev) => ({
             seq: (prev?.seq ?? 0) + 1,
             mode,
@@ -642,6 +652,32 @@ function App() {
     }));
   };
 
+  const handleClickPcUpdateNewBadge = () => {
+    setPcDevpackUpdate((prev) =>
+      prev
+        ? {
+            ...prev,
+            showNewBadge: false,
+            showMessageBanner: true,
+          }
+        : prev,
+    );
+    vscode.postMessage({ type: 'pcDevpackUpdateAction', action: 'clickNewBadge' });
+  };
+
+  const handleDismissPcUpdateBanner = () => {
+    setPcDevpackUpdate((prev) =>
+      prev
+        ? {
+            ...prev,
+            showNewBadge: false,
+            showMessageBanner: false,
+          }
+        : prev,
+    );
+    vscode.postMessage({ type: 'pcDevpackUpdateAction', action: 'dismissBanner' });
+  };
+
   return (
     <div className={`container${hasChanges ? ' has-floating-save' : ''}`}>
       {/* Toolbar: 第一行 [启动路径下拉框 + 运行游戏 (PC)] · 第二行 [设备选择下拉框 + 运行游戏 (PE)] */}
@@ -660,6 +696,17 @@ function App() {
             discoverySupported={gameExecutableDiscoverySupported}
             discoveryLoaded={gameExecutableDiscoveryLoaded}
             discoveredPaths={gameExecutablePaths}
+            showUpdateNewBadge={Boolean(pcDevpackUpdate?.hasUpdate && pcDevpackUpdate.showNewBadge)}
+            updateNewBadgeTooltip={
+              pcDevpackUpdate?.latestVersion
+                ? `${t.pcUpdateNewBadgeTooltip} (${pcDevpackUpdate.latestVersion})`
+                : t.pcUpdateNewBadgeTooltip
+            }
+            onUpdateNewBadgeClick={handleClickPcUpdateNewBadge}
+            isCheckingUpdate={Boolean(pcDevpackUpdate?.checking)}
+            onCheckUpdate={() =>
+              vscode.postMessage({ type: 'pcDevpackUpdateAction', action: 'checkNow' })
+            }
             embedded
             hideLabel
           />
@@ -693,6 +740,12 @@ function App() {
               vscode.postMessage({ type: 'netherlinkAction', action: 'selectDevice', deviceId })
             }
             onAddDevice={handleJumpToAddDevice}
+            onStopTranslator={() =>
+              vscode.postMessage({ type: 'translatorAction', action: 'disconnect' })
+            }
+            onStopEmulator={() =>
+              vscode.postMessage({ type: 'emulatorAction', action: 'stop' })
+            }
           />
 
           <button
@@ -715,6 +768,28 @@ function App() {
             )}
           </button>
         </div>
+
+        {pcDevpackUpdate?.hasUpdate &&
+          pcDevpackUpdate.showMessageBanner &&
+          Boolean(pcDevpackUpdate.latestVersion) && (
+            <div
+              className="nl-feedback-line is-success is-dismissible pc-update-banner"
+              role="status"
+            >
+              <span className="nl-feedback-text">
+                {t.pcUpdateBannerMessage.replace('{latest}', pcDevpackUpdate.latestVersion || '')}
+              </span>
+              <button
+                type="button"
+                className="nl-feedback-close"
+                title={t.pcUpdateDismissTooltip}
+                aria-label={t.pcUpdateDismissTooltip}
+                onClick={handleDismissPcUpdateBanner}
+              >
+                <span className="codicon codicon-close" aria-hidden="true" />
+              </button>
+            </div>
+          )}
       </div>
 
       {/* 0. 插件内建运行日志面板（替代 VS Code 终端） */}

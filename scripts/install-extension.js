@@ -44,6 +44,29 @@ function resolveCodeCli() {
     return 'code.cmd';
 }
 
+function releaseInstalledExtensionLocks() {
+    if (!IS_WIN) {
+        return;
+    }
+    const localNlk = path.join(ROOT_DIR, 'bin', 'native', 'windows', 'x64', 'nlk.exe');
+    if (fs.existsSync(localNlk)) {
+        for (const sub of [['apk-agent', 'stop'], ['pc-agent', 'stop'], ['daemon', 'stop']]) {
+            cp.spawnSync(localNlk, sub, { stdio: 'ignore', windowsHide: true, timeout: 6000 });
+        }
+    }
+    // 清理从 .vscode\extensions\...\mcdevbench* 目录启动后残留占用二进制文件的守护进程
+    const psScript = [
+        'Get-Process -Name "nl_apk_host","nlk" -ErrorAction SilentlyContinue |',
+        'Where-Object { $_.Path -like "*.vscode\\extensions\\*mcdevbench*" } |',
+        'Stop-Process -Force -ErrorAction SilentlyContinue',
+    ].join(' ');
+    cp.spawnSync('powershell.exe', ['-NoProfile', '-Command', psScript], {
+        stdio: 'ignore',
+        windowsHide: true,
+        timeout: 6000,
+    });
+}
+
 async function buildPackageAndInstall() {
     const pkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf8'));
     const baseLabel = String(pkg.displayName || 'MCDevBench').replace(/[^A-Za-z0-9._-]+/g, '') || 'MCDevBench';
@@ -93,6 +116,7 @@ async function buildPackageAndInstall() {
         }
     }
     console.log(`[MCDevBench] 正在安装扩展到 VS Code (${vsixName}) ...`);
+    releaseInstalledExtensionLocks();
     await runCommand(codeCli, ['--install-extension', `"${vsixPath}"`, '--force']);
     console.log(`[MCDevBench] 编译并自动安装完成: ${pkg.publisher}.${pkg.name}@${pkg.version}`);
 }

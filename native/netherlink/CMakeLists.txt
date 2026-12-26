@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 
 project(
     NetherLink
-    VERSION 0.3.0
+    VERSION 1.0.0
     DESCRIPTION "PC-driven bridge for automated testing of Minecraft mods on Android"
     LANGUAGES CXX
 )
@@ -69,12 +69,17 @@ add_subdirectory(src/link)
 # 只在 Android 目标或主机端测试依赖它时才构建，不让纯 CLI 构建带上游戏运行时。
 add_subdirectory(src/agent/core EXCLUDE_FROM_ALL)
 
+if(NETHERLINK_BUILD_TESTS)
+    enable_testing()
+endif()
+
 if(NETHERLINK_SIDE STREQUAL "host")
     find_package(Threads REQUIRED)
     target_link_libraries(netherlink_asio INTERFACE Threads::Threads)
     add_subdirectory(src/host/core)
     add_subdirectory(src/host/ui)
     add_subdirectory(src/host/cli)
+    add_subdirectory(src/apk_host)
 else()
     add_subdirectory(src/agent)
     add_subdirectory(src/game_bridge)
@@ -89,6 +94,5 @@ if(NETHERLINK_BUILD_DEV_TOOLS AND NETHERLINK_SIDE STREQUAL "host")
 endif()
 
 if(NETHERLINK_BUILD_TESTS)
-    enable_testing()
     add_subdirectory(tests)
 endif()

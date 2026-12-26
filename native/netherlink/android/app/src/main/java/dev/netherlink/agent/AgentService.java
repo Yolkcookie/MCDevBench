@@ -38,6 +38,8 @@ public final class AgentService extends Service {
     public static final String ACTION_STOP_GAME = "dev.netherlink.agent.STOP_GAME";
     public static final String ACTION_REQUEST = "dev.netherlink.agent.REQUEST";
     public static final String ACTION_CONNECT_PC = "dev.netherlink.agent.CONNECT_PC";
+    public static final String ACTION_PAIR_PC = "dev.netherlink.agent.PAIR_PC";
+    public static final String ACTION_WAKE_PC = "dev.netherlink.agent.WAKE_PC";
     public static final String ACTION_DISCONNECT_PC = "dev.netherlink.agent.DISCONNECT_PC";
     /** 通知栏"关闭控制台"。 */
     public static final String ACTION_CONSOLE_OFF = "dev.netherlink.agent.CONSOLE_OFF";
@@ -74,6 +76,7 @@ public final class AgentService extends Service {
     public void onCreate() {
         super.onCreate();
         startForeground(NOTIFICATION_ID, buildNotification("正在启动", null, false));
+        BootReceiver.ensureEnabledOnEmulator(this);
         int port;
         try {
             controller = AgentController.get(this);
@@ -127,6 +130,15 @@ public final class AgentService extends Service {
             forwardRequest(intent);
         } else if (ACTION_CONNECT_PC.equals(action)) {
             controller.connectPc(intent.getStringExtra(EXTRA_ENDPOINT), intent.getStringExtra(EXTRA_TOKEN), AgentController.LinkMode.SAVE);
+        } else if (ACTION_PAIR_PC.equals(action)) {
+            String uri = intent.getStringExtra(AdbControlReceiver.EXTRA_PAIR_URI);
+            if (uri != null && !uri.isEmpty()) {
+                controller.pairPcFromUri(uri);
+            } else {
+                controller.connectPc(intent.getStringExtra(EXTRA_ENDPOINT), intent.getStringExtra(EXTRA_TOKEN), AgentController.LinkMode.PAIR);
+            }
+        } else if (ACTION_WAKE_PC.equals(action)) {
+            controller.wakePcConnection();
         } else if (ACTION_CONSOLE_OFF.equals(action)) {
             controller.setConsole(false);
         } else if (ACTION_DUMP_STATE.equals(action)) {

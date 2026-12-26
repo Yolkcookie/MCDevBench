@@ -2,7 +2,7 @@
     "name": "mcdevbench",
     "displayName": "MCDevBench",
     "description": "基于 MCDevTool 与 NetherLink 深度整合的网易《我的世界》PC / PE / 远程设备一体化 VS Code 研发工作台。",
-    "version": "0.3.0",
+    "version": "1.0.0",
     "license": "MIT AND BSD-3-Clause",
     "author": "Yolkcookie",
     "publisher": "Yolkcookie",
@@ -246,7 +246,7 @@
         "configuration": {
             "title": "MCDevBench",
             "properties": {
-                "mcdev-tools": {
+                "mcdev-bench": {
                     "type": "object",
                     "scope": "application",
                     "default": {},
@@ -261,6 +261,11 @@
                             "type": "boolean",
                             "default": true,
                             "description": "运行或调试游戏时默认将 Minecraft 窗口无边框内嵌到 VS Code 编辑器标签页中（可在运行日志工具栏随时切换为独立窗口）"
+                        },
+                        "pcDevpack.hideUpdateNotification": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "不显示 PC 版本更新通知（开启后永不自动检测 PC 游戏开发包更新）"
                         },
                         "debugKeybindings.reloadScripts": {
                             "type": "string",
@@ -296,6 +301,21 @@
                             "type": "string",
                             "default": "",
                             "description": "安卓模拟器与系统镜像存放目录（留空使用 %LOCALAPPDATA%\\MCDevBench\\android-runtime，或指向已有 Android SDK 目录零下载复用）"
+                        },
+                        "apkTranslator.runtimeDir": {
+                            "type": "string",
+                            "default": "",
+                            "description": "APK 动态转译器已安装游戏包、沙盒数据与 Dynarmic JIT 编译缓存存放目录（留空使用 %LOCALAPPDATA%\\MCDevBench\\ApkTranslator\\runtime）"
+                        },
+                        "apkTranslator.jitMode": {
+                            "type": "string",
+                            "enum": [
+                                "dual",
+                                "single",
+                                "nemc"
+                            ],
+                            "default": "dual",
+                            "description": "APK 动态转译器执行引擎：dual 双路并行 JIT（推荐，高帧率）；single 单路兼容 JIT；nemc 零偏移直通 JIT（47 位 0-offset 直通内存寻址 + 共享 JIT 缓存 + ANGLE/WGL 双图形后端）"
                         },
                         "netherlink.remoteDeviceName": {
                             "type": "string",
@@ -337,7 +357,7 @@
                         },
                         "logFilter.rules": {
                             "type": "array",
-                            "markdownDescription": "全局日志过滤规则数组（保存在 VS Code `settings.json` 的 `\"mcdev-tools\"` 对象内，任意一条命中即匹配）。",
+                            "markdownDescription": "全局日志过滤规则数组（保存在 VS Code `settings.json` 的 `\"mcdev-bench\"` 对象内，任意一条命中即匹配）。",
                             "default": [
                         {
                             "type": "keyword",
@@ -587,7 +607,7 @@
         "native:build": "cmake --build native/tracy-bridge/build/x64-msvc-release",
         "native:test": "ctest --test-dir native/tracy-bridge/build/x64-msvc-release --output-on-failure",
         "native:install": "cmake --install native/tracy-bridge/build/x64-msvc-release",
-        "test:host-bridge": "npm run compile && node --test out/debugFunctions/parser.test.js out/hostBridge/protocol.test.js out/hostBridge/uiDebugger.test.js out/hostBridge/latestOperationQueue.test.js out/hostBridge/pythonProfiler.test.js out/hostBridge/pythonProfilerReport.test.js out/hostBridge/pythonMemoryProfiler.test.js out/hostBridge/pythonMemoryProfilerReport.test.js out/hostBridge/nativeProfilerPortDiscovery.test.js out/hostBridge/nativeProfilerCapture.test.js out/hostBridge/nativeProfilerReport.test.js out/debugger/ptvsd/buildIdentity.test.js out/debugger/ptvsd/processDetector.test.js out/utils/mcdevDirectory.test.js out/utils/tempCacheCleaner.test.js out/utils/remoteUri.test.js out/world/levelDatGameRules.test.js out/config/logFilterRules.test.js out/config/mcdevCompatibility.test.js out/config/versionFingerprint.test.js out/runtime/logParser.test.js out/netherlink/protocol.test.js out/netherlink/streamServer.test.js out/emulator/emulatorCore.test.js out/perfLimiter/perfLimiter.test.js out/update/updateChecker.test.js out/mcp/mcpDeployManager.test.js",
+        "test:host-bridge": "npm run compile && node --test out/debugFunctions/parser.test.js out/hostBridge/protocol.test.js out/hostBridge/uiDebugger.test.js out/hostBridge/latestOperationQueue.test.js out/hostBridge/pythonProfiler.test.js out/hostBridge/pythonProfilerReport.test.js out/hostBridge/pythonMemoryProfiler.test.js out/hostBridge/pythonMemoryProfilerReport.test.js out/hostBridge/nativeProfilerPortDiscovery.test.js out/hostBridge/nativeProfilerCapture.test.js out/hostBridge/nativeProfilerReport.test.js out/debugger/ptvsd/buildIdentity.test.js out/debugger/ptvsd/processDetector.test.js out/utils/mcdevDirectory.test.js out/utils/tempCacheCleaner.test.js out/utils/remoteUri.test.js out/world/levelDatGameRules.test.js out/config/logFilterRules.test.js out/config/mcdevCompatibility.test.js out/config/versionFingerprint.test.js out/runtime/logParser.test.js out/netherlink/protocol.test.js out/netherlink/launchProgress.test.js out/netherlink/streamServer.test.js out/emulator/emulatorCore.test.js out/translator/translatorCore.test.js out/perfLimiter/perfLimiter.test.js out/update/updateChecker.test.js out/update/pcDevpackUpdateChecker.test.js out/mcp/mcpDeployManager.test.js",
         "lint": "eslint src --ext ts"
     },
     "dependencies": {

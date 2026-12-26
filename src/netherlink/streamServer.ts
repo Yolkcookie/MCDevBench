@@ -738,8 +738,8 @@ export class NetherLinkStreamServer {
                 .map(s => s.trim().toLowerCase())
                 .filter(Boolean);
             const fps = Math.max(1, Math.min(60, Number(parsedUrl.searchParams.get('fps')) || 30));
-            const maxEdge = Math.max(256, Math.min(1920, Number(parsedUrl.searchParams.get('maxEdge')) || 1088));
-            const quality = Math.max(35, Math.min(92, Number(parsedUrl.searchParams.get('quality')) || 76));
+            const maxEdge = Math.max(256, Math.min(3840, Number(parsedUrl.searchParams.get('maxEdge')) || 1920));
+            const quality = Math.max(35, Math.min(96, Number(parsedUrl.searchParams.get('quality')) || 88));
 
             if (deviceId.startsWith('pc:')) {
                 const pcPid = Number(deviceId.slice(3)) || 0;
@@ -1021,7 +1021,7 @@ export class NetherLinkStreamServer {
         }
 
         let targetFps = Math.max(5, Math.min(30, options.fps || 24));
-        const maxHeight = Math.max(240, Math.min(900, Math.round((options.maxEdge * 9) / 16)));
+        let maxHeight = Math.max(180, Math.min(1440, Math.round((options.maxEdge * 9) / 16)));
         const startedAtMs = Date.now();
         let lastMetaKey = '';
         let closed = false;
@@ -1135,11 +1135,16 @@ export class NetherLinkStreamServer {
                         if (!cmd || typeof cmd.op !== 'string') {
                             continue;
                         }
-                        if (cmd.op === 'fps' && typeof cmd.fps === 'number') {
+                        if ((cmd.op === 'fps' || cmd.op === 'update') && typeof cmd.fps === 'number') {
                             targetFps = Math.max(5, Math.min(30, Math.round(cmd.fps)));
                             if (!closed) {
                                 restartTimer();
                             }
+                        }
+                        if (cmd.op === 'update' && typeof cmd.max_edge === 'number') {
+                            const nextEdge = Math.max(256, Math.min(3840, Math.round(cmd.max_edge)));
+                            maxHeight = Math.max(180, Math.min(1440, Math.round((nextEdge * 9) / 16)));
+                            void pumpSingleFrame();
                         } else if (cmd.op === 'keyframe') {
                             void pumpSingleFrame();
                         } else if (cmd.op === 'stop') {

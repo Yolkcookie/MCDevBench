@@ -1,0 +1,5 @@
+#pragma once
+// 由游戏进程内置 Python 2.7 解释器在沙盒中执行，不依赖任何宿主机 Python 环境
+constexpr char worldScript[]      = R"NL_GUEST(@GUEST_SCRIPT@)NL_GUEST";
+constexpr char bridgeScript[]     = R"NL_BRIDGE(@BRIDGE_SCRIPT@)NL_BRIDGE";
+constexpr char automationScript[] = R"NL_AUTO(@AUTOMATION_SCRIPT@)NL_AUTO";

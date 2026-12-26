@@ -84,16 +84,16 @@ export const EMULATOR_PRESET_SPECS: Record<EmulatorDevicePreset, EmulatorPresetS
     low: {
         cores: 2,
         memoryMB: 3072,
-        lcdWidth: 540,
-        lcdHeight: 960,
-        lcdDensity: 240,
+        lcdWidth: 720,
+        lcdHeight: 1280,
+        lcdDensity: 320,
     },
     mid: {
         cores: 4,
         memoryMB: 4096,
-        lcdWidth: 720,
-        lcdHeight: 1280,
-        lcdDensity: 320,
+        lcdWidth: 1080,
+        lcdHeight: 1920,
+        lcdDensity: 420,
     },
     high: {
         cores: 6,

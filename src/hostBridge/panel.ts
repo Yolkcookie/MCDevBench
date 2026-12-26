@@ -117,7 +117,13 @@ export class GameDebuggerPanel implements vscode.Disposable {
             peSessions.push({
                 id: `${NETHERLINK_SESSION_PREFIX}${dev.id}`,
                 registrationId: `${NETHERLINK_SESSION_PREFIX}${dev.id}`,
-                platform: dev.isRemotePc ? 'remote_pc' : dev.isEmulator ? 'emulator' : 'phone',
+                platform: dev.isApkTranslator
+                    ? 'apk_translator'
+                    : dev.isRemotePc
+                      ? 'remote_pc'
+                      : dev.isEmulator
+                        ? 'emulator'
+                        : 'phone',
                 deviceLabel: dev.name,
                 connected: true,
                 state: inWorld ? 'game_ready' : 'process_started',

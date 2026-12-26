@@ -13,6 +13,9 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <vector>
+
+#include <nlohmann/json.hpp>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -37,6 +40,20 @@ namespace {
     constexpr UINT WM_EMU_OVERLAY_SHUTDOWN = WM_APP + 2;
     constexpr UINT_PTR OVERLAY_TIMER_ID    = 1;
     constexpr wchar_t OVERLAY_CLASS_NAME[] = L"McdkEmuStopOverlayWnd";
+    constexpr wchar_t BANNER_CLASS_NAME[]  = L"McdkEmuLoadingBannerWnd";
+
+    std::wstring utf8ToWide(const char* utf8) {
+        if (!utf8 || *utf8 == '\0') {
+            return {};
+        }
+        const int needed = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, nullptr, 0);
+        if (needed <= 1) {
+            return {};
+        }
+        std::wstring w(static_cast<std::size_t>(needed - 1), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, utf8, -1, w.data(), needed);
+        return w;
+    }
 
     std::wstring utf8ToWideLowerNormalized(const char* utf8) {
         if (!utf8 || *utf8 == '\0') {
@@ -369,6 +386,22 @@ namespace {
             return stopRequested_.exchange(false);
         }
 
+        void setLoadingStatus(const char* statusUtf8) {
+            const std::string nextRaw = statusUtf8 ? statusUtf8 : "";
+            HWND notifyHwnd           = nullptr;
+            {
+                std::lock_guard lock(stateMutex_);
+                if (loadingRawJson_ == nextRaw) {
+                    return;
+                }
+                loadingRawJson_ = nextRaw;
+                notifyHwnd      = overlayHwnd_;
+            }
+            if (notifyHwnd != nullptr && IsWindow(notifyHwnd)) {
+                PostMessageW(notifyHwnd, WM_EMU_OVERLAY_SYNC, 0, 0);
+            }
+        }
+
         void shutdown() {
             HWND hwndToClose = nullptr;
             {
@@ -511,6 +544,10 @@ namespace {
                 case WM_DESTROY:
                     KillTimer(hwnd, OVERLAY_TIMER_ID);
                     self.unhookEvents();
+                    if (self.bannerHwnd_ != nullptr && IsWindow(self.bannerHwnd_)) {
+                        DestroyWindow(self.bannerHwnd_);
+                    }
+                    self.bannerHwnd_ = nullptr;
                     if (self.tooltipHwnd_ != nullptr && IsWindow(self.tooltipHwnd_)) {
                         DestroyWindow(self.tooltipHwnd_);
                     }
@@ -626,6 +663,13 @@ namespace {
             wc.lpszClassName = OVERLAY_CLASS_NAME;
             RegisterClassExW(&wc);
 
+            WNDCLASSEXW bwc{};
+            bwc.cbSize        = sizeof(bwc);
+            bwc.lpfnWndProc   = &EmulatorStopOverlay::bannerWndProc;
+            bwc.hInstance     = hInst;
+            bwc.lpszClassName = BANNER_CLASS_NAME;
+            RegisterClassExW(&bwc);
+
             HWND hwnd = CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 OVERLAY_CLASS_NAME,
@@ -640,6 +684,24 @@ namespace {
                 hInst,
                 nullptr
             );
+
+            bannerHwnd_ = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                BANNER_CLASS_NAME,
+                L"",
+                WS_POPUP,
+                0,
+                0,
+                360,
+                300,
+                nullptr,
+                nullptr,
+                hInst,
+                nullptr
+            );
+            if (bannerHwnd_ != nullptr) {
+                SetLayeredWindowAttributes(bannerHwnd_, 0, 246, LWA_ALPHA);
+            }
 
             if (hwnd != nullptr) {
                 initTooltip(hwnd, hInst);
@@ -680,7 +742,301 @@ namespace {
             if (ov != nullptr && IsWindowVisible(ov)) {
                 ShowWindow(ov, SW_HIDE);
             }
-            currentOwner_ = nullptr;
+            if (bannerHwnd_ != nullptr && IsWindowVisible(bannerHwnd_)) {
+                ShowWindow(bannerHwnd_, SW_HIDE);
+            }
+            currentOwner_       = nullptr;
+            currentBannerOwner_ = nullptr;
+        }
+
+        struct ParsedLoadingStep {
+            std::wstring label;
+            std::string  state; // done | active | pending
+        };
+
+        struct ParsedLoadingCard {
+            bool                           valid      = false;
+            std::wstring                   deviceName = L"Android 15";
+            int                            stepIndex  = 1;
+            int                            totalSteps = 5;
+            int64_t                        startedAtMs= 0;
+            std::wstring                   title;
+            std::wstring                   detail;
+            std::vector<ParsedLoadingStep> steps;
+        };
+
+        static LRESULT CALLBACK bannerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+            auto& self = instance();
+            switch (msg) {
+                case WM_NCHITTEST:
+                    return HTTRANSPARENT;
+                case WM_MOUSEACTIVATE:
+                    return MA_NOACTIVATE;
+                case WM_ERASEBKGND:
+                    return 1;
+                case WM_PAINT: {
+                    PAINTSTRUCT ps{};
+                    HDC hdc = BeginPaint(hwnd, &ps);
+                    if (hdc != nullptr) {
+                        self.paintFullLoadingCardOnUiThread(hwnd, hdc);
+                    }
+                    EndPaint(hwnd, &ps);
+                    return 0;
+                }
+                default:
+                    return DefWindowProcW(hwnd, msg, wParam, lParam);
+            }
+        }
+
+        ParsedLoadingCard parseLoadingPayload(const std::string& raw) const {
+            ParsedLoadingCard out;
+            if (raw.empty()) {
+                return out;
+            }
+            const auto j = nlohmann::json::parse(raw, nullptr, false);
+            if (!j.is_object()) {
+                out.valid  = true;
+                out.title  = utf8ToWide(raw.c_str());
+                return out;
+            }
+            out.valid       = true;
+            out.deviceName  = utf8ToWide(j.value("deviceName", "Android 15").c_str());
+            out.stepIndex   = std::max(1, j.value("stepIndex", 1));
+            out.totalSteps  = std::max(1, j.value("totalSteps", 5));
+            out.startedAtMs = j.value("startedAtMs", int64_t{0});
+            out.title       = utf8ToWide(j.value("title", "").c_str());
+            out.detail      = utf8ToWide(j.value("detail", "").c_str());
+            if (j.contains("steps") && j["steps"].is_array()) {
+                for (const auto& item : j["steps"]) {
+                    if (!item.is_object()) continue;
+                    ParsedLoadingStep st;
+                    st.label = utf8ToWide(item.value("label", "").c_str());
+                    st.state = item.value("state", "pending");
+                    if (!st.label.empty()) {
+                        out.steps.push_back(std::move(st));
+                    }
+                }
+            }
+            return out;
+        }
+
+        void paintFullLoadingCardOnUiThread(HWND bn, HDC targetDc) {
+            RECT rc{};
+            if (!GetClientRect(bn, &rc) || rc.right <= 10 || rc.bottom <= 10) {
+                return;
+            }
+            const int w = rc.right - rc.left;
+            const int h = rc.bottom - rc.top;
+            const double scale = lastBannerScale_ > 0.25 ? lastBannerScale_ : 1.0;
+            const auto S = [scale](int px) -> int { return static_cast<int>(std::lround(px * scale)); };
+
+            HDC memDc      = CreateCompatibleDC(targetDc);
+            HBITMAP memBmp = CreateCompatibleBitmap(targetDc, w, h);
+            if (!memDc || !memBmp) {
+                if (memBmp) DeleteObject(memBmp);
+                if (memDc) DeleteDC(memDc);
+                return;
+            }
+            HGDIOBJ oldBmp = SelectObject(memDc, memBmp);
+
+            HBRUSH cardBrush = CreateSolidBrush(RGB(22, 26, 33));
+            HPEN   cardPen   = CreatePen(PS_SOLID, std::max(1, S(1)), RGB(66, 118, 184));
+            HGDIOBJ oldBr    = SelectObject(memDc, cardBrush);
+            HGDIOBJ oldPn    = SelectObject(memDc, cardPen);
+            RoundRect(memDc, 0, 0, w, h, S(14), S(14));
+            SelectObject(memDc, oldBr);
+            SelectObject(memDc, oldPn);
+            DeleteObject(cardBrush);
+            DeleteObject(cardPen);
+
+            const bool isZh = isChineseSystemLocale();
+            auto makeFont = [scale, isZh](int ptH, int weight) -> HFONT {
+                LOGFONTW lf{};
+                lf.lfHeight  = -static_cast<LONG>(std::lround(ptH * scale));
+                lf.lfWeight  = weight;
+                lf.lfCharSet = DEFAULT_CHARSET;
+                lf.lfQuality = CLEARTYPE_QUALITY;
+                wcscpy_s(lf.lfFaceName, isZh ? L"Microsoft YaHei UI" : L"Segoe UI");
+                return CreateFontIndirectW(&lf);
+            };
+
+            HFONT badgeFont  = makeFont(11, FW_SEMIBOLD);
+            HFONT titleFont  = makeFont(14, FW_SEMIBOLD);
+            HFONT detailFont = makeFont(11, FW_NORMAL);
+            HFONT stepFont   = makeFont(11, FW_NORMAL);
+            HFONT activeFont = makeFont(11, FW_SEMIBOLD);
+
+            const auto& card = cachedCard_;
+            const int64_t nowEpochMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                           std::chrono::system_clock::now().time_since_epoch()
+                                       )
+                                           .count();
+            const unsigned elapsedSec =
+                card.startedAtMs > 0 && nowEpochMs > card.startedAtMs
+                    ? static_cast<unsigned>((nowEpochMs - card.startedAtMs) / 1000LL)
+                    : 0u;
+
+            SetBkMode(memDc, TRANSPARENT);
+            const int padX = S(20);
+            int curY       = S(18);
+
+            HGDIOBJ oldFont = SelectObject(memDc, badgeFont);
+            SetTextColor(memDc, RGB(79, 193, 255));
+            RECT topRc{padX, curY, w - padX, curY + S(18)};
+            DrawTextW(memDc, card.deviceName.c_str(), -1, &topRc, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+            wchar_t metaBuf[96]{};
+            if (isZh) {
+                swprintf_s(metaBuf, L"\x9636\x6bb5 %d/%d  \xB7  \x5df2\x7528\x65f6 %us", card.stepIndex, card.totalSteps, elapsedSec);
+            } else {
+                swprintf_s(metaBuf, L"Step %d/%d  \xB7  %us", card.stepIndex, card.totalSteps, elapsedSec);
+            }
+            SetTextColor(memDc, RGB(157, 165, 180));
+            DrawTextW(memDc, metaBuf, -1, &topRc, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+            curY += S(26);
+
+            SelectObject(memDc, titleFont);
+            SetTextColor(memDc, RGB(242, 245, 250));
+            RECT titleRc{padX, curY, w - padX, curY + S(24)};
+            DrawTextW(memDc, card.title.c_str(), -1, &titleRc, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+            curY += S(28);
+
+            if (!card.detail.empty()) {
+                SelectObject(memDc, detailFont);
+                SetTextColor(memDc, RGB(186, 194, 206));
+                RECT detailRc{padX, curY, w - padX, curY + S(40)};
+                DrawTextW(memDc, card.detail.c_str(), -1, &detailRc, DT_LEFT | DT_WORDBREAK);
+                curY += S(46);
+            }
+
+            // 进度条
+            RECT trackRc{padX, curY, w - padX, curY + S(5)};
+            HBRUSH trackBr = CreateSolidBrush(RGB(42, 47, 58));
+            FillRect(memDc, &trackRc, trackBr);
+            DeleteObject(trackBr);
+
+            const double ratio = std::min(0.96, std::max(0.12, (double(card.stepIndex) - 0.3) / double(std::max(1, card.totalSteps))));
+            const int fillW    = static_cast<int>((trackRc.right - trackRc.left) * ratio);
+            RECT fillRc{trackRc.left, trackRc.top, trackRc.left + fillW, trackRc.bottom};
+            HBRUSH fillBr = CreateSolidBrush(RGB(56, 139, 253));
+            FillRect(memDc, &fillRc, fillBr);
+            DeleteObject(fillBr);
+            curY += S(15);
+
+            if (!card.steps.empty()) {
+                HPEN divPen = CreatePen(PS_SOLID, 1, RGB(44, 49, 60));
+                HGDIOBJ pPn = SelectObject(memDc, divPen);
+                MoveToEx(memDc, padX, curY, nullptr);
+                LineTo(memDc, w - padX, curY);
+                SelectObject(memDc, pPn);
+                DeleteObject(divPen);
+                curY += S(10);
+
+                for (std::size_t i = 0; i < card.steps.size(); ++i) {
+                    const auto& st = card.steps[i];
+                    RECT icRc{padX, curY, padX + S(18), curY + S(20)};
+                    if (st.state == "done") {
+                        SelectObject(memDc, stepFont);
+                        SetTextColor(memDc, RGB(63, 185, 80));
+                        DrawTextW(memDc, L"\x2713", -1, &icRc, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+                        SetTextColor(memDc, RGB(180, 188, 200));
+                    } else if (st.state == "active") {
+                        SelectObject(memDc, activeFont);
+                        SetTextColor(memDc, RGB(88, 166, 255));
+                        DrawTextW(memDc, L"\x25CF", -1, &icRc, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+                        SetTextColor(memDc, RGB(246, 249, 253));
+                    } else {
+                        SelectObject(memDc, stepFont);
+                        SetTextColor(memDc, RGB(112, 120, 132));
+                        wchar_t idxBuf[16]{};
+                        swprintf_s(idxBuf, L"%zu.", i + 1);
+                        DrawTextW(memDc, idxBuf, -1, &icRc, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+                    }
+                    RECT lbRc{padX + S(20), curY, w - padX, curY + S(20)};
+                    DrawTextW(memDc, st.label.c_str(), -1, &lbRc, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+                    curY += S(22);
+                }
+            }
+
+            SelectObject(memDc, oldFont);
+            DeleteObject(badgeFont);
+            DeleteObject(titleFont);
+            DeleteObject(detailFont);
+            DeleteObject(stepFont);
+            DeleteObject(activeFont);
+
+            BitBlt(targetDc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
+            SelectObject(memDc, oldBmp);
+            DeleteObject(memBmp);
+            DeleteDC(memDc);
+        }
+
+        void syncLoadingBannerOnUiThread(HWND emuHwnd, const RECT& frameRect, double scale, const std::string& rawJson) {
+            HWND bn = bannerHwnd_;
+            if (bn == nullptr || !IsWindow(bn)) {
+                return;
+            }
+            if (rawJson.empty() || emuHwnd == nullptr || !IsWindow(emuHwnd)) {
+                if (IsWindowVisible(bn)) {
+                    ShowWindow(bn, SW_HIDE);
+                }
+                lastBannerRaw_.clear();
+                return;
+            }
+
+            if (currentBannerOwner_ != emuHwnd) {
+                SetWindowLongPtrW(bn, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(emuHwnd));
+                currentBannerOwner_ = emuHwnd;
+            }
+
+            if (rawJson != lastBannerRaw_) {
+                cachedCard_    = parseLoadingPayload(rawJson);
+                lastBannerRaw_ = rawJson;
+            }
+            if (!cachedCard_.valid) {
+                if (IsWindowVisible(bn)) {
+                    ShowWindow(bn, SW_HIDE);
+                }
+                return;
+            }
+
+            const auto S      = [scale](int px) -> int { return static_cast<int>(std::lround(px * scale)); };
+            const int  frameW = std::max<int>(240, static_cast<int>(frameRect.right - frameRect.left));
+            const int  frameH = std::max<int>(280, static_cast<int>(frameRect.bottom - frameRect.top));
+            const int  bw     = std::clamp<int>(frameW - S(32), S(220), S(430));
+            const int  stepCount = static_cast<int>(cachedCard_.steps.size());
+            const int  baseH  = S(148) + (stepCount > 0 ? S(18) + stepCount * S(22) : 0);
+            const int  bh     = std::min<int>(std::max<int>(S(150), frameH - S(48)), baseH);
+            const int  bx     = frameRect.left + (frameW - bw) / 2;
+            const int  by     = frameRect.top + (frameH - bh) / 2;
+
+            const bool sizeChanged = (bw != lastBannerW_ || bh != lastBannerH_ || std::fabs(scale - lastBannerScale_) > 0.01);
+            lastBannerScale_       = scale;
+            if (sizeChanged) {
+                lastBannerW_ = bw;
+                lastBannerH_ = bh;
+                HRGN rgn     = CreateRoundRectRgn(0, 0, bw + 1, bh + 1, S(14), S(14));
+                SetWindowRgn(bn, rgn, TRUE);
+            }
+
+            SetWindowPos(
+                bn,
+                nullptr,
+                bx,
+                by,
+                bw,
+                bh,
+                SWP_NOZORDER | SWP_NOACTIVATE | (IsWindowVisible(bn) ? 0u : SWP_SHOWWINDOW)
+            );
+            if (!IsWindowVisible(bn)) {
+                ShowWindow(bn, SW_SHOWNOACTIVATE);
+            }
+
+            const ULONGLONG nowTick = GetTickCount64();
+            if (sizeChanged || nowTick - lastBannerPaintTick_ >= 500) {
+                lastBannerPaintTick_ = nowTick;
+                InvalidateRect(bn, nullptr, FALSE);
+            }
         }
 
         void syncOverlayOnUiThread() {
@@ -689,12 +1045,14 @@ namespace {
             DWORD emuPid     = 0;
             bool  shouldShow = false;
             bool  stopping   = false;
+            std::string loadingStatus;
             {
                 std::lock_guard lock(stateMutex_);
-                ov         = overlayHwnd_;
-                emuHwnd    = targetEmuHwnd_;
-                emuPid     = targetEmuPid_;
-                shouldShow = shouldShow_;
+                ov            = overlayHwnd_;
+                emuHwnd       = targetEmuHwnd_;
+                emuPid        = targetEmuPid_;
+                shouldShow    = shouldShow_;
+                loadingStatus = loadingRawJson_;
                 if (stoppingUi_ && stopClickedTick_ > 0 && GetTickCount64() - stopClickedTick_ > 35000) {
                     stoppingUi_ = false;
                 }
@@ -796,6 +1154,7 @@ namespace {
             if (!IsWindowVisible(ov)) {
                 ShowWindow(ov, SW_SHOWNOACTIVATE);
             }
+            syncLoadingBannerOnUiThread(emuHwnd, frameRect, scale, loadingStatus);
         }
 
         void redrawLayered(HWND ov, int explicitX = INT_MIN, int explicitY = INT_MIN) {
@@ -982,10 +1341,19 @@ namespace {
         bool                    stoppingUi_      = false;
         DWORD                   lastStoppingPid_ = 0;
         ULONGLONG               stopClickedTick_ = 0;
+        std::string             loadingRawJson_;
         std::atomic<bool>       stopRequested_{false};
 
         // 以下字段仅由 UI 线程读写
-        HWND          currentOwner_      = nullptr;
+        HWND              bannerHwnd_          = nullptr;
+        HWND              currentOwner_        = nullptr;
+        HWND              currentBannerOwner_  = nullptr;
+        std::string       lastBannerRaw_;
+        ParsedLoadingCard cachedCard_;
+        double            lastBannerScale_     = 1.0;
+        ULONGLONG         lastBannerPaintTick_ = 0;
+        int               lastBannerW_         = 0;
+        int               lastBannerH_         = 0;
         int           currentW_          = 0;
         int           currentH_          = 0;
         double        currentScale_      = 1.0;
@@ -1269,6 +1637,17 @@ extern "C" const char* mcdk_api_emu_manage_windows_json(
         tlsJson = "{\"ok\":false,\"error\":\"exception\"}";
     }
     return tlsJson.c_str();
+}
+
+extern "C" void mcdk_api_emu_set_loading_status(const char* status_utf8) noexcept {
+    try {
+#ifdef _WIN32
+        EmulatorStopOverlay::instance().setLoadingStatus(status_utf8);
+#else
+        (void)status_utf8;
+#endif
+    } catch (...) {
+    }
 }
 
 extern "C" void mcdk_api_emu_shutdown(void) noexcept {

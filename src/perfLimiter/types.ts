@@ -1,4 +1,4 @@
-export type PerfProcessKind = 'pc_game' | 'android_emulator';
+export type PerfProcessKind = 'pc_game' | 'android_emulator' | 'apk_translator';
 
 export interface PerfProcessInfo {
     pid: number;

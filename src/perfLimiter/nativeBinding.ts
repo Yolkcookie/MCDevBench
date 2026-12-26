@@ -75,7 +75,12 @@ export async function scanNativePerfProcesses(extensionPath: string): Promise<Pe
         const processes: PerfProcessInfo[] = rawProcs.map((p: any) => ({
             pid: Number(p.pid) || 0,
             name: String(p.name || ''),
-            kind: p.kind === 'android_emulator' ? 'android_emulator' : 'pc_game',
+            kind:
+                p.kind === 'android_emulator'
+                    ? 'android_emulator'
+                    : p.kind === 'apk_translator'
+                      ? 'apk_translator'
+                      : 'pc_game',
             exePath: String(p.exePath || ''),
             cpuUsage: Number(p.cpuUsage) || 0,
             gpuUsage: Number(p.gpuUsage) || 0,

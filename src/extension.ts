@@ -14,6 +14,7 @@ import { dynamicLibraryManager } from './native/dynamicLibraryManager';
 import { GameDebuggerPanel, HostBridgeManager, PreparedHostBridgeLaunch } from './hostBridge';
 import { shutdownAllNativeProfilerCaptures } from './hostBridge/nativeProfilerCapture';
 import {
+    LEGACY_GLOBAL_SETTINGS_ROOT_KEY,
     MCDEV_ROOT_SETTING_KEY,
     McdevConfigStore,
     getMcdevSetting,
@@ -24,6 +25,7 @@ import { McdkProcessManager } from './runtime';
 import { GameViewportPanel } from './viewport/gameViewportPanel';
 import { NetherLinkManager, isNlkGamePhaseLive } from './netherlink';
 import { BuiltinEmulatorManager } from './emulator';
+import { ApkTranslatorManager } from './translator';
 import { shutdownEmulatorWindowsNative } from './emulator/nativeWindow';
 import { McpDeployManager } from './mcp/mcpDeployManager';
 import { shutdownNativePerfLimiter } from './perfLimiter';
@@ -31,6 +33,7 @@ import {
     checkAndNotifyLegacyUpgradeOnActivate,
     openGearMenuQuickPick,
 } from './update/aboutAndSettings';
+import { PcDevpackUpdateManager } from './update/pcDevpackUpdateManager';
 import { 
     McDevToolsDebugConfigurationProvider,
     McdbgDebugConfigurationProvider,
@@ -46,7 +49,9 @@ let mcdkProcessManager: McdkProcessManager | undefined;
 let gameViewportPanel: GameViewportPanel | undefined;
 let netherLinkManager: NetherLinkManager | undefined;
 let builtinEmulatorManager: BuiltinEmulatorManager | undefined;
+let apkTranslatorManager: ApkTranslatorManager | undefined;
 let mcpDeployManager: McpDeployManager | undefined;
+let pcDevpackUpdateManager: PcDevpackUpdateManager | undefined;
 let activeSidebarProvider: McDevToolsSidebarProvider | undefined;
 let pcLaunchChain: Promise<void> = Promise.resolve();
 
@@ -54,7 +59,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     console.log('MCDevBench 扩展已激活');
     extensionContext = context;
 
-    // 1. 优先校验 VS Code 用户全局 settings.json 中的 "mcdev-tools" 版本指纹块（自动清理旧版 v0.2.4 数据并升级当前分支指纹键）
+    // 1. 优先校验 VS Code 用户全局 settings.json 中的 "mcdev-bench" 版本指纹块（校验旧 "mcdev-tools" 指纹安全迁移或清理）
     const globalReconcile = await verifyAndReconcileGlobalSettingsFingerprint(context);
 
     void migrateLegacyGlobalLogFilterRules().catch((err) => {
@@ -68,9 +73,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }
     mcdkProcessManager = new McdkProcessManager(context.extensionPath);
     builtinEmulatorManager = new BuiltinEmulatorManager(context);
+    apkTranslatorManager = new ApkTranslatorManager(context);
     mcpDeployManager = new McpDeployManager(context);
+    pcDevpackUpdateManager = new PcDevpackUpdateManager(mcdevConfigStore);
     netherLinkManager = new NetherLinkManager(context, mcdkProcessManager);
     netherLinkManager.attachBuiltinEmulator(builtinEmulatorManager);
+    netherLinkManager.attachApkTranslator(apkTranslatorManager);
     gameViewportPanel = new GameViewportPanel(
         context.extensionUri,
         mcdkProcessManager,
@@ -83,7 +91,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         mcdevConfigStore,
         mcdkProcessManager,
         builtinEmulatorManager,
+        apkTranslatorManager,
         mcpDeployManager,
+        pcDevpackUpdateManager,
         netherLinkManager,
         gameViewportPanel
     );
@@ -97,7 +107,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         netherLinkManager,
         undefined,
         builtinEmulatorManager,
-        mcpDeployManager
+        mcpDeployManager,
+        apkTranslatorManager,
+        pcDevpackUpdateManager
     );
     sidebarProvider.setLaunchCallbacks({
         onRunPcGame: () => runMcdk(),
@@ -147,7 +159,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             updateEnabledContext();
         }),
         vscode.workspace.onDidChangeConfiguration(evt => {
-            if (evt.affectsConfiguration(MCDEV_ROOT_SETTING_KEY)) {
+            if (
+                evt.affectsConfiguration(MCDEV_ROOT_SETTING_KEY) ||
+                evt.affectsConfiguration(LEGACY_GLOBAL_SETTINGS_ROOT_KEY)
+            ) {
                 void verifyAndReconcileGlobalSettingsFingerprint(context).then(() => {
                     updateEnabledContext();
                 });
@@ -169,6 +184,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     
     // 监听调试会话结束事件
     registerDebugSessionListener(context);
+
+    // 启动 PC 开发包版本检查（每次启动 + 每隔 30 分钟轮询，不下载版本包；若已开启“不显示更新通知”则永不检测）
+    pcDevpackUpdateManager.start();
 
     // 检测旧版升级或冲突扩展并提示更新至新版 MCDevBench
     void checkAndNotifyLegacyUpgradeOnActivate({

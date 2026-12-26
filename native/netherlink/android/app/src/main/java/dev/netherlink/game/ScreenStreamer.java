@@ -75,10 +75,10 @@ final class ScreenStreamer {
                     : new JSONObject(paramsJson);
 
             List<String> requestedCodecs = parseRequestedCodecs(params.optJSONArray("codecs"));
-            int maxEdge = clamp(params.optInt("max_edge", 960), 256, 1920);
+            int maxEdge = clamp(params.optInt("max_edge", 960), 256, 2560);
             int fps = clamp(params.optInt("fps", 35), 1, 60);
             int bitrate = params.optInt("bitrate", 0);
-            int quality = clamp(params.optInt("quality", 78), 35, 92);
+            int quality = clamp(params.optInt("quality", 78), 35, 95);
 
             int[] sourceSize = querySourceDimensions(activity);
             int fullW = sourceSize[0] > 0 ? sourceSize[0] : 1920;
@@ -126,8 +126,11 @@ final class ScreenStreamer {
                 if (params.has("fps")) {
                     session.updateTargetFps(clamp(params.optInt("fps", 35), 1, 60));
                 }
+                if (params.has("max_edge")) {
+                    session.updateMaxEdge(clamp(params.optInt("max_edge", 960), 256, 2560));
+                }
                 if (params.has("quality")) {
-                    session.updateJpegQuality(clamp(params.optInt("quality", 78), 35, 92));
+                    session.updateJpegQuality(clamp(params.optInt("quality", 78), 35, 95));
                 }
                 if (params.optBoolean("keyframe", false)) {
                     session.requestSyncFrame();
@@ -331,7 +334,7 @@ final class ScreenStreamer {
         private final long streamStartNano = System.nanoTime();
 
         private final List<String> requestedCodecs;
-        private final int maxEdge;
+        private volatile int maxEdge;
         private final int requestedBitrate;
         private volatile int targetFps;
         private volatile int jpegQuality;
@@ -399,6 +402,10 @@ final class ScreenStreamer {
             this.targetFps = fps;
         }
 
+        void updateMaxEdge(int nextMaxEdge) {
+            this.maxEdge = nextMaxEdge;
+        }
+
         void updateJpegQuality(int quality) {
             this.jpegQuality = quality;
         }
@@ -460,12 +467,21 @@ final class ScreenStreamer {
                     }
                     boolean isHevc = "h265".equals(candidate);
                     String mime = isHevc ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
-                    int[] aligned = computeAlignedDimensions(fullW, fullH, maxEdge, true);
+                    int effectiveEdge = maxEdge;
+                    int[] aligned = computeAlignedDimensions(fullW, fullH, effectiveEdge, true);
                     String encoderName = selectHardwareEncoderName(mime, aligned[0], aligned[1]);
+                    if (encoderName == null && effectiveEdge > 1920) {
+                        effectiveEdge = 1920;
+                        aligned = computeAlignedDimensions(fullW, fullH, effectiveEdge, true);
+                        encoderName = selectHardwareEncoderName(mime, aligned[0], aligned[1]);
+                    }
                     if (encoderName == null) {
                         continue;
                     }
                     if (tryConfigureHardwareCodec(encoderName, mime, isHevc, aligned[0], aligned[1])) {
+                        if (effectiveEdge != maxEdge) {
+                            this.maxEdge = effectiveEdge;
+                        }
                         this.activeCodecId = isHevc ? CODEC_H265 : CODEC_H264;
                         this.activeCodecName = isHevc ? "h265" : "h264";
                         this.activeEncoderName = encoderName;
@@ -490,9 +506,18 @@ final class ScreenStreamer {
         }
 
         private boolean tryConfigureHardwareCodec(String encoderName, String mime, boolean isHevc, int w, int h) {
-            int autoBitrate = requestedBitrate > 0
-                    ? requestedBitrate
-                    : (isHevc ? 4_500_000 : 5_500_000);
+            int pixels = Math.max(1, w * h);
+            int defaultBitrate;
+            if (pixels >= 2200 * 1080) {
+                defaultBitrate = isHevc ? 7_500_000 : 9_000_000;
+            } else if (pixels >= 1600 * 900) {
+                defaultBitrate = isHevc ? 5_500_000 : 6_800_000;
+            } else if (pixels <= 800 * 480) {
+                defaultBitrate = isHevc ? 1_800_000 : 2_400_000;
+            } else {
+                defaultBitrate = isHevc ? 4_500_000 : 5_500_000;
+            }
+            int autoBitrate = requestedBitrate > 0 ? requestedBitrate : defaultBitrate;
 
             for (int attempt = 0; attempt < 2; attempt++) {
                 MediaCodec codec = null;

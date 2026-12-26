@@ -1,4 +1,5 @@
 #include "exit_codes.hpp"
+#include "apk_agent_commands.hpp"
 #include "pc_agent_commands.hpp"
 #include "session_commands.hpp"
 #include "netherlink/cli/app.hpp"
@@ -233,6 +234,28 @@ std::vector<CommandSpec> buildCommands() {
          "M4",
          pcAgentCommandHandler(),
          pcAgentHumanFormatter()}
+    );
+    list.push_back(
+        {"apk-agent",
+         "Manage the local Win64 ARM64-to-x64 APK dynamic translator device paired with MCDevBench",
+         {valued("host", "ip[:port]|uri", "Local MCDevBench hub address (default 127.0.0.1:47120)"),
+          valued("code", "6-digit", "6-digit pairing code from local MCDevBench hub"),
+          valued("apk", "file", "Path to NetEase developer APK containing arm64-v8a libminecraftpe.so"),
+          valued("angle", "dir", "Directory containing x64 libEGL.dll and libGLESv2.dll"),
+          valued("runtime-dir", "dir", "Sandbox rootfs and JIT cache directory"),
+          valued("jit", "mode", "Translator execution engine mode", {"dual", "single", "nemc"}),
+          valued("name", "text", "Display name shown in the device list"),
+          flag("show-window", "Show the native ANGLE desktop game window"),
+          flag("hide-window", "Park the native window off-screen for embedded viewport streaming")},
+         {positional(
+             "action",
+             "What to do (default status)",
+             false,
+             {"status", "pair", "configure", "start", "stop", "stop-game", "window", "clear-cache", "reconnect", "disconnect", "run"}
+         )},
+         "M4",
+         apkAgentCommandHandler(),
+         apkAgentHumanFormatter()}
     );
 
     list.push_back(

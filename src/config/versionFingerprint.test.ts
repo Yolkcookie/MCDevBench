@@ -11,6 +11,8 @@ import {
     computeEditionSegment,
 } from './forkIdentity';
 import {
+    GLOBAL_SETTINGS_ROOT_KEY,
+    LEGACY_GLOBAL_SETTINGS_ROOT_KEY,
     LEGACY_V024_FINGERPRINT_KEY,
     LEGACY_V024_GLOBAL_BACKUP_KEY,
     LEGACY_V024_PROJECT_BACKUP_FILE,
@@ -215,7 +217,7 @@ test('reconcileProjectMcdevJsonOnDisk deletes legacy v0.2.4 data, preserves fore
     }
 });
 
-test('reconcileGlobalSettingsOnDisk deletes legacy v0.2.4 format & mcdev-tools_old, preserves foreign forks, and upgrades version key atomically', async () => {
+test('reconcileGlobalSettingsOnDisk cleans v0.2.4 predecessor data, initializes mcdev-bench, preserves foreign forks, and upgrades version key atomically', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcdb-fp-global-'));
     const settingsPath = path.join(tmpDir, 'settings.json');
 
@@ -226,7 +228,7 @@ test('reconcileGlobalSettingsOnDisk deletes legacy v0.2.4 format & mcdev-tools_o
     const foreignFp = generateVersionFingerprint('1.2.0', foreignForkOpts);
 
     try {
-        // 1. 模拟用户从 v0.2.4 升级前的 settings.json：包含注释、其他 VS Code 配置、mcdev-tools_old、散落扁平键以及 v0.2.4 的扁平 mcdev-tools 对象
+        // 1. 模拟用户从魔改前身 v0.2.4 升级前的 settings.json：包含注释、其他 VS Code 配置、mcdev-tools_old、魔改散落扁平键以及带 mcfp1 指纹的 mcdev-tools 对象
         const v024Settings = [
             '{',
             '    // 用户自己的编辑器配置',
@@ -256,20 +258,23 @@ test('reconcileGlobalSettingsOnDisk deletes legacy v0.2.4 format & mcdev-tools_o
         const fp030 = generateVersionFingerprint('0.3.0');
         const obj1 = jsonc.parse(textAfterR1) as Record<string, any>;
         assert.equal(obj1['editor.fontSize'], 15);
-        // 所有 v0.2.4 遗留数据（散落扁平键、mcdev-tools_old、version_fingerprint 及扁平子键）均已被彻底删除
+        // 所有魔改前身 v0.2.4 遗留数据均已被彻底删除且未误迁入 mcdev-bench
         assert.equal(obj1['mcdev-tools.debugKeybindings.reloadWorld'], undefined);
         assert.equal(obj1[LEGACY_V024_GLOBAL_BACKUP_KEY], undefined);
-        assert.equal(obj1['mcdev-tools'][LEGACY_V024_FINGERPRINT_KEY], undefined);
-        assert.equal(obj1['mcdev-tools']['logFilter.enabled'], undefined);
-        assert.equal(obj1['mcdev-tools']['logFilter.hideSystemLogs'], undefined);
-        // 已切换为全新嵌套指纹格式，且其他魔改版的指纹块完好保留
-        assert.deepEqual(obj1['mcdev-tools'][fp030], {});
-        assert.deepEqual(obj1['mcdev-tools'][foreignFp], {
+        assert.equal(obj1[LEGACY_GLOBAL_SETTINGS_ROOT_KEY][LEGACY_V024_FINGERPRINT_KEY], undefined);
+        assert.equal(obj1[LEGACY_GLOBAL_SETTINGS_ROOT_KEY]['logFilter.enabled'], undefined);
+        assert.equal(obj1[LEGACY_GLOBAL_SETTINGS_ROOT_KEY]['logFilter.hideSystemLogs'], undefined);
+        // 已切换为全新 mcdev-bench 嵌套指纹格式，且其他魔改版的指纹块完好保留
+        assert.deepEqual(obj1[GLOBAL_SETTINGS_ROOT_KEY][fp030], {});
+        assert.deepEqual(obj1[LEGACY_GLOBAL_SETTINGS_ROOT_KEY][foreignFp], {
             'logFilter.enabled': true,
         });
 
-        // 2. 用户在 0.3.0 指纹块内写入自定义设置后，扩展升级到 0.3.1 -> 先升级数据写入新指纹键，再删除旧指纹键
-        obj1['mcdev-tools'][fp030] = {
+        // 2. 用户在 mcdev-bench 0.3.0 指纹块内写入自定义设置（同时 mcdev-bench 内也有其他魔改版指纹块），扩展升级到 0.3.1 -> 先升级数据写入新指纹键，再删除旧指纹键
+        obj1[GLOBAL_SETTINGS_ROOT_KEY][foreignFp] = {
+            'logFilter.enabled': true,
+        };
+        obj1[GLOBAL_SETTINGS_ROOT_KEY][fp030] = {
             'logFilter.enabled': false,
             'logFilter.hideSystemLogs': false,
             'debugKeybindings.reloadScripts': '82', // 与默认值 "82" 相同，升级规范化时自动精简剔除
@@ -283,14 +288,121 @@ test('reconcileGlobalSettingsOnDisk deletes legacy v0.2.4 format & mcdev-tools_o
 
         const fp031 = generateVersionFingerprint('0.3.1');
         const obj2 = jsonc.parse(fs.readFileSync(settingsPath, 'utf8')) as Record<string, any>;
-        assert.equal(obj2['mcdev-tools'][fp030], undefined);
-        assert.deepEqual(obj2['mcdev-tools'][fp031], {
+        assert.equal(obj2[GLOBAL_SETTINGS_ROOT_KEY][fp030], undefined);
+        assert.deepEqual(obj2[GLOBAL_SETTINGS_ROOT_KEY][fp031], {
             'logFilter.enabled': false,
             'logFilter.hideSystemLogs': false,
             'debugKeybindings.reloadWorld': '116',
         });
-        assert.deepEqual(obj2['mcdev-tools'][foreignFp], {
+        assert.deepEqual(obj2[GLOBAL_SETTINGS_ROOT_KEY][foreignFp], {
             'logFilter.enabled': true,
+        });
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test('reconcileGlobalSettingsOnDisk checks fingerprint before migrating legacy mcdev-tools to mcdev-bench and protects vanilla MCDK settings', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcdb-fp-root-mig-'));
+    const settingsMcfp2Path = path.join(tmpDir, 'settings-mcfp2.json');
+    const settingsVanillaPath = path.join(tmpDir, 'settings-vanilla.json');
+
+    try {
+        // 场景 A：旧 "mcdev-tools" 内含有本分支合法 mcfp2 指纹块 -> 无损迁移至 "mcdev-bench" 并删除已搬空的 "mcdev-tools"
+        const fp030 = generateVersionFingerprint('0.3.0');
+        fs.writeFileSync(
+            settingsMcfp2Path,
+            JSON.stringify(
+                {
+                    'editor.tabSize': 4,
+                    'mcdev-tools': {
+                        [fp030]: {
+                            'logFilter.hideSystemLogs': false,
+                            'debugKeybindings.reloadWorld': '116',
+                            'apkTranslator.jitMode': 'single',
+                        },
+                    },
+                },
+                null,
+                4
+            ),
+            'utf8'
+        );
+
+        const migRes = await reconcileGlobalSettingsOnDisk(settingsMcfp2Path, '0.3.0');
+        assert.equal(migRes.action, 'upgraded');
+        assert.equal(migRes.previousVersion, '0.3.0');
+
+        const migObj = jsonc.parse(fs.readFileSync(settingsMcfp2Path, 'utf8')) as Record<string, any>;
+        assert.equal(migObj['editor.tabSize'], 4);
+        assert.equal(migObj['mcdev-tools'], undefined);
+        assert.deepEqual(migObj['mcdev-bench'], {
+            [fp030]: {
+                'logFilter.hideSystemLogs': false,
+                'debugKeybindings.reloadWorld': '116',
+                'apkTranslator.jitMode': 'single',
+            },
+        });
+
+        // 场景 B：用户曾使用原生 MCDK（"mcdev-tools" 及 "mcdev-tools.*" 内完全无指纹）-> 严禁误迁移进 "mcdev-bench"，且保留原生 MCDK 配置不被误删
+        fs.writeFileSync(
+            settingsVanillaPath,
+            JSON.stringify(
+                {
+                    'mcdev-tools.mcdkPath': 'D:/NeteaseMCDK/mcdk.exe',
+                    'mcdev-tools': {
+                        pythonPath: 'C:/Python27/python.exe',
+                        gamePath: 'D:/NeteaseMCDK/Minecraft.Windows.exe',
+                    },
+                },
+                null,
+                4
+            ),
+            'utf8'
+        );
+
+        const vanRes = await reconcileGlobalSettingsOnDisk(settingsVanillaPath, '0.3.0');
+        assert.equal(vanRes.action, 'initialized');
+        assert.deepEqual(vanRes.removedLegacyKeys, []);
+
+        const vanObj = jsonc.parse(fs.readFileSync(settingsVanillaPath, 'utf8')) as Record<string, any>;
+        // mcdev-bench 独立初始化为空指纹块，绝未混入无指纹原生数据
+        assert.deepEqual(vanObj['mcdev-bench'], {
+            [fp030]: {},
+        });
+        // 原生 MCDK 自身的无指纹配置完好保留
+        assert.equal(vanObj['mcdev-tools.mcdkPath'], 'D:/NeteaseMCDK/mcdk.exe');
+        assert.deepEqual(vanObj['mcdev-tools'], {
+            pythonPath: 'C:/Python27/python.exe',
+            gamePath: 'D:/NeteaseMCDK/Minecraft.Windows.exe',
+        });
+
+        // 场景 C：无指纹的早期魔改前身（<= v0.2.3 魔改私有键）-> 无指纹严禁迁移进 "mcdev-bench"，且直接清理旧魔改残留
+        const settingsEarlyModdedPath = path.join(tmpDir, 'settings-early-modded.json');
+        fs.writeFileSync(
+            settingsEarlyModdedPath,
+            JSON.stringify(
+                {
+                    'mcdev-tools.logFilter.enabled': false,
+                    'mcdev-tools': {
+                        'logFilter.hideSystemLogs': false,
+                        'debugKeybindings.reloadWorld': '116',
+                        'viewport.embedByDefault': false,
+                    },
+                },
+                null,
+                4
+            ),
+            'utf8'
+        );
+
+        const earlyRes = await reconcileGlobalSettingsOnDisk(settingsEarlyModdedPath, '0.3.0');
+        assert.equal(earlyRes.action, 'cleaned_legacy');
+        const earlyObj = jsonc.parse(fs.readFileSync(settingsEarlyModdedPath, 'utf8')) as Record<string, any>;
+        assert.equal(earlyObj['mcdev-tools.logFilter.enabled'], undefined);
+        assert.equal(earlyObj['mcdev-tools'], undefined);
+        assert.deepEqual(earlyObj['mcdev-bench'], {
+            [fp030]: {},
         });
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -384,7 +496,8 @@ test('end-to-end upgrade journey: real v0.2.4 / mcfp1 / vanilla users seamlessly
         assert.equal(afterCleanObj['mcdev-tools_old'], undefined);
 
         const fp030 = generateVersionFingerprint('0.3.0');
-        assert.deepEqual(afterCleanObj['mcdev-tools'], {
+        assert.equal(afterCleanObj['mcdev-tools'], undefined);
+        assert.deepEqual(afterCleanObj['mcdev-bench'], {
             [fp030]: {},
         });
 
@@ -417,7 +530,7 @@ test('end-to-end upgrade journey: real v0.2.4 / mcfp1 / vanilla users seamlessly
             afterCleanText,
             jsonc.modify(
                 afterCleanText,
-                ['mcdev-tools', fp030],
+                ['mcdev-bench', fp030],
                 {
                     'logFilter.enabled': false,
                     'logFilter.hideSystemLogs': false,
@@ -446,8 +559,8 @@ test('end-to-end upgrade journey: real v0.2.4 / mcfp1 / vanilla users seamlessly
             const gParsed = jsonc.parse(fs.readFileSync(settingsPath, 'utf8'), [], {
                 allowTrailingComma: true,
             }) as Record<string, any>;
-            assert.equal(gParsed['mcdev-tools'][prevFp], undefined);
-            assert.deepEqual(gParsed['mcdev-tools'][nextFp], {
+            assert.equal(gParsed['mcdev-bench'][prevFp], undefined);
+            assert.deepEqual(gParsed['mcdev-bench'][nextFp], {
                 'logFilter.enabled': false,
                 'logFilter.hideSystemLogs': false,
             });

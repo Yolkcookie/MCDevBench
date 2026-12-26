@@ -20,8 +20,10 @@ import { McdkProcessManager, ParsedLogLine } from '../runtime';
 import { GameViewportPanel } from '../viewport/gameViewportPanel';
 import { NetherLinkManager, CrossPlatformRevealMode, decryptPairingUri, isNlkGamePhaseLive } from '../netherlink';
 import { BuiltinEmulatorManager, EmulatorDevicePreset, EmulatorGpuMode } from '../emulator';
+import { ApkTranslatorJitMode, ApkTranslatorManager } from '../translator';
 import { McpDeployManager } from '../mcp/mcpDeployManager';
 import { HostBridgeManager } from '../hostBridge';
+import { PcDevpackUpdateManager } from '../update/pcDevpackUpdateManager';
 import {
     getGameExecutablePaths,
     isGameExecutableDiscoverySupported
@@ -59,7 +61,9 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
     private _launchCallbacks?: SidebarLaunchCallbacks;
     private _hostBridgeManager?: HostBridgeManager;
     private _emulatorManager?: BuiltinEmulatorManager;
+    private _translatorManager?: ApkTranslatorManager;
     private _mcpDeployManager?: McpDeployManager;
+    private _pcDevpackUpdateManager?: PcDevpackUpdateManager;
     
     constructor(
         private readonly _extensionUri: vscode.Uri,
@@ -69,11 +73,15 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
         private readonly _netherLinkManager?: NetherLinkManager,
         hostBridgeManager?: HostBridgeManager,
         emulatorManager?: BuiltinEmulatorManager,
-        mcpDeployManager?: McpDeployManager
+        mcpDeployManager?: McpDeployManager,
+        translatorManager?: ApkTranslatorManager,
+        pcDevpackUpdateManager?: PcDevpackUpdateManager
     ) {
         this._hostBridgeManager = hostBridgeManager;
         this._emulatorManager = emulatorManager;
         this._mcpDeployManager = mcpDeployManager;
+        this._translatorManager = translatorManager;
+        this._pcDevpackUpdateManager = pcDevpackUpdateManager;
     }
 
     public setHostBridgeManager(manager: HostBridgeManager | undefined): void {
@@ -99,23 +107,17 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
         if (!manager) {
             return;
         }
-        const readiness = manager.checkLaunchReadiness();
-        if (!readiness.ready) {
-            this.revealDeviceManagement(readiness.revealMode ?? 'devices');
-            if (readiness.message) {
-                void vscode.window.showWarningMessage(readiness.message);
-            }
-            return;
-        }
-        const targetDeviceId = readiness.targetDevice?.id;
         try {
-            if (targetDeviceId && manager.getSnapshot().selectedDeviceId !== targetDeviceId) {
-                await manager.selectDevice(targetDeviceId);
+            const result = await manager.runCrossPlatformWithAutoBoot();
+            if (!result.launched) {
+                this.revealDeviceManagement(result.revealMode ?? 'devices');
+                if (result.message) {
+                    void vscode.window.showWarningMessage(result.message);
+                }
             }
-            await manager.launchGame({ fresh: false, deviceId: targetDeviceId });
         } catch (err) {
             const text = err instanceof Error ? err.message : String(err);
-            vscode.window.showErrorMessage(`NetherLink: ${text}`);
+            vscode.window.showErrorMessage(`MCDevBench: ${text}`);
             if (this._activeWebview) {
                 void this._activeWebview.postMessage({
                     type: 'netherlinkState',
@@ -321,6 +323,16 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
                 await this.handleBrowseGameExecutable(webview, msg.currentPath);
             } else if (msg?.type === 'getGameExecutablePaths') {
                 await this.handleGetGameExecutablePaths(webview);
+                void this._pcDevpackUpdateManager?.refreshLocalOnly();
+            } else if (msg?.type === 'pcDevpackUpdateAction') {
+                if (msg.action === 'clickNewBadge') {
+                    this._pcDevpackUpdateManager?.handleClickNewBadge();
+                } else if (msg.action === 'dismissBanner') {
+                    this._pcDevpackUpdateManager?.handleDismissBanner();
+                } else if (msg.action === 'checkNow') {
+                    await this.handleGetGameExecutablePaths(webview);
+                    await this._pcDevpackUpdateManager?.checkNowManual();
+                }
             } else if (msg?.type === 'openExternal') {
                 await this.handleOpenExternal(msg.url);
             } else if (msg?.type === 'runCodeReview') {
@@ -375,6 +387,8 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
                 await this.handleNetherLinkAction(webview, msg);
             } else if (msg?.type === 'emulatorAction') {
                 await this.handleEmulatorAction(webview, msg);
+            } else if (msg?.type === 'translatorAction') {
+                await this.handleTranslatorAction(webview, msg);
             } else if (msg?.type === 'mcpDeployAction') {
                 await this.handleMcpDeployAction(webview, msg);
             } else if (msg?.type === 'log') {
@@ -415,6 +429,12 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
                 void webview.postMessage({
                     type: 'mcpDeployState',
                     snapshot: this._mcpDeployManager.getSnapshot(),
+                });
+            }
+            if (this._pcDevpackUpdateManager) {
+                void webview.postMessage({
+                    type: 'pcDevpackUpdateState',
+                    state: this._pcDevpackUpdateManager.getState(),
                 });
             }
             return;
@@ -934,6 +954,19 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
                 })
             );
         }
+        if (this._pcDevpackUpdateManager) {
+            this._runtimeSubscriptions.push(
+                this._pcDevpackUpdateManager.onDidChangeState(state => {
+                    void webview.postMessage({
+                        type: 'pcDevpackUpdateState',
+                        state,
+                    });
+                }),
+                this._pcDevpackUpdateManager.onDidChangeInstalledPaths(() => {
+                    void this.handleGetGameExecutablePaths(webview);
+                })
+            );
+        }
         if (this._viewportPanel) {
             this._runtimeSubscriptions.push(
                 this._viewportPanel.onDidChangeTabMode(isTabMode => {
@@ -1051,6 +1084,12 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
                 snapshot: this._mcpDeployManager.getSnapshot(),
             });
         }
+        if (this._pcDevpackUpdateManager) {
+            void webview.postMessage({
+                type: 'pcDevpackUpdateState',
+                state: this._pcDevpackUpdateManager.getState(),
+            });
+        }
         void this.refreshRunningGameCount(true);
     }
 
@@ -1158,6 +1197,13 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
                         await manager.selectDevice(msg.deviceId);
                     }
                     break;
+                case 'reorderDevices':
+                    if (Array.isArray(msg.deviceIds)) {
+                        await manager.reorderDevices(
+                            msg.deviceIds.filter((id: unknown): id is string => typeof id === 'string')
+                        );
+                    }
+                    break;
                 case 'removeDevice':
                     if (typeof msg.deviceId === 'string' && msg.deviceId) {
                         await manager.removeDevice(msg.deviceId);
@@ -1200,6 +1246,7 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
                         deviceId: typeof msg.deviceId === 'string' ? msg.deviceId : undefined,
                         codecMode: typeof msg.codecMode === 'string' ? msg.codecMode : undefined,
                         fps: typeof msg.fps === 'number' ? msg.fps : undefined,
+                        maxEdge: typeof msg.maxEdge === 'number' ? msg.maxEdge : undefined,
                     });
                     break;
                 case 'manualCapture':
@@ -1251,6 +1298,9 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
                 case 'copyText':
                     if (typeof msg.text === 'string' && msg.text) {
                         await vscode.env.clipboard.writeText(msg.text);
+                        if (typeof msg.notify === 'string' && msg.notify.trim()) {
+                            void vscode.window.showInformationMessage(msg.notify.trim());
+                        }
                     }
                     break;
                 case 'inspectClipboardPairingUri': {
@@ -1371,6 +1421,60 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
             const text = err instanceof Error ? err.message : String(err);
             const isZh = vscode.env.language.toLowerCase().startsWith('zh');
             vscode.window.showErrorMessage(`${isZh ? '安卓模拟器' : 'Android Emulator'}: ${text}`);
+            if (this._netherLinkManager) {
+                await webview.postMessage({
+                    type: 'netherlinkState',
+                    snapshot: this._netherLinkManager.getSnapshot(),
+                });
+            }
+        }
+    }
+
+    private async handleTranslatorAction(webview: vscode.Webview, msg: any): Promise<void> {
+        const trans = this._translatorManager;
+        if (!trans) {
+            return;
+        }
+        const action = typeof msg?.action === 'string' ? msg.action : '';
+        try {
+            switch (action) {
+                case 'refresh':
+                    await trans.refreshEnvironment();
+                    break;
+                case 'browseApk':
+                    await trans.browseAndSelectApk();
+                    break;
+                case 'browseDir':
+                    await trans.browseAndSetRuntimeDir();
+                    break;
+                case 'setJitMode':
+                    if (msg.jitMode === 'dual' || msg.jitMode === 'single' || msg.jitMode === 'nemc') {
+                        await trans.setJitMode(msg.jitMode as ApkTranslatorJitMode);
+                    }
+                    break;
+                case 'connect':
+                    await trans.enableAndConnect();
+                    break;
+                case 'disconnect':
+                    await trans.disableAndDisconnect();
+                    break;
+                case 'stopGame':
+                    await trans.stopRunningGame();
+                    break;
+                case 'setWindowVisible':
+                    await trans.setWindowVisible(Boolean(msg.visible));
+                    break;
+                case 'clearCache':
+                    await trans.clearJitCache();
+                    break;
+                case 'clearError':
+                    trans.clearError();
+                    break;
+            }
+        } catch (err) {
+            const text = err instanceof Error ? err.message : String(err);
+            const isZh = vscode.env.language.toLowerCase().startsWith('zh');
+            vscode.window.showErrorMessage(`${isZh ? '动态转译器' : 'Dynamic Translator'}: ${text}`);
             if (this._netherLinkManager) {
                 await webview.postMessage({
                     type: 'netherlinkState',

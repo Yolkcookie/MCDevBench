@@ -33,7 +33,7 @@ export interface LaunchManagedMcdkOptions {
     dockedByDefault: boolean;
 }
 
-export type RuntimeSessionPlatform = 'pc' | 'phone' | 'emulator' | 'remote_pc';
+export type RuntimeSessionPlatform = 'pc' | 'phone' | 'apk_translator' | 'emulator' | 'remote_pc';
 
 export interface ManagedSessionSnapshot {
     readonly id: string;
@@ -54,13 +54,13 @@ export interface LogAppendEvent {
 }
 
 interface InternalManagedSession {
-    readonly id: string;
+    id: string;
     label: string;
     readonly child?: cp.ChildProcess;
-    readonly externalStopHandler?: () => void;
+    externalStopHandler?: () => void;
     readonly mcdkPid: number;
     platform: RuntimeSessionPlatform;
-    readonly startedAt: number;
+    startedAt: number;
     readonly closeOnExit: boolean;
     readonly isDebug: boolean;
     state: 'running' | 'exited';
@@ -268,6 +268,7 @@ export class McdkProcessManager implements vscode.Disposable {
         options?: {
             platform?: RuntimeSessionPlatform;
             dockedByDefault?: boolean;
+            forceReveal?: boolean;
         }
     ): ManagedSessionSnapshot {
         if (this.disposed) {
@@ -276,7 +277,11 @@ export class McdkProcessManager implements vscode.Disposable {
         const resolvedPlatform: RuntimeSessionPlatform = options?.platform ?? 'phone';
         const existing = this.sessions.get(id);
         if (existing) {
+            if (onStop) {
+                existing.externalStopHandler = onStop;
+            }
             let changed = false;
+            const wasExited = existing.state !== 'running';
             if (existing.label !== label) {
                 existing.label = label;
                 changed = true;
@@ -285,20 +290,30 @@ export class McdkProcessManager implements vscode.Disposable {
                 existing.platform = resolvedPlatform;
                 changed = true;
             }
-            if (existing.state !== 'running') {
+            if (wasExited) {
                 existing.state = 'running';
                 existing.exitCode = null;
+                existing.startedAt = Date.now();
                 existing.stoppedByUser = false;
                 existing.stoppingGracefully = false;
                 if (options?.dockedByDefault !== undefined) {
                     existing.docked = options.dockedByDefault;
                 }
                 changed = true;
+            } else if (options?.forceReveal && options.dockedByDefault !== undefined) {
+                if (existing.docked !== options.dockedByDefault) {
+                    existing.docked = options.dockedByDefault;
+                    changed = true;
+                }
             }
-            if (changed) {
+            const snapshot = this.toSnapshot(existing);
+            if (wasExited || options?.forceReveal) {
+                this.sessionCreatedEmitter.fire(snapshot);
+            }
+            if (changed || options?.forceReveal) {
                 this.emitSessionsChanged();
             }
-            return this.toSnapshot(existing);
+            return snapshot;
         }
 
         const session: InternalManagedSession = {
@@ -326,6 +341,33 @@ export class McdkProcessManager implements vscode.Disposable {
         this.sessionCreatedEmitter.fire(snapshot);
         this.emitSessionsChanged();
         return snapshot;
+    }
+
+    /**
+     * 将预创建的临时启动占位会话平滑重绑定到配对完成后的真实设备会话 ID，
+     * 完整保留实例序号标签、已输出的启动日志与视口停靠状态。
+     */
+    public rebindExternalSessionId(
+        oldId: string,
+        newId: string,
+        onStop?: () => void
+    ): ManagedSessionSnapshot | undefined {
+        if (this.disposed || !oldId || !newId || oldId === newId) {
+            return this.sessions.get(newId) ? this.toSnapshot(this.sessions.get(newId)!) : undefined;
+        }
+        const session = this.sessions.get(oldId);
+        if (!session || session.child) {
+            return undefined;
+        }
+        this.flushPendingLogs(true);
+        this.sessions.delete(oldId);
+        session.id = newId;
+        if (onStop) {
+            session.externalStopHandler = onStop;
+        }
+        this.sessions.set(newId, session);
+        this.emitSessionsChanged();
+        return this.toSnapshot(session);
     }
 
     public appendExternalParsedLogs(sessionId: string, lines: readonly Omit<ParsedLogLine, 'seq'>[]): void {

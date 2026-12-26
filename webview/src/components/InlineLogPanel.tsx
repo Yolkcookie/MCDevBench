@@ -3,7 +3,7 @@ import { I18nText } from '../i18n';
 import { usePersistedBoolean } from '../hooks/usePersistedBoolean';
 import { InlineLogLine, ManagedRuntimeSession, RuntimeSessionPlatform } from '../types';
 import { vscode } from '../vscode';
-import { EmulatorMobileIcon } from './PlatformIcons';
+import { EmulatorMobileIcon, TranslatorMobileIcon } from './PlatformIcons';
 
 interface Props {
   t: I18nText;
@@ -41,6 +41,7 @@ function trimFrontendLogBuffer(lines: InlineLogLine[], maxLines = 5000): InlineL
 
 function resolveSessionPlatform(session: ManagedRuntimeSession): RuntimeSessionPlatform {
   if (
+    session.platform === 'apk_translator' ||
     session.platform === 'emulator' ||
     session.platform === 'phone' ||
     session.platform === 'remote_pc' ||
@@ -52,7 +53,7 @@ function resolveSessionPlatform(session: ManagedRuntimeSession): RuntimeSessionP
 }
 
 function getPlatformIconClass(platform: RuntimeSessionPlatform): string {
-  if (platform === 'emulator') {
+  if (platform === 'emulator' || platform === 'apk_translator') {
     return 'codicon-vm';
   }
   if (platform === 'phone') {
@@ -365,11 +366,13 @@ const InlineLogPanelComponent: React.FC<Props> = ({
   };
 
   const popOutTooltip =
-    activePlatform === 'emulator'
-      ? t.runtimeLogsPopOutEmulatorViewport
-      : activePlatform === 'phone'
-        ? t.runtimeLogsPopOutPhoneViewport
-        : t.runtimeLogsPopOutViewport;
+    activePlatform === 'apk_translator'
+      ? t.runtimeLogsPopOutTranslatorViewport
+      : activePlatform === 'emulator'
+        ? t.runtimeLogsPopOutEmulatorViewport
+        : activePlatform === 'phone'
+          ? t.runtimeLogsPopOutPhoneViewport
+          : t.runtimeLogsPopOutViewport;
 
   return (
     <div className={`section inline-log-section ${expanded ? '' : 'collapsed'}`}>
@@ -413,7 +416,13 @@ const InlineLogPanelComponent: React.FC<Props> = ({
                     }
                   }}
                 >
-                  {sPlatform === 'emulator' ? (
+                  {sPlatform === 'apk_translator' ? (
+                    <TranslatorMobileIcon
+                      className={`inline-log-platform-icon ${
+                        s.state === 'running' ? 'running' : 'exited'
+                      }`}
+                    />
+                  ) : sPlatform === 'emulator' ? (
                     <EmulatorMobileIcon
                       className={`inline-log-platform-icon ${
                         s.state === 'running' ? 'running' : 'exited'

@@ -549,7 +549,7 @@ private:
             {"params",
              {{"protocolVersion", "2025-03-26"},
               {"capabilities", json::object()},
-              {"clientInfo", {{"name", "nlk-pc-agent"}, {"version", "0.3.0"}}}}}
+              {"clientInfo", {{"name", "nlk-pc-agent"}, {"version", "1.0.0"}}}}}
         };
         auto res = rawPostLocked(initReq.dump(), timeout);
         if (!res) {
@@ -685,7 +685,7 @@ public:
 
     link::ChannelHandlers handlers(const json& meta) {
         fps_.store(std::clamp(meta.value("fps", 24), 5, 35), std::memory_order_relaxed);
-        maxEdge_.store(std::clamp(meta.value("max_edge", 960), 256, 1920), std::memory_order_relaxed);
+        maxEdge_.store(std::clamp(meta.value("max_edge", 960), 256, 2560), std::memory_order_relaxed);
 
         auto self = shared_from_this();
         asio::post(io_, [self] { self->startWorker(); });
@@ -728,7 +728,7 @@ private:
                 const auto         tickStart  = Clock::now();
                 const unsigned int targetPid  = self->resolveGamePid_ ? self->resolveGamePid_() : 0U;
                 const int          maxEdge    = self->maxEdge_.load(std::memory_order_relaxed);
-                const unsigned int maxHeight  = static_cast<unsigned int>(std::clamp((maxEdge * 9) / 16, 240, 900));
+                const unsigned int maxHeight  = static_cast<unsigned int>(std::clamp((maxEdge * 9) / 16, 180, 1440));
 
                 if (targetPid > 0 && self->api_) {
                     if (auto cap = self->api_->capture(targetPid, maxHeight)) {
@@ -883,8 +883,11 @@ private:
             return;
         }
         const std::string op = cmd.value("op", "");
-        if (op == "fps" && cmd.contains("fps") && cmd["fps"].is_number_integer()) {
+        if ((op == "fps" || op == "update") && cmd.contains("fps") && cmd["fps"].is_number_integer()) {
             fps_.store(std::clamp(cmd["fps"].get<int>(), 5, 35), std::memory_order_relaxed);
+        }
+        if (op == "update" && cmd.contains("max_edge") && cmd["max_edge"].is_number_integer()) {
+            maxEdge_.store(std::clamp(cmd["max_edge"].get<int>(), 256, 2560), std::memory_order_relaxed);
         } else if (op == "stop") {
             closed_ = true;
             releaseInput();

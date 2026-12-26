@@ -9,6 +9,11 @@ interface Props {
   discoverySupported: boolean;
   discoveryLoaded: boolean;
   discoveredPaths: string[];
+  showUpdateNewBadge?: boolean;
+  updateNewBadgeTooltip?: string;
+  onUpdateNewBadgeClick?: () => void;
+  isCheckingUpdate?: boolean;
+  onCheckUpdate?: () => void;
   embedded?: boolean;
   hideLabel?: boolean;
 }
@@ -29,6 +34,11 @@ export const LauncherSettings: React.FC<Props> = ({
   discoverySupported,
   discoveryLoaded,
   discoveredPaths,
+  showUpdateNewBadge = false,
+  updateNewBadgeTooltip,
+  onUpdateNewBadgeClick,
+  isCheckingUpdate = false,
+  onCheckUpdate,
   embedded = false,
   hideLabel = false,
 }) => {
@@ -140,6 +150,32 @@ export const LauncherSettings: React.FC<Props> = ({
         >
           <span className="codicon codicon-device-desktop toolbar-select-leading-icon" aria-hidden="true" />
           <span className="toolbar-select-text">{currentDisplayLabel}</span>
+          {showUpdateNewBadge && (
+            <span
+              role="button"
+              tabIndex={0}
+              className="launcher-update-new-badge"
+              title={updateNewBadgeTooltip || t.pcUpdateNewBadgeTooltip}
+              aria-label={updateNewBadgeTooltip || t.pcUpdateNewBadgeTooltip}
+              onMouseDown={(event) => {
+                event.stopPropagation();
+              }}
+              onClick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                onUpdateNewBadgeClick?.();
+              }}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  onUpdateNewBadgeClick?.();
+                }
+              }}
+            >
+              New
+            </span>
+          )}
           <span className="codicon codicon-chevron-down toolbar-select-chevron" aria-hidden="true" />
         </button>
 
@@ -197,7 +233,7 @@ export const LauncherSettings: React.FC<Props> = ({
 
             <div className="game-path-divider" role="separator" />
 
-            {/* 最后一项：浏览... */}
+            {/* 底部操作：浏览... / 检查更新 */}
             <button
               type="button"
               role="option"
@@ -210,6 +246,31 @@ export const LauncherSettings: React.FC<Props> = ({
                 <span className="game-path-option-title">{t.launcherBrowseItem}</span>
               </span>
             </button>
+
+            {onCheckUpdate && (
+              <button
+                type="button"
+                role="option"
+                aria-selected={false}
+                disabled={isCheckingUpdate}
+                className="game-path-option is-compact is-action"
+                onClick={() => {
+                  setIsOpen(false);
+                  onCheckUpdate();
+                }}
+              >
+                <span
+                  className={`codicon codicon-sync${
+                    isCheckingUpdate ? ' codicon-modifier-spin' : ''
+                  }`}
+                />
+                <span className="game-path-option-content">
+                  <span className="game-path-option-title">
+                    {isCheckingUpdate ? t.launcherCheckingUpdateItem : t.launcherCheckUpdateItem}
+                  </span>
+                </span>
+              </button>
+            )}
           </div>
         )}
       </div>

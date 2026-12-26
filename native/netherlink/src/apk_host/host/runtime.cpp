@@ -1,0 +1,1223 @@
+#include "runtime.hpp"
+#include "graphics.hpp"
+#include <windows.h>
+#include <bcrypt.h>
+#include <bit>
+#include <cmath>
+#include <cstring>
+#include <thread>
+#include <format>
+
+namespace apk {
+    namespace {
+        using guest::Operation;
+        const std::unordered_map<string, Operation> fast{
+            {"memcpy", Operation::copy},
+            {"memmove", Operation::copy},
+            {"memset", Operation::fill},
+            {"memcmp", Operation::compare},
+            {"memchr", Operation::find},
+            {"strlen", Operation::length},
+            {"strcmp", Operation::strings},
+            {"strncmp", Operation::prefix},
+            {"__strlen_chk", Operation::checked_length},
+            {"__memcpy_chk", Operation::checked_copy},
+            {"__memmove_chk", Operation::checked_copy},
+            {"__memset_chk", Operation::checked_fill},
+            {"fmodf", Operation::remainder_float},
+            {"sincosf", Operation::sincos_float},
+            {"atan2f", Operation::atan2_float},
+            {"sinf", Operation::sin_float},
+            {"cosf", Operation::cos_float},
+            {"asinf", Operation::asin_float},
+            {"acosf", Operation::acos_float},
+            {"tanf", Operation::tan_float},
+            {"atanf", Operation::atan_float},
+            {"powf", Operation::pow_float},
+            {"ldexpf", Operation::scale_float}
+        };
+        enum class Native : uint32_t {
+            self = 1,
+            specific,
+            lock,
+            unlock,
+            tryLock,
+            ndkTryLock,
+            duplicateString,
+            semWait,
+            semPost,
+            getEnv,
+            jniIdentity,
+            jniZero,
+            steadyClock,
+            systemClock,
+            allocate,
+            release,
+            profiler,
+            disconnected,
+            errLocation,
+            clock,
+            timeOfDay,
+            broadcast,
+            signal,
+            caret,
+            timeSeconds,
+            findChar,
+        };
+        const std::unordered_map<string, Native> nativeImports{
+            {"gettid", Native::self},
+            {"pthread_self", Native::self},
+            {"pthread_getspecific", Native::specific},
+            {"pthread_mutex_lock", Native::lock},
+            {"pthread_mutex_unlock", Native::unlock},
+            {"pthread_mutex_trylock", Native::tryLock},
+            {"strdup", Native::duplicateString},
+            {"sem_post", Native::semPost},
+            {"vm:6", Native::getEnv},
+            {"jni:15", Native::jniZero},
+            {"jni:19", Native::jniZero},
+            {"jni:20", Native::jniIdentity},
+            {"jni:50", Native::caret},
+            {"time", Native::timeSeconds},
+            {"strchr", Native::findChar},
+            {"sem_wait", Native::semWait},
+            {"sem_trywait", Native::semWait},
+            {"ndk:try_lock", Native::ndkTryLock},
+            {"ndk:steady_clock", Native::steadyClock},
+            {"ndk:system_clock", Native::systemClock},
+            {"malloc", Native::allocate},
+            {"free", Native::release},
+            {"__errno", Native::errLocation},
+            {"_ZN5tracy11GetProfilerEv", Native::profiler},
+            {"___tracy_connected", Native::disconnected},
+            {"clock_gettime", Native::clock},
+            {"gettimeofday", Native::timeOfDay},
+            {"pthread_cond_broadcast", Native::broadcast},
+            {"pthread_cond_signal", Native::signal}
+        };
+        using GLScalar = Graphics::Scalar;
+        const std::unordered_map<string, GLScalar> graphicsImports{
+            {"glBindTexture", GLScalar::texture},
+            {"glBindBuffer", GLScalar::buffer},
+            {"glTexParameteri", GLScalar::parameter},
+            {"glUniform1i", GLScalar::uniform},
+            {"glActiveTexture", GLScalar::active},
+            {"glUseProgram", GLScalar::program},
+            {"glEnable", GLScalar::enable},
+            {"glDisable", GLScalar::disable}
+        };
+        uint64_t capacity(size_t size) {
+            auto step = size <= 4096 ? 16ull : 1ull << (std::bit_width(size) - 5);
+            return (std::max<size_t>(size, 1) + step - 1) & ~(step - 1);
+        }
+    } // namespace
+    Host::Host(Source& apk, const wchar_t* cache, bool parallel)
+    : dualRequested(parallel),
+      slots((stop - traps) / 8),
+      bridge{traps, slots.size(), slots.data(), nullptr, nullptr},
+      cpu(nldyn::nl_dyn_create(&bridge, stop, cache), nldyn::nl_dyn_destroy),
+      source(apk),
+      caching(cache != nullptr) {
+        if (!cpu) throw std::runtime_error("cannot create ARM64 CPU");
+        // The native host never reads per-import counts. Keeping the slot
+        // table read-only avoids bouncing its cache lines between JIT lanes.
+        nl_dyn_count_imports(cpu.get(), false);
+        nl_dyn_set_fast_call(cpu.get(), this, fastImport);
+        using namespace std::chrono;
+        start    = gameTime.read();
+        epoch    = duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count() - start;
+        storage  = memoryStorage(source);
+        profiler = alloc(page);
+        map(traps, stop - traps + page, 5);
+        put<uint32_t>(stop, 0xd4000021);
+        threads.emplace_back();
+        map(0x1000000, 8 << 20, 3);
+        state().tls         = alloc(page);
+        thread().error      = alloc(4);
+        vm                  = table("vm:", 8);
+        env                 = table("jni:", 233);
+        activity            = object(string(activityClass));
+        assets              = object("android/content/res/AssetManager");
+        config              = object("android/content/res/Configuration");
+        classLoader         = object("java/lang/ClassLoader");
+        window              = alloc(8);
+        auto standard       = alloc(page);
+        dataSymbols["__sF"] = standard;
+        for (auto [key, p] : std::initializer_list<std::pair<string, Addr>>{
+                 {"stdin", standard},
+                 {"stdout", standard + 152},
+                 {"stderr", standard + 304},
+                 {"environ", alloc(8)}
+             }) {
+            auto ref = alloc(8);
+            put(ref, p);
+            dataSymbols[key] = ref;
+        }
+    }
+    void Host::check(int result) const {
+        if (result < 0) throw std::runtime_error(nl_dyn_error(activeCpu()));
+    }
+    void Host::map(Addr addr, size_t size, unsigned mode) { check(nl_dyn_map(cpu.get(), addr, size, mode, 0)); }
+    void Host::read(Addr addr, void* out, size_t n) const {
+        if (n) check(nl_dyn_copy(activeCpu(), addr, out, n, false));
+    }
+    void Host::write(Addr addr, const void* in, size_t n) {
+        if (n) check(nl_dyn_copy(activeCpu(), addr, const_cast<void*>(in), n, true));
+    }
+    string Host::text(Addr addr, size_t max) const {
+        string result;
+        char   buf[256];
+        while (result.size() < max && result.size() < (1 << 20)) {
+            auto n = std::min<size_t>({sizeof(buf), page - addr % page, max - result.size()});
+            read(addr, buf, n);
+            auto at = std::find(buf, buf + n, 0);
+            result.append(buf, at);
+            if (at != buf + n) return result;
+            addr += n;
+        }
+        if (result.size() == max) return result;
+        throw std::runtime_error("unterminated guest string");
+    }
+    Addr Host::alloc(size_t n, size_t align) {
+        constexpr auto ceiling = heapBase + (2560ull << 20);
+        if (!std::has_single_bit(align) || align > (1 << 30)) throw std::runtime_error("bad alignment");
+        auto ptr = (top + align - 1) & ~(align - 1);
+        if (ptr >= ceiling || n > ceiling - ptr) throw std::runtime_error("guest heap exhausted");
+        top = ptr + std::max<size_t>(n, 1);
+        if (top > end) {
+            constexpr Addr chunk = 16 << 20;
+            auto           next  = (top + chunk - 1) & ~(chunk - 1);
+            map(end, next - end, 3);
+            end = next;
+        }
+        return ptr;
+    }
+    Addr Host::allocate(size_t n, size_t align, bool clear) {
+        if (n > 2560ull << 20) throw std::runtime_error("oversized allocation");
+        auto  cap  = capacity(n);
+        auto& pool = freeLists[cap];
+        if (!pool.empty() && align <= 16) {
+            auto&      record = pool.back();
+            const auto ptr    = record.key();
+            if (clear) write(ptr, Bytes(n).data(), n);
+            record.mapped() = n;
+            if (!sizes.insert(std::move(record)).inserted) throw std::runtime_error("duplicate allocation");
+            pool.pop_back();
+            return ptr;
+        }
+        auto ptr = alloc(cap, std::max<size_t>(align, 16));
+        starts.push_back(ptr);
+        sizes.emplace(ptr, n);
+        return ptr;
+    }
+    void Host::release(Addr p) {
+        if (!p) return;
+        auto found = sizes.find(p);
+        if (found == sizes.end()) throw std::runtime_error("invalid guest free");
+        auto& pool = freeLists.at(capacity(found->second));
+        pool.push_back(sizes.extract(found));
+    }
+    Addr Host::cstring(const string& s) {
+        auto ref = alloc(s.size() + 1);
+        write(ref, s.c_str(), s.size() + 1);
+        return ref;
+    }
+    // In a JIT callback, state() is a stale snapshot. Only use the live
+    // argument registers, and defer anything that may modify executable maps.
+    nldyn::FastResult Host::fastImport(void* context, uint32_t code, const uint64_t* args, uint64_t* out) noexcept {
+        auto& host = *static_cast<Host*>(context);
+        return host.invokeFast(host.current, code, args, out);
+    }
+    nldyn::FastResult Host::workerImport(void* context, uint32_t code, const uint64_t* args, uint64_t* out) noexcept {
+        // No EGL context is current on this thread. Dispatch such calls at
+        // the rendezvous, never from a secondary CPU callback.
+        if (code >= uint32_t(GLScalar::texture)) return nldyn::FastResult::defer;
+        auto& host = *static_cast<Host*>(context);
+        return host.invokeFast(host.pairedThread, code, args, out);
+    }
+    void Host::enableWorker() {
+        auto lane = nldyn::nl_dyn_peer(cpu.get());
+        if (!lane) throw std::runtime_error(std::string("cannot attach worker: ") + nl_dyn_error(cpu.get()));
+        nldyn::nl_dyn_set_fast_call(lane, this, workerImport);
+        worker.emplace(lane, performancePool);
+    }
+    nldyn::FastResult Host::invokeFast(size_t tid, uint32_t code, const uint64_t* args, uint64_t* out) noexcept {
+        // Thread IDs, TLS keys, errno slots and clock anchors cannot change
+        // during a paired slice. These reads need no callback serialization.
+        switch (Native(code)) {
+        case Native::caret: {
+            // Only the read-only GameActivity query can bypass general JNI.
+            auto i = ids.find(args[2]);
+            if (args[0] != env || args[1] != activity || i == ids.end() || i->second.type != activityClass
+                || i->second.name != "getCaretPosition" || i->second.signature != "()I")
+                return nldyn::FastResult::defer;
+            *out = editor.caret();
+            break;
+        }
+        case Native::timeSeconds:
+            if (args[0]) return nldyn::FastResult::defer;
+            *out = (gameTime.read() + epoch) / 1000000000;
+            break;
+        case Native::self:
+            *out = tid + 1;
+            break;
+        case Native::specific:
+            *out = threads[tid].specific(args[0]);
+            break;
+        case Native::errLocation:
+            *out = threads[tid].error;
+            break;
+        case Native::steadyClock:
+            *out = gameTime.read();
+            break;
+        case Native::systemClock:
+            *out = (gameTime.read() + epoch) / 1000;
+            break;
+        default:
+            return invokeShared(tid, code, args, out);
+        }
+        return nldyn::FastResult::handled;
+    }
+    std::unique_lock<std::mutex> Host::lockWhilePaired(std::mutex& mutex) {
+        // Only the foreground submits work. After observing idle (acquire),
+        // no new callback can start until it submits the next slice.
+        if (!pairedThread || !worker->busy()) return {};
+        std::unique_lock lock(mutex, std::defer_lock);
+        for (int i = 0; i < 16; ++i) {
+            if (lock.try_lock()) return lock;
+            YieldProcessor();
+        }
+        lock.lock();
+        return lock;
+    }
+
+    nldyn::FastResult Host::invokeShared(size_t tid, uint32_t code, const uint64_t* args, uint64_t* out) noexcept {
+        using Result    = nldyn::FastResult;
+        auto&      host = *this;
+        const Addr a    = args[0];
+        try {
+            if (code >= uint32_t(GLScalar::texture)) {
+                if (!host.graphics) return Result::defer;
+                // EGL is foreground-only. Vertex setup needs the allocation
+                // index; other draws use only this lane's registers and TLB.
+                if (code >= Graphics::streamBase) {
+                    const auto&                  name = host.names.at(code - Graphics::streamBase);
+                    std::unique_lock<std::mutex> lock;
+                    if (name == "glVertexAttribPointer") lock = lockWhilePaired(heapMutex);
+                    *out = host.graphics->stream(host, name, args);
+                } else host.graphics->scalar(GLScalar(code), args);
+                return Result::handled;
+            }
+            const auto op = Native(code);
+            // Mappings stay frozen during Run. No fast callback needs both
+            // the allocator index and scheduler state; new operations default
+            // to serialized dispatch unless explicitly classified here.
+            std::unique_lock<std::mutex> lock;
+            switch (op) {
+            case Native::allocate:
+            case Native::duplicateString:
+            case Native::release:
+                lock = lockWhilePaired(heapMutex);
+                break;
+            case Native::findChar:
+            case Native::getEnv:
+            case Native::jniZero:
+            case Native::jniIdentity:
+            case Native::timeOfDay:
+            case Native::clock:
+            case Native::profiler:
+            case Native::disconnected:
+                break;
+            default:
+                lock = lockWhilePaired(callbackMutex);
+                break;
+            }
+            switch (op) {
+            case Native::lock:
+            case Native::tryLock:
+                if (!locks.acquire(a, unsigned(tid))) {
+                    if (op == Native::lock) return Result::defer;
+                    *out = 16;
+                }
+                break;
+            case Native::ndkTryLock:
+                *out = locks.acquire(a, unsigned(tid)); // libc++ returns bool, not pthread's errno.
+                break;
+            case Native::findChar:
+            case Native::duplicateString: {
+                // Heap expansion belongs to the scheduler, not the JIT callback.
+                // For long strings the regular ABI adapter handles the entire copy.
+                char       value[256];
+                const auto count = std::min<size_t>(sizeof(value), page - a % page);
+                host.read(a, value, count);
+                auto endOfText = static_cast<const char*>(std::memchr(value, 0, count));
+                if (!endOfText) return Result::defer;
+                if (op == Native::findChar) {
+                    const auto* at =
+                        static_cast<const char*>(std::memchr(value, int(args[1] & 255), size_t(endOfText - value) + 1));
+                    *out = at ? a + (at - value) : 0;
+                    break;
+                }
+                const auto bytes = size_t(endOfText - value) + 1;
+                if (capacity(bytes) + 16 > host.end - host.top) return Result::defer;
+                *out = host.allocate(bytes);
+                host.write(*out, value, bytes);
+                break;
+            }
+            case Native::semPost:
+                if (!host.postSemaphore(a)) return Result::defer;
+                if (host.yield) return Result::reschedule;
+                break;
+            case Native::getEnv:
+                if (a != host.vm || args[1] < 0x1000000 || args[1] > heapBase - sizeof(Addr)) return Result::defer;
+                host.put(args[1], host.env);
+                break;
+            case Native::jniIdentity:
+            case Native::jniZero:
+                if (a != host.env) return Result::defer;
+                if (op == Native::jniIdentity) *out = args[1];
+                break;
+            case Native::semWait: {
+                auto it = host.semaphores.find(a);
+                if (it == host.semaphores.end() || it->second == 0) return Result::defer;
+                --it->second;
+                break;
+            }
+            case Native::unlock:
+                host.unlock(a, tid);
+                if (host.yield) return Result::reschedule;
+                break;
+            case Native::allocate:
+                // Heap growth maps new pages and must happen outside Run().
+                if (a > imageLimit || capacity(a) + 16 > host.end - host.top) return Result::defer;
+                *out = host.allocate(a);
+                break;
+            case Native::release:
+                host.release(a);
+                break;
+            case Native::profiler:
+                *out = host.profiler;
+                break;
+            case Native::disconnected:
+                break;
+            case Native::broadcast:
+            case Native::signal:
+                host.notifyCondition(a, op == Native::broadcast);
+                if (host.yield) return Result::reschedule;
+                break;
+            case Native::timeOfDay:
+            case Native::clock: {
+                const bool timeval = op == Native::timeOfDay;
+                if (timeval && args[1]) return Result::defer;
+                const auto ptr = timeval ? a : args[1];
+                if (ptr >= heapBase || ptr < 0x1000000 || ptr > heapBase - 16) return Result::defer;
+                auto                stamp = host.gameTime.read() + (timeval || !a ? host.epoch : 0);
+                std::array<Addr, 2> time{stamp / 1000000000, stamp % 1000000000};
+                if (timeval) time[1] /= 1000;
+                host.write(ptr, time.data(), sizeof time);
+                break;
+            }
+            default:
+                return Result::defer;
+            }
+            return Result::handled;
+        } catch (...) {
+            std::lock_guard lock(callbackMutex);
+            host.fastError = std::current_exception();
+            return Result::failed;
+        }
+    }
+    Addr Host::trap(const string& name) {
+        if (auto i = trapsByName.find(name); i != trapsByName.end()) return i->second;
+        if (names.size() == slots.size()) throw std::runtime_error("too many imports");
+        auto addr = traps + 8 * names.size();
+        if (auto op = fast.find(name); op != fast.end()) slots[names.size()].op = op->second;
+        if (auto i = nativeImports.find(name); i != nativeImports.end())
+            slots[names.size()].reserved = uint32_t(i->second);
+        else if (isTracyGetProfiler(name))
+            slots[names.size()].reserved = uint32_t(Native::profiler);
+        else if (isTracyOfflineZero(name))
+            slots[names.size()].reserved = uint32_t(Native::disconnected);
+        if (auto gl = graphicsImports.find(name); gl != graphicsImports.end())
+            slots[names.size()].reserved = uint32_t(gl->second);
+        else if (Graphics::isStream(name)) slots[names.size()].reserved = Graphics::streamBase + uint32_t(names.size());
+        names.push_back(name);
+        trapsByName.emplace(name, addr);
+        // Constant offline profiler results fit in a MOVZ + RET. Leave the
+        // pointer on the callback path if it ever needs a second immediate.
+        uint32_t first = 0xd4000001; // SVC #0
+        if (isTracyOfflineZero(name) || name == "pthread_mutex_destroy") first = 0xd2800000;
+        if (isTracyGetProfiler(name) && !(profiler & ~0xffff0000ull))
+            first = 0xd2a00000 | (uint32_t(profiler >> 16) << 5);
+        put<uint64_t>(addr, 0xd65f03c000000000ull | first);
+        return addr;
+    }
+
+    void Host::registerImage(const string& name, Addr base, View data) {
+        unsigned char digest[32];
+        if (BCryptHash(
+                BCRYPT_SHA256_ALG_HANDLE,
+                nullptr,
+                0,
+                const_cast<PUCHAR>(data.data()),
+                static_cast<ULONG>(data.size()),
+                digest,
+                sizeof digest
+            )
+            < 0)
+            throw std::runtime_error("cache identity unavailable");
+        string key = std::format("native:{}:{:x}:", name, base);
+        for (auto v : digest) key += std::format("{:02x}", v);
+        check(nl_dyn_register(cpu.get(), key.c_str(), base, data.size()));
+    }
+    std::array<uint64_t, 6> Host::stats() {
+        std::array<uint64_t, 6> out{};
+        check(nl_dyn_stats(cpu.get(), out.data()));
+        return out;
+    }
+
+    void Host::spawn(Addr entry, Addr arg) {
+        if (threads.size() >= 32) throw std::runtime_error("guest thread limit");
+        auto& t     = threads.emplace_back();
+        Addr  stack = 0x20000000 + threads.size() * 0x800000;
+        map(stack, 4 << 20, 3);
+        t.state.sp    = stack + (4 << 20) - 256;
+        t.state.pc    = entry;
+        t.state.x[30] = stop;
+        t.state.tls   = alloc(page);
+        t.state.x[0]  = arg;
+        t.error       = alloc(4);
+    }
+
+    bool Host::lock(Addr id, bool queue) { return locks.acquire(id, unsigned(current), queue); }
+    void Host::wake(Thread& t) {
+        t.wait = Thread::ready;
+        // Re-enter schedule() promptly when a blocked game thread wakes, or
+        // a solo foreground slice can now be paired with a ready worker.
+        if (&t == &threads[0] || (worker && !pairedThread && (current == 1 || &t == &threads[1]))) yield = true;
+    }
+    void Host::unlock(Addr id, size_t owner) {
+        if (auto waiter = locks.release(id, unsigned(owner))) wake(threads[*waiter]);
+    }
+    bool Host::postSemaphore(Addr id) {
+        auto it = semaphores.find(id);
+        if (it == semaphores.end()) return false;
+        for (auto& t : threads)
+            if (t.wait == Thread::semaphore && t.key == id) {
+                wake(t);
+                return true;
+            }
+        if (it->second == INT32_MAX) return false;
+        ++it->second;
+        return true;
+    }
+    void Host::notifyCondition(Addr key, bool all) {
+        for (auto& t : threads)
+            if (t.wait == Thread::condition && t.key == key) {
+                t.deadline = 0;
+                wake(t);
+                if (!all) break;
+            }
+    }
+    void Host::schedule() {
+        if (pendingUi) {
+            if (!uiEntry || threads[0].wait != Thread::parked) throw std::runtime_error("UI thread unavailable");
+            current       = 0;
+            thread().wait = Thread::ready;
+            state().pc    = uiEntry;
+            state().x[30] = stop;
+            state().x[0]  = env;
+            state().x[1]  = activity;
+            state().x[2]  = *pendingUi;
+            pendingUi.reset();
+            return;
+        }
+        for (;;) {
+            const auto now  = gameTime.read();
+            Addr       next = UINT64_MAX;
+            for (auto& t : threads)
+                if (t.deadline) {
+                    if (t.deadline <= now) {
+                        if (t.wait == Thread::condition) t.state.x[0] = 110;
+                        t.deadline = 0;
+                        t.wait     = Thread::ready;
+                    } else next = std::min(next, t.deadline);
+                }
+            const auto count    = threads.size();
+            const auto previous = current;
+            for (size_t i = 1; i <= count; ++i) {
+                size_t j = (previous + i) % count;
+                auto&  t = threads[j];
+                if (t.wait != Thread::ready) continue;
+                current = j;
+                if (t.relock) {
+                    if (!lock(t.relock, true)) {
+                        t.wait = Thread::mutex;
+                        t.key  = t.relock;
+                        continue;
+                    }
+                    t.relock = 0;
+                }
+                return;
+            }
+            if (next == UINT64_MAX) throw std::runtime_error("guest deadlock");
+            if (!gameTime.realtime()) gameTime.advanceTo(next);
+            else {
+                if (graphics) graphics->checkWindow();
+                std::this_thread::sleep_for(std::chrono::nanoseconds(std::min<Addr>(next - now, 4000000)));
+            }
+        }
+    }
+
+    void Host::dispatchTrap() {
+        if (state().pc < traps + 4 || state().pc > stop) throw std::runtime_error("unexpected guest trap");
+        const auto& name = names.at((state().pc - traps - 4) / 8);
+        try {
+            state().x[0] = dispatch(name);
+        } catch (const std::exception& e) {
+            throw std::runtime_error(
+                std::format(
+                    "{} (tick={}, tid={}, LR={:#x}, args={:#x},{:#x},{:#x}) : {}",
+                    name,
+                    ticks,
+                    current + 1,
+                    state().x[30],
+                    state().x[0],
+                    state().x[1],
+                    state().x[2],
+                    e.what()
+                )
+            );
+        }
+    }
+    // Thread zero owns UI calls; thread one owns EGL. Respect the scheduler's
+    // turn even when it picked a worker first. A ready mutex waiter must still
+    // reacquire its lock through schedule() before it can join a pair.
+    size_t Host::partner() const {
+        if (!worker || !current || uiCaller || !threads[1].canPair()) return 0;
+        if (current > 1) return current;
+        for (size_t i = 2; i < threads.size(); i++)
+            if (threads[i].canPair()) return i;
+        return 0;
+    }
+
+    int Host::runPair(size_t other, uint64_t& budget, uint64_t& workerBudget, bool switched) {
+        auto&      foreground = state();
+        auto&      bg         = threads[other];
+        const auto initial    = workerBudget;
+        const bool measure    = graphics->measuring;
+        const auto before     = FrameMeter::Clock::now();
+        pairedThread          = other;
+        ++runs;
+        worker->start(bg.state, workerBudget, switched);
+        // Only register-only GL calls may continue while the peer runs.
+        // Never enter general host dispatch or mutate mappings until it stops.
+        const auto begin = FrameMeter::Clock::now();
+        int        event = nl_dyn_run(cpu.get(), &foreground, &budget, switched);
+        try {
+            while (event == 1 && budget && worker->busy() && foreground.pc >= traps + 4 && foreground.pc <= stop) {
+                const auto& name = names.at((foreground.pc - traps - 4) / 8);
+                if (!graphics->registerCommand(name, foreground)) break;
+                foreground.x[0] = 0;
+                ++runs;
+                event = nl_dyn_run(cpu.get(), &foreground, &budget, false);
+            }
+        } catch (...) {
+            // Publish the exception, but still join before unwinding the host.
+            std::lock_guard lock(callbackMutex);
+            fastError = std::current_exception();
+        }
+        const auto                  mainEnd = FrameMeter::Clock::now();
+        FrameMeter::Clock::duration overlap{};
+        int                         secondary = worker->finish(workerBudget, begin, mainEnd, overlap, true);
+        pairedThread                          = 0;
+        if (measure) {
+            graphics->cpuTime     += FrameMeter::Clock::now() - before;
+            graphics->overlapTime += overlap;
+            ++graphics->pairedRuns;
+            graphics->workerInsns += initial - workerBudget;
+        }
+        if (fastError) std::rethrow_exception(fastError);
+        check(event);
+        if (secondary < 0) throw std::runtime_error(nl_dyn_error(worker->cpu));
+        if (bg.state.pc == stop) bg.wait = Thread::finished;
+        else if (secondary == 1) {
+            current = other;
+            dispatchTrap();
+            if (bg.wait != Thread::ready) workerBudget = 0;
+            current = 1;
+        } else if (secondary == nldyn::rescheduleEvent) workerBudget = 0;
+        else if (secondary != 0 && secondary != 3) throw std::runtime_error("unexpected worker event");
+        return event;
+    }
+
+    void Host::run() {
+        paused = false;
+        for (unsigned slice = 0; slice < 32768; ++slice) {
+            if (graphics) graphics->checkWindow();
+            const auto scheduled = current;
+            const auto other     = partner();
+            if (other) current = 1;
+            // Use idle foreground time up to a full slice, but request a
+            // yield at the next safe block edge whenever the foreground stops.
+            uint64_t workerBudget = 500000;
+            uint64_t budget       = 500000;
+            // If a worker is running alone, revisit foreground deadlines
+            // promptly in play. Preserve long bulk-load slices at startup.
+            if (current > 1 && ticks >= 180) budget = worker ? 120000 : 8000000;
+            gameTime.slice();
+            yield         = false;
+            bool switched = true;
+            while (budget && !yield && thread().wait == Thread::ready) {
+                ++runs;
+                int event;
+                if (other && workerBudget && threads[other].canPair()) {
+                    event = runPair(other, budget, workerBudget, switched);
+                } else {
+                    const bool measure = graphics && graphics->measuring;
+                    auto       before  = measure ? FrameMeter::Clock::now() : FrameMeter::Clock::time_point{};
+                    event              = nl_dyn_run(cpu.get(), &state(), &budget, switched);
+                    if (measure) graphics->cpuTime += FrameMeter::Clock::now() - before;
+                }
+                switched = false;
+                if (fastError) std::rethrow_exception(fastError);
+                check(event);
+                if (event == nldyn::rescheduleEvent) break;
+                if (state().pc == stop) {
+                    if (!current) {
+                        thread().wait = Thread::parked;
+                        if (!uiCaller) return;
+                        current       = std::exchange(uiCaller, 0);
+                        thread().wait = Thread::ready;
+                        break;
+                    }
+                    thread().wait = Thread::finished;
+                    break;
+                }
+                if (event == 3) continue;
+                if (!event) break;
+                if (event != 1) throw std::runtime_error("unknown guest event");
+                dispatchTrap();
+            }
+            if (paused) {
+                cursor  = current;
+                current = 0;
+                return;
+            }
+            if (other) current = scheduled;
+            schedule();
+        }
+        throw std::runtime_error("guest scheduling budget reached");
+    }
+    void Host::resume() {
+        current = cursor;
+        schedule();
+        run();
+    }
+    Addr Host::call(Addr address, std::initializer_list<Addr> args, std::initializer_list<float> floats) {
+        if (!address || args.size() > 32 || floats.size() > 8) throw std::runtime_error("invalid guest call");
+        current       = 0;
+        thread().wait = Thread::ready;
+        state().sp    = 0x1800000 - 256;
+        state().pc    = address;
+        state().x[30] = stop;
+        // AAPCS64 assigns separate register banks for GP and FP arguments.
+        // Remaining GP arguments use eight-byte stack slots at the incoming SP.
+        std::copy_n(args.begin(), std::min<size_t>(8, args.size()), state().x.begin());
+        if (args.size() > 8) write(state().sp, args.begin() + 8, (args.size() - 8) * sizeof(Addr));
+        unsigned i = 0;
+        for (float f : floats) state().v[i++] = {std::bit_cast<uint32_t>(f), 0};
+        run();
+        return state().x[0];
+    }
+    Addr Host::pthreadCall(const string& name) {
+        auto& x = state().x;
+        Addr  a = x[0], b = x[1];
+        if (name == "pthread_self" || name == "gettid") return current + 1;
+        if (name == "pthread_equal") return a == b;
+        if (name == "pthread_gettid_np") return a;
+        if (name == "pthread_attr_destroy" || name == "pthread_attr_setstacksize" || name == "pthread_setname_np")
+            return 0;
+        if (name == "pthread_key_delete") {
+            for (auto& t : threads) t.setSpecific(a, 0);
+            return 0;
+        }
+        if (name == "pthread_create") {
+            spawn(x[2], x[3]);
+            put<Addr>(a, threads.size());
+            return 0;
+        }
+        if (name == "pthread_once") {
+            if (!get<uint32_t>(a)) {
+                put<uint32_t>(a, 2);
+                thread().returns.push_back(x[30]);
+                x[30]      = trap("pthread_once_done");
+                state().pc = b;
+            }
+            return 0;
+        }
+        if (name == "pthread_once_done") {
+            if (thread().returns.empty()) throw std::runtime_error("unexpected pthread_once return");
+            x[30] = thread().returns.back();
+            thread().returns.pop_back();
+            return 0;
+        }
+        if (name == "pthread_key_create") {
+            put(a, nextKey++);
+            return 0;
+        }
+        if (name == "pthread_setspecific") {
+            thread().setSpecific(a, b);
+            return 0;
+        }
+        if (name == "pthread_getspecific") return thread().specific(a);
+        if (name == "pthread_mutex_lock" || name == "pthread_mutex_trylock") {
+            if (!lock(a, name == "pthread_mutex_lock")) {
+                if (name == "pthread_mutex_trylock") return 16;
+                thread().wait = Thread::mutex;
+                thread().key = thread().relock = a;
+            }
+            return 0;
+        }
+        if (name == "pthread_mutex_unlock") {
+            unlock(a, current);
+            return 0;
+        }
+        if (name == "pthread_detach" || name == "pthread_condattr_init" || name == "pthread_condattr_destroy"
+            || name == "pthread_condattr_setclock" || name == "pthread_cond_destroy")
+            return 0;
+        if (name == "pthread_cond_wait" || name == "pthread_cond_timedwait") {
+            if (name == "pthread_cond_timedwait") {
+                auto tm           = get<std::array<Addr, 2>>(x[2]);
+                Addr target       = tm[0] * 1000000000 + tm[1];
+                thread().deadline = std::max<Addr>(1, target > epoch ? target - epoch : target);
+            }
+            unlock(b, current);
+            thread().wait   = Thread::condition;
+            thread().key    = a;
+            thread().relock = b;
+            return 0;
+        }
+        if (name == "pthread_cond_broadcast" || name == "pthread_cond_signal") {
+            notifyCondition(a, name == "pthread_cond_broadcast");
+            return 0;
+        }
+        if (name == "pthread_mutex_init" || name == "pthread_mutex_destroy" || name == "pthread_cond_init"
+            || name == "pthread_mutexattr_init" || name == "pthread_mutexattr_settype"
+            || name == "pthread_mutexattr_destroy" || name == "pthread_attr_init"
+            || name == "pthread_attr_setdetachstate" || name == "pthread_rwlock_init" || name == "pthread_rwlock_rdlock"
+            || name == "pthread_rwlock_wrlock" || name == "pthread_rwlock_unlock" || name == "pthread_rwlock_destroy")
+            return 0;
+        throw std::runtime_error("unsupported pthread call");
+    }
+    Addr Host::dispatch(const string& n) {
+        auto& x = state().x;
+        Addr  a = x[0], b = x[1], c = x[2], d = x[3];
+        if (n.starts_with("gl") || n.starts_with("egl") || n == "dlsym") {
+            if (!graphics) throw std::runtime_error("missing graphics backend");
+            // An import from the second lane was deferred to the EGL owner.
+            if (auto it = graphicsImports.find(n); it != graphicsImports.end()) {
+                graphics->scalar(it->second, x.data());
+                return 0;
+            }
+            if (Graphics::isStream(n)) return graphics->stream(*this, n, x.data());
+            return graphics->dispatch(*this, n);
+        }
+        if (n.starts_with("jni:") || n.starts_with("vm:")) return java(n);
+        if (n.starts_with("pthread_") || n == "gettid") return pthreadCall(n);
+        if (n == "memalign") return allocate(b, a);
+        if (n == "malloc") return allocate(a);
+        if (n == "free") {
+            release(a);
+            return 0;
+        }
+        if (n == "calloc") {
+            if (a && b > imageLimit / a) throw std::runtime_error("calloc overflow");
+            return allocate(a * b, 16, true);
+        }
+        if (n == "realloc") {
+            if (!a) return allocate(b);
+            if (!b) {
+                release(a);
+                return 0;
+            }
+            size_t old = sizes.at(a);
+            if (capacity(old) == capacity(b)) {
+                sizes[a] = b;
+                return a;
+            }
+            auto  ptr = allocate(b);
+            Bytes temp(std::min(b, old));
+            read(a, temp.data(), temp.size());
+            write(ptr, temp.data(), temp.size());
+            release(a);
+            return ptr;
+        }
+        if (n == "posix_memalign") {
+            put(a, allocate(c, b));
+            return 0;
+        }
+        if (n == "newlocale") return alloc(256);
+        if (n == "uselocale") return UINT64_MAX;
+        if (n == "__ctype_get_mb_cur_max") return 1;
+        if (n == "mbtowc" || n == "mbrtowc") {
+            if (!b) return 0;
+            auto ch = get<uint8_t>(b);
+            if (!c || ch > 127) return UINT64_MAX;
+            if (a) put<uint32_t>(a, ch);
+            return ch != 0;
+        }
+        if (n == "getauxval") return a == 6 ? page : a == 16 ? 3 : 0;
+        if (n == "__system_property_get") {
+            put<uint8_t>(b, 0);
+            return 0;
+        }
+        if (n == "dl_iterate_phdr" || n == "phdr_next") return iterateHeaders(n == "dl_iterate_phdr");
+        if (n == "syscall" && a == 270) {
+            // The bionic unwinder reads its own stack through one local/remote
+            // iovec pair. Resolve only the simulated PID and guest mappings.
+            if (b != 1) return error(3);
+            if (d != 1 || x[5] != 1 || x[6]) return error(22);
+            std::vector<std::array<Addr, 3>> regions(nl_dyn_regions(cpu.get(), nullptr, 0));
+            if (regions.empty()) return error(14);
+            nl_dyn_regions(cpu.get(), regions.front().data(), regions.size());
+            auto allowed = [&](Addr ptr, Addr len, unsigned mode) {
+                for (const auto& [lo, hi, access] : regions)
+                    if ((access & mode) && lo <= ptr && ptr <= hi && len - 1 <= hi - ptr) return true;
+                return false;
+            };
+            using IoVec = std::array<Addr, 2>;
+            if (!allowed(c, sizeof(IoVec), 1) || !allowed(x[4], sizeof(IoVec), 1)) return error(14);
+            auto [dest, capacityBytes] = get<IoVec>(c);
+            auto [src, length]         = get<IoVec>(x[4]);
+            auto amount                = std::min(length, capacityBytes);
+            if (!amount) return 0;
+            if (amount > 1 << 20) return error(22);
+            if (!allowed(src, amount, 1) || !allowed(dest, amount, 2)) return error(14);
+            Bytes buf(amount);
+            read(src, buf.data(), amount);
+            write(dest, buf.data(), amount);
+            return amount;
+        }
+        if (n == "syscall" && a == 178) return current + 1;
+        if (n == "syscall" && a == 278) {
+            if (d & ~3ull) return error(22);
+            Bytes buf(std::min<Addr>(c, 65536));
+            if (!buf.empty()
+                && BCryptGenRandom(nullptr, buf.data(), ULONG(buf.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+                throw std::runtime_error("entropy unavailable");
+            write(b, buf.data(), buf.size());
+            return buf.size();
+        }
+        if (n == "syscall") throw std::runtime_error(std::format("unsupported syscall {} ({:#x}, {:#x})", a, b, c));
+        if (n == "getpagesize") return page;
+        if (n == "getpid") return 1;
+        if (n == "dlopen") {
+            linkError = cstring("dynamic loading unavailable");
+            return 0;
+        }
+        if (n == "dlerror") return std::exchange(linkError, 0);
+        if (n == "__errno") return thread().error;
+        if (n == "clock_gettime") {
+            Addr stamp = gameTime.read() + (a ? 0 : epoch);
+            put<Addr>(b, stamp / 1000000000);
+            put<Addr>(b + 8, stamp % 1000000000);
+            return 0;
+        }
+        if (n == "time") {
+            Addr stamp = (gameTime.read() + epoch) / 1000000000;
+            if (a) put(a, stamp);
+            return stamp;
+        }
+        if (n == "srand") {
+            random.seed(uint32_t(a));
+            return 0;
+        }
+        if (n == "rand") return random() & 0x7fffffff;
+        if (n == "__cxa_atexit" || n == "sigaction" || n == "freelocale") return 0;
+        if (n == "localeconv") {
+            if (!locale) {
+                locale   = alloc(96);
+                auto dot = cstring(".");
+                for (int i = 0; i < 10; i++) put(locale + 8 * i, dot + (i ? 1 : 0));
+                write(locale + 80, Bytes(14, 127).data(), 14);
+            }
+            return locale;
+        }
+        if (n.starts_with("sem_")) {
+            if (n == "sem_init") {
+                if (b || c > INT32_MAX) return error(22);
+                semaphores[a] = uint32_t(c);
+                return 0;
+            }
+            if (!semaphores.contains(a)) return error(22);
+            auto& count = semaphores.at(a);
+            if (n == "sem_post") return postSemaphore(a) ? 0 : error(75);
+            if (n == "sem_destroy") {
+                semaphores.erase(a);
+                return 0;
+            }
+            if (n == "sem_wait" || n == "sem_trywait") {
+                if (count) {
+                    --count;
+                    return 0;
+                }
+                if (n == "sem_trywait") return error(11);
+                thread().wait = Thread::semaphore;
+                thread().key  = a;
+                return 0;
+            }
+        }
+        if (n == "__android_log_vprint" || n == "__android_log_print" || n == "__android_log_write") {
+            if (logSink) {
+                const auto prio = uint32_t(a);
+                const string_view lvl = prio >= 6 ? "E" : prio == 5 ? "W" : prio <= 3 ? "D" : "I";
+                const auto tag = b ? text(b, 256) : string{};
+                string body;
+                if (n == "__android_log_write") body = c ? text(c, 65536) : string{};
+                else if (n == "__android_log_print") body = formatGuestLog(c, 0, 3);
+                else body = formatGuestLog(c, d, 3);
+                emitLog(lvl, tag.empty() ? body : ("[" + tag + "] " + body));
+            }
+            return 1;
+        }
+        if (n == "sinf" || n == "cosf" || n == "sincosf" || n == "nextafterf") {
+            auto f = std::bit_cast<float>(uint32_t(state().v[0][0]));
+            if (n == "sincosf") {
+                put<float>(a, std::sin(f));
+                put<float>(b, std::cos(f));
+                return 0;
+            }
+            auto result     = n == "sinf" ? std::sin(f)
+                            : n == "cosf" ? std::cos(f)
+                                          : std::nextafter(f, std::bit_cast<float>(uint32_t(state().v[1][0])));
+            state().v[0][0] = std::bit_cast<uint32_t>(result);
+            return 0;
+        }
+        if (n == "__strncpy_chk2" || n == "__strncpy_chk" || n == "strncpy") {
+            if (c > 65536 || (n != "strncpy" && c > d)) throw std::runtime_error("strncpy bound");
+            auto str = text(b, c);
+            str.resize(c);
+            write(a, str.data(), c);
+            return a;
+        }
+        if (n == "strrchr" || n == "strchr") {
+            auto s = text(a);
+            s.push_back(0);
+            auto at = n == "strrchr" ? s.rfind(char(b)) : s.find(char(b));
+            return at == string::npos ? 0 : a + at;
+        }
+        if (n == "strlen" || n == "__strlen_chk") {
+            auto len = text(a).size();
+            if (n == "__strlen_chk" && len >= b) throw std::runtime_error("strlen bound");
+            return len;
+        }
+        if (n == "strcmp" || n == "strncmp") {
+            auto limit = n == "strncmp" ? c : 1 << 20;
+            return text(a, limit).compare(text(b, limit));
+        }
+        if (n == "memcpy" || n == "memmove" || n == "memset" || n == "memcmp" || n == "memchr" || n == "__memcpy_chk"
+            || n == "__memmove_chk" || n == "__memset_chk") {
+            if (c > 128 << 20 || (n.starts_with("__") && c > d)) throw std::runtime_error("memory transfer bound");
+            Bytes buf(c);
+            if (n == "memcmp" || n == "memchr") {
+                read(a, buf.data(), c);
+                if (n == "memchr") {
+                    auto i = std::find(buf.begin(), buf.end(), uint8_t(b));
+                    return i == buf.end() ? 0 : a + (i - buf.begin());
+                }
+                Bytes second(c);
+                read(b, second.data(), c);
+                return std::memcmp(buf.data(), second.data(), c);
+            }
+            if (n.find("memset") != string::npos) std::fill(buf.begin(), buf.end(), uint8_t(b));
+            else read(b, buf.data(), c);
+            write(a, buf.data(), c);
+            return a;
+        }
+        if (n == "open" || n == "__open_2") {
+            auto   path = text(a);
+            string data;
+            if (path == "/proc/cpuinfo")
+                data = "processor\t: 0\nFeatures\t: fp asimd\nCPU implementer\t: 0x41\nCPU architecture: 8\nCPU "
+                       "variant\t: 0x0\nCPU part\t: 0xd03\nCPU revision\t: 0\n\n";
+            else if (
+                path == "/sys/devices/system/cpu/online" || path == "/sys/devices/system/cpu/possible"
+                || path == "/sys/devices/system/cpu/present"
+            )
+                data = "0\n";
+            else if (path != "/dev/urandom") return ioCall(n);
+            auto fd   = nextFd++;
+            files[fd] = Bytes(data.begin(), data.end());
+            if (path == "/dev/urandom") entropy.insert(fd);
+            return fd;
+        }
+        if ((n == "read" || n == "__read_chk") && files.contains(int(a))) {
+            if (n == "__read_chk" && c > d) throw std::runtime_error("read bound");
+            if (entropy.contains(a)) {
+                Bytes buf(std::min<Addr>(c, 65536));
+                if (!buf.empty()
+                    && BCryptGenRandom(nullptr, buf.data(), ULONG(buf.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+                    throw std::runtime_error("entropy unavailable");
+                write(b, buf.data(), buf.size());
+                return buf.size();
+            }
+            auto& f    = files.at(int(a));
+            auto  size = std::min(c, f.size());
+            write(b, f.data(), size);
+            f.erase(f.begin(), f.begin() + size);
+            return size;
+        }
+        if (n == "close" && files.erase(int(a))) {
+            entropy.erase(a);
+            return 0;
+        }
+        if ((n == "stat" && text(a) == "/dev/urandom") || (n == "fstat" && entropy.contains(a))) {
+            std::array<Addr, 16> st{2, 9, 0x1000021b6ull, 0, 0x109, 0, 0, 4096};
+            write(b, st.data(), 128);
+            return 0;
+        }
+        if (n == "pipe") {
+            pipes[nextFd] = {};
+            put(a, nextFd++);
+            put(a + 4, nextFd++);
+            return 0;
+        }
+        if (n == "ALooper_prepare" || n == "ALooper_forThread") return thread().state.tls + 1024;
+        if (n == "ALooper_acquire" || n == "fcntl") return 0;
+        if (n == "ALooper_addFd") {
+            sources[b] = {a, c, d, x[4], x[5]};
+            return 1;
+        }
+        if (n == "AConfiguration_new") return alloc(256);
+        if (n == "AConfiguration_fromAssetManager") return 0;
+        if (n == "AConfiguration_getLanguage" || n == "AConfiguration_getCountry") {
+            write(b, n.ends_with("Language") ? "zh" : "CN", 2);
+            return 0;
+        }
+        if (n == "AAssetManager_fromJava" && b == assets) return assets;
+        if (n == "ANativeWindow_getFormat" && a == window) return 1;
+        if (n == "ANativeWindow_getWidth" && a == window) return probing ? graphics->layout.width : smokeWidth;
+        if (n == "ANativeWindow_getHeight" && a == window) return probing ? graphics->layout.height : smokeHeight;
+        if (n == "ANativeWindow_lock" && a == window && !locked && !c) {
+            if (!pixels) pixels = alloc(smokeWidth * smokeHeight * 4);
+            std::array<uint32_t, 4> meta{smokeWidth, smokeHeight, smokeWidth, 1};
+            write(b, meta.data(), 16);
+            put(b + 16, pixels);
+            locked = true;
+            return 0;
+        }
+        if (n == "ANativeWindow_unlockAndPost" && a == window && locked) {
+            frame.resize(smokeWidth * smokeHeight * 4);
+            read(pixels, frame.data(), frame.size());
+            locked = false;
+            return 0;
+        }
+        if (n.starts_with("A") || n.starts_with("_ZN5tracy") || n.starts_with("___tracy")) return android(n);
+        return libc(n);
+    }
+
+    void Host::emitLog(string_view level, string_view rawText) {
+        if (!logSink || rawText.empty()) return;
+        size_t pos = 0;
+        while (pos < rawText.size()) {
+            auto nl = rawText.find('\n', pos);
+            auto piece = nl == string_view::npos ? rawText.substr(pos) : rawText.substr(pos, nl - pos);
+            if (!piece.empty() && piece.back() == '\r') piece.remove_suffix(1);
+            if (!piece.empty()) logSink(level, piece);
+            if (nl == string_view::npos) break;
+            pos = nl + 1;
+        }
+    }
+
+    void Host::emitGuestOut(bool isErr, string_view chunk) {
+        if (!logSink || chunk.empty()) return;
+        auto& buf = isErr ? stderrBuf : stdoutBuf;
+        buf.append(chunk.data(), chunk.size());
+        if (buf.size() > 65536) {
+            emitLog(isErr ? "E" : "I", buf);
+            buf.clear();
+            return;
+        }
+        size_t startPos = 0;
+        for (;;) {
+            auto nl = buf.find('\n', startPos);
+            if (nl == string::npos) break;
+            string_view line(buf.data() + startPos, nl - startPos);
+            if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+            if (!line.empty()) logSink(isErr ? "E" : "I", line);
+            startPos = nl + 1;
+        }
+        if (startPos > 0) buf.erase(0, startPos);
+    }
+
+    void Host::updateTopScreen(string_view topUi) {
+        const auto   dotPos = topUi.rfind('.');
+        const string leaf(dotPos == string_view::npos ? topUi : topUi.substr(dotPos + 1));
+        if (leaf.empty() || leaf == screen) return;
+        screen = leaf;
+        // 若引擎此前主动调用过 lockCursor 进入了锁定准星态，在打开背包/暂停等非 HUD 界面时自动释放鼠标光标
+        if (controls.inGame && screen != "hud_screen" && screen != "in_game_play_screen") {
+            setGameplay(false);
+        }
+    }
+
+    void Host::enterRealtimeMode() {
+        stage = Stage::frame;
+        if (!gameTime.realtime()) {
+            gameTime.startRealtime();
+            nl_dyn_realtime(cpu.get());
+            if (dualRequested) enableWorker();
+            if (graphics) graphics->beginHud();
+        }
+    }
+
+    Addr Host::beginJsCall(const string& payloadJson, Addr& outCallback) {
+        auto& x     = state().x;
+        x[1]        = activity;
+        x[2]        = makeString(payloadJson);
+        outCallback = object("com/facebook/react/bridge/Callback");
+        x[3]        = outCallback;
+        state().pc  = rpcEntry;
+        return env;
+    }
+
+    bool Host::decodeJsReply(
+        Addr receiver,
+        const Method& m,
+        Addr va,
+        int32_t& outCode,
+        string& outJson
+    ) const {
+        if (receiver == 0) return false;
+        int off = get<int>(va + 24);
+        Addr firstArg = get<Addr>(off < 0 ? get<Addr>(va + 8) + off : get<Addr>(va));
+        outCode = int32_t(firstArg);
+        if (m.name == "Reject" && m.signature == "(I)V") {
+            outJson.clear();
+            return true;
+        }
+        if (m.name == "Result" && m.signature == "(ILjava/lang/String;)V") {
+            // 读取第二个参数（jstring）
+            int curOff = off;
+            Addr stackPtr = get<Addr>(va);
+            Addr gpPtr = get<Addr>(va + 8);
+            auto stepArg = [&]() -> Addr {
+                if (curOff < 0) {
+                    Addr v = get<Addr>(gpPtr + curOff);
+                    curOff += 8;
+                    return v;
+                }
+                Addr v = get<Addr>(stackPtr);
+                stackPtr += 8;
+                return v;
+            };
+            (void)stepArg();
+            Addr strHandle = stepArg();
+            auto it = strings.find(strHandle);
+            outJson = it != strings.end() ? it->second : string{};
+            return true;
+        }
+        return false;
+    }
+} // namespace apk

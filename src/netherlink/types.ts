@@ -1,4 +1,5 @@
 import type { BuiltinEmulatorSnapshot } from '../emulator/types';
+import type { ApkTranslatorSnapshot } from '../translator/types';
 
 export interface NlkErrorPayload {
     readonly code: string;
@@ -20,6 +21,7 @@ export interface NlkEnvelope<T = Record<string, unknown>> {
 
 export interface NlkDeviceGameSummary {
     readonly phase: string;
+    readonly boot_stage?: string;
     readonly session?: string | null;
     readonly pid?: number;
     readonly started_at?: number;
@@ -33,9 +35,11 @@ export interface NlkDeviceSummary {
     readonly name: string;
     readonly online: boolean;
     readonly paired: boolean;
-    readonly platform?: 'windows_pc' | 'android' | string;
+    readonly platform?: 'windows_pc' | 'win64_apk' | 'android' | string;
     readonly isRemotePc?: boolean;
+    readonly isApkTranslator?: boolean;
     readonly isEmulator?: boolean;
+    readonly emulatorRunning?: boolean;
     readonly agent_version?: string;
     readonly agentOutdated?: boolean;
     readonly remote?: string;
@@ -187,6 +191,33 @@ export interface RemotePcAgentStatus {
     readonly lastError?: string | null;
 }
 
+export type NetherLinkLaunchStepId =
+    | 'boot_device'
+    | 'start_connector'
+    | 'sync_mods'
+    | 'boot_engine'
+    | 'enter_world'
+    | 'connect_stream';
+
+export interface NetherLinkLaunchStepItem {
+    readonly id: NetherLinkLaunchStepId;
+    readonly label: string;
+    readonly state: 'pending' | 'active' | 'done';
+}
+
+export interface NetherLinkLaunchProgress {
+    readonly sessionId: string;
+    readonly deviceId: string;
+    readonly deviceName?: string;
+    readonly platform: 'apk_translator' | 'emulator' | 'phone' | 'remote_pc';
+    readonly title: string;
+    readonly detail: string;
+    readonly startedAtMs: number;
+    readonly stepIndex: number;
+    readonly totalSteps: number;
+    readonly steps: readonly NetherLinkLaunchStepItem[];
+}
+
 export interface NetherLinkStateSnapshot {
     readonly available: boolean;
     readonly nlkPath: string;
@@ -206,6 +237,8 @@ export interface NetherLinkStateSnapshot {
     readonly deviceCodecModes: Readonly<Record<string, NetherLinkStreamCodecMode>>;
     readonly streamFps: number;
     readonly deviceStreamFps: Readonly<Record<string, number>>;
+    readonly streamMaxEdge: number;
+    readonly deviceStreamMaxEdge: Readonly<Record<string, number>>;
     readonly streamCodecs?: Readonly<Record<string, string>>;
     readonly pairing: NetherLinkPairingOffer | null;
     readonly busyAction: string | null;
@@ -214,7 +247,9 @@ export interface NetherLinkStateSnapshot {
     readonly lastError?: string;
     readonly localDeviceName?: string;
     readonly builtinEmulator?: BuiltinEmulatorSnapshot;
+    readonly apkTranslator?: ApkTranslatorSnapshot;
     readonly remotePcAgent?: RemotePcAgentStatus | null;
+    readonly launchProgressBySession?: Readonly<Record<string, NetherLinkLaunchProgress>>;
 }
 
 export interface NetherLinkSimulatorFrame {

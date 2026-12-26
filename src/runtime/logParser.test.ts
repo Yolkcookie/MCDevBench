@@ -24,7 +24,7 @@ test('parseRawLogLine classifies all MCDK/HotReload/IPCSystem/engine startup lin
         '\x1b[32m[MCDK] [MCP] [Server] localhost:19133\x1b[0m',
         '\x1b[32m[MCDK] [IPC] [Bridge] localhost:57669\x1b[0m',
         '[MCDK] [HotReload] Mods, Shaders, Material, Particle',
-        '[MCDK] [Lane] addons：C:/Users/Yolkc/AppData/Local/mcdk/lanes/sub（入口 C:/Users/Yolkc/.mcdk-lanes/0）',
+        '[MCDK] [Lane] addons：C:/Users/Dev/AppData/Local/mcdk/lanes/sub（入口 C:/Users/Dev/.mcdk-lanes/0）',
         '[Python] [Script] netease_scripts_db1c1006.modMain',
         '[MCDK] [Game] 已结束进程',
         '[Plugin] CustomPlugin 已加载',

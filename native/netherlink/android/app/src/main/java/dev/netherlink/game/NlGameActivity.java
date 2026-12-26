@@ -128,6 +128,11 @@ public class NlGameActivity extends com.mojang.minecraftpe.MainActivity {
             if (current != null) {
                 current.retarget(port, token);
             }
+        }, () -> {
+            OfflineLauncher current = launcher;
+            if (current != null) {
+                current.prepareGracefulQuitAndWait(750);
+            }
         });
         Bootstrap.setSink(agentLink::report);
         agentLink.bind();

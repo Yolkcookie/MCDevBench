@@ -32,7 +32,10 @@ import {
     BUNDLED_NETHERLINK_APK_NAME,
     BUNDLED_NETHERLINK_VERSION_CODE,
     LEGACY_MCDK_ANDROID_PACKAGE,
+    NETHERLINK_ADB_CONTROL_RECEIVER_COMPONENT,
+    NETHERLINK_ADB_WAKE_ACTION,
     NETHERLINK_ANDROID_PACKAGE,
+    NETHERLINK_BOOT_RECEIVER_COMPONENT,
     isApkSignatureConflictError,
     parseDumpsysPackageVersionCode,
 } from '../netherlink/protocol';
@@ -168,6 +171,7 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
     private mcTestInstalled = false;
     private busyAction: string | null = null;
     private bootStopRequested = false;
+    private bootInFlightPromise?: Promise<void>;
     private lastMessage?: string;
     private lastError?: string;
 
@@ -187,10 +191,9 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
                 ? savedGpu
                 : 'auto';
 
-        const isRemoteHost = isRemoteNameActive(vscode.env.remoteName);
-        this.windowVisible = isRemoteHost
-            ? false
-            : context.globalState.get<boolean>(WINDOW_VISIBLE_STATE_KEY, false);
+        // 默认隐藏独立模拟器窗口并走 VS Code 内嵌标签视口，避免历史残留弹出状态导致启动时弹窗
+        this.windowVisible = false;
+        void context.globalState.update(WINDOW_VISIBLE_STATE_KEY, false);
         const savedPort = context.globalState.get<number>(PORT_STATE_KEY, 5554);
         if (Number.isInteger(savedPort) && savedPort >= 5554 && savedPort <= 5680 && savedPort % 2 === 0) {
             this.port = savedPort;
@@ -705,10 +708,25 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
         if (!this.isSupported) {
             throw new Error(this.isZh ? '安卓模拟器仅支持 Windows x64' : 'Android emulator requires Windows x64');
         }
-        if (this.vmState === 'running' || this.vmState === 'starting') {
+        if (this.vmState === 'running') {
             return;
         }
+        if (this.bootInFlightPromise) {
+            return this.bootInFlightPromise;
+        }
 
+        const task = this.doStartEmulator();
+        this.bootInFlightPromise = task;
+        try {
+            await task;
+        } finally {
+            if (this.bootInFlightPromise === task) {
+                this.bootInFlightPromise = undefined;
+            }
+        }
+    }
+
+    private async doStartEmulator(): Promise<void> {
         this.components = await this.inspectComponents(this.runtimeDir);
         if (!this.components.adbReady || !this.components.emulatorReady || !this.components.systemImageReady) {
             throw new Error(
@@ -732,7 +750,8 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
             const apiLevel = this.components.systemImageApi ?? 35;
             const sysTag = this.components.systemImageTag ?? 'google_apis';
 
-            // 确保本机默认 ADB Server 处于在线监听状态，避免模拟器启动瞬间连不上 ADB Daemon 变成 offline
+            // 清理磁盘路径已失效的历史残留 adb.exe 进程，并确保当前受管 ADB Server 在线监听
+            await this.evictDeletedLegacyAdbProcesses();
             await this.execCommand(adbExe, ['start-server'], 12_000).catch(() => undefined);
 
             const preflight = await this.collectPreflight(this.runtimeDir, emulatorExe);
@@ -919,6 +938,8 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
             this.stopWindowSweeps();
             this.emulatorChild = undefined;
             this.qemuPid = 0;
+            this.windowVisible = false;
+            void this.context.globalState.update(WINDOW_VISIBLE_STATE_KEY, false);
             this.vmState = 'stopped';
             this.busyAction = null;
             this.lastMessage = this.isZh ? '安卓模拟器已停止' : 'Android emulator stopped';
@@ -962,6 +983,7 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
             );
             await this.context.globalState.update(CONNECTOR_UNINSTALLED_BY_USER_KEY, false);
             await this.refreshInstalledPackages(adbExe, this.serial);
+            await this.configureAndWakeConnectorInEmulator(adbExe, this.serial);
             this.connectorInstalledEmitter.fire({ serial: this.serial, adbPath: adbExe });
             const okMsg = this.isZh
                 ? '成功将连接器 (MCDevBench) 安装到安卓模拟器'
@@ -1586,6 +1608,24 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
         }
     }
 
+    private async evictDeletedLegacyAdbProcesses(): Promise<void> {
+        if (process.platform !== 'win32') {
+            return;
+        }
+        const psScript = [
+            '$ErrorActionPreference = "SilentlyContinue";',
+            'Get-Process -Name adb | ForEach-Object {',
+            '  $p = $_.Path;',
+            '  if ($p -and -not (Test-Path -LiteralPath $p)) { Stop-Process -Id $_.Id -Force }',
+            '}',
+        ].join(' ');
+        await this.execCommand(
+            'powershell.exe',
+            ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psScript],
+            5000
+        ).catch(() => undefined);
+    }
+
     private async waitForAndroidBootCompleted(
         adbExe: string,
         serial: string,
@@ -1593,6 +1633,9 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
         timeoutMs: number
     ): Promise<boolean> {
         const deadline = Date.now() + timeoutMs;
+        let adbResponded = false;
+        let zygoteRestartingStreak = 0;
+        let environRepairedOnce = false;
         while (Date.now() < deadline && !this.disposed && !this.bootStopRequested) {
             const exited = getEarlyExitCode();
             if (exited !== null) {
@@ -1605,19 +1648,87 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
 
             const prop = await this.execCommand(
                 adbExe,
-                ['-s', serial, 'shell', 'getprop', 'sys.boot_completed'],
+                ['-s', serial, 'shell', 'getprop sys.boot_completed; getprop init.svc.zygote'],
                 4500
             ).catch(() => null);
 
-            if (prop && prop.exitCode === 0 && prop.stdout.trim() === '1') {
-                return true;
+            if (prop && prop.exitCode === 0) {
+                const lines = prop.stdout.split(/\r?\n/).map(s => s.trim());
+                const bootCompleted = lines[0] || '';
+                const zygoteState = lines[1] || '';
+                if (bootCompleted === '1') {
+                    return true;
+                }
+                if (!adbResponded) {
+                    adbResponded = true;
+                    this.lastMessage = this.isZh
+                        ? 'Android 内核已响应，正在初始化系统桌面与框架服务...'
+                        : 'Android kernel online, initializing system services...';
+                    this.emitState();
+                }
+
+                // 自愈保护：若上次模拟器非正常断电导致 /data/system/environ SELinux 标签退化、BOOTCLASSPATH 缺失引发 zygote 连续崩溃重启，自动无损修复并重引导
+                if (zygoteState === 'restarting') {
+                    zygoteRestartingStreak += 1;
+                } else if (zygoteState === 'running') {
+                    zygoteRestartingStreak = 0;
+                }
+                if (zygoteRestartingStreak >= 3 && !environRepairedOnce) {
+                    const repaired = await this.tryRepairCorruptedClasspathEnviron(adbExe, serial);
+                    if (repaired) {
+                        environRepairedOnce = true;
+                        zygoteRestartingStreak = 0;
+                        await sleep(3000);
+                        continue;
+                    }
+                }
             }
             await sleep(1200);
         }
         return false;
     }
 
+    /**
+     * 无损修复因 QEMU 异常强杀导致的 `/data/system/environ/classpath` SELinux 上下文退化与 `BOOTCLASSPATH` 缺失问题（完整保留已安装游戏与用户数据）。
+     */
+    private async tryRepairCorruptedClasspathEnviron(adbExe: string, serial: string): Promise<boolean> {
+        const checkOut = await this.execCommand(
+            adbExe,
+            ['-s', serial, 'logcat', '-b', 'crash', '-d', '-t', '30'],
+            5000
+        ).catch(() => null);
+        const crashLog = checkOut ? checkOut.stdout : '';
+        if (!/BOOTCLASSPATH/i.test(crashLog)) {
+            return false;
+        }
+        this.lastMessage = this.isZh
+            ? '检测到上次异常关闭遗留的系统环境变量索引损坏，正在自动无损修复...'
+            : 'Repairing Android boot classpath metadata after unclean shutdown...';
+        this.emitState();
+
+        await this.execCommand(adbExe, ['-s', serial, 'root'], 6000).catch(() => null);
+        await sleep(500);
+        const fixCmd = [
+            'rm -f /data/system/environ/classpath /data/system/environ/classpath.tmp',
+            'restorecon -RF /data/system/environ',
+            '/apex/com.android.sdkext/bin/derive_classpath',
+            'restorecon -RF /data/system/environ',
+            'sync',
+        ].join('; ');
+        const fixRes = await this.execCommand(adbExe, ['-s', serial, 'shell', fixCmd], 8000).catch(() => null);
+        if (!fixRes || fixRes.exitCode !== 0) {
+            return false;
+        }
+        await this.execCommand(adbExe, ['-s', serial, 'reboot'], 6000).catch(() => null);
+        return true;
+    }
+
     private async postBootSetup(adbExe: string, serial: string): Promise<void> {
+        this.lastMessage = this.isZh
+            ? 'Android 系统启动完成，正在校验游戏与连接器环境...'
+            : 'Android booted, verifying game and connector packages...';
+        this.emitState();
+
         // 避免国内网络因 Google Captive Portal 无法访问导致系统认为 Wi-Fi 无互联网
         await this.execCommand(
             adbExe,
@@ -1645,6 +1756,10 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
             }
 
             if (needsInstall) {
+                this.lastMessage = this.isZh
+                    ? '正在将 MCDevBench 连接器安装到安卓模拟器...'
+                    : 'Installing MCDevBench connector into Android emulator...';
+                this.emitState();
                 let res = await this.execCommand(adbExe, ['-s', serial, 'install', '-r', bundledApk], 90_000).catch(
                     () => null
                 );
@@ -1665,6 +1780,14 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
                     ).catch(() => undefined);
                 }
             }
+        }
+
+        if (this.netherLinkInstalled) {
+            this.lastMessage = this.isZh
+                ? '正在后台唤醒 MCDevBench 连接器服务...'
+                : 'Waking MCDevBench connector service in background...';
+            this.emitState();
+            await this.configureAndWakeConnectorInEmulator(adbExe, serial);
         }
 
         await manageEmulatorWindowsNative(this.context.extensionPath, this.runtimeDir, !this.windowVisible).then(r => {
@@ -1706,6 +1829,22 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
         } finally {
             await fs.promises.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
         }
+    }
+
+    /**
+     * 在安卓模拟器中自动将连接器配置为开机自启、授予后台常驻白名单权限，并通过无界面后台广播拉起 :agent 前台服务（零屏幕闪烁）。
+     */
+    private async configureAndWakeConnectorInEmulator(adbExe: string, serial: string): Promise<void> {
+        const shellCmd = [
+            `appops set ${NETHERLINK_PACKAGE} SYSTEM_ALERT_WINDOW allow`,
+            `appops set ${NETHERLINK_PACKAGE} POST_NOTIFICATIONS allow`,
+            `appops set ${NETHERLINK_PACKAGE} RUN_ANY_IN_BACKGROUND allow`,
+            `dumpsys deviceidle whitelist +${NETHERLINK_PACKAGE}`,
+            `cmd deviceidle tempwhitelist -d 60000 ${NETHERLINK_PACKAGE}`,
+            `pm enable ${NETHERLINK_BOOT_RECEIVER_COMPONENT}`,
+            `am broadcast -a ${NETHERLINK_ADB_WAKE_ACTION} -n ${NETHERLINK_ADB_CONTROL_RECEIVER_COMPONENT} --include-stopped-packages`,
+        ].join('; ');
+        await this.execCommand(adbExe, ['-s', serial, 'shell', shellCmd], 10_000).catch(() => undefined);
     }
 
     private async refreshInstalledPackages(adbExe: string, serial: string): Promise<void> {
@@ -1772,12 +1911,16 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
                 4000
             ).catch(() => null);
             if (prop && prop.exitCode === 0 && prop.stdout.trim() === '1') {
+                const wasStopped = this.vmState !== 'running';
                 if (this.port !== candidatePort) {
                     this.port = candidatePort;
                     void this.context.globalState.update(PORT_STATE_KEY, candidatePort);
                 }
                 this.vmState = 'running';
                 await this.refreshInstalledPackages(adbExe, this.serial);
+                if (wasStopped && this.netherLinkInstalled) {
+                    await this.configureAndWakeConnectorInEmulator(adbExe, this.serial);
+                }
                 this.startSteadyWindowSweep();
                 return;
             }
@@ -1792,6 +1935,7 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
 
     private async forceStopQemuProcesses(adbExe?: string): Promise<void> {
         if (adbExe) {
+            await this.execCommand(adbExe, ['-s', this.serial, 'shell', 'sync'], 2000).catch(() => undefined);
             await this.execCommand(adbExe, ['-s', this.serial, 'emu', 'kill'], 5000).catch(() => undefined);
         }
         if (this.qemuPid > 0) {

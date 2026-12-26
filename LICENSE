@@ -1,15 +1,19 @@
 MIT License & BSD 3-Clause License Notice
 =========================================
 
-This repository is an integrated distribution combining two core upstream projects:
+This repository is an integrated distribution combining upstream open-source projects:
 
 1. MCDevTool / mcdev-tools (Native Core `mcdk` & VS Code Extension Host)
    - Upstream: https://github.com/GitHub-Zero123/MCDevTool & https://github.com/Dofes/mcdev-tools
    - License: BSD 3-Clause License (Copyright (c) 2025, Zero123) & MIT License (Copyright (c) 2025 dofes); Modifications Copyright (c) 2026 Yolkcookie
 
-2. NetherLink (nlk / NetherLink Android Agent & Runtime)
+2. NetherLink (nlk / nl_apk_host & Android Agent Runtime)
    - Upstream: https://github.com/GitHub-Zero123/NetherLink
    - License: BSD 3-Clause License (Copyright (c) 2026, Zero123; Modifications Copyright (c) 2026 Yolkcookie)
+
+3. NEMC-Dev-Runner (Dynamic Translator "Virtual Memory Mapping" Engine, `native/nemc-dev-runner/`)
+   - Upstream: https://github.com/etrnex-studio/NEMC-Dev-Runner
+   - License: Apache License 2.0 (Copyright etrnex-studio & contributors; see `native/nemc-dev-runner/LICENSE`)
 
 See `THIRD_PARTY_NOTICES.md` and `bin/native/windows/x64/licenses/` for additional third-party component licenses.
 

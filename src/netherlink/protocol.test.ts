@@ -7,6 +7,7 @@ import {
     NETHERLINK_ANDROID_PACKAGE,
     NETHERLINK_DEFAULT_PORT,
     NETHERLINK_PAIR_URI_PREFIX,
+    applyDeviceOrder,
     buildShareablePairingUri,
     clampRelativeCoord,
     classifyNlkDeviceRoute,
@@ -17,6 +18,7 @@ import {
     extractPairingOffer,
     formatNlkExecOutput,
     isApkSignatureConflictError,
+    isApkTranslatorDevice,
     isConnectorAgentOutdated,
     isNlkGamePhaseLive,
     isRemoteWindowsPcDevice,
@@ -165,13 +167,14 @@ describe('NetherLink protocol helpers', () => {
         assert.equal(NETHERLINK_ANDROID_PACKAGE, 'dev.mcdevbench.app');
         assert.equal(NETHERLINK_DEFAULT_PORT, 47120);
         assert.equal(NETHERLINK_PAIR_URI_PREFIX, 'mcdevbench://pair?v=1');
-        assert.equal(BUNDLED_NETHERLINK_APK_NAME, 'MCDevBench-0.3.0.apk');
-        assert.equal(BUNDLED_NETHERLINK_VERSION_CODE, 20);
-        assert.equal(BUNDLED_NETHERLINK_MIN_AGENT_VERSION, '0.3.0');
+        assert.equal(BUNDLED_NETHERLINK_APK_NAME, 'MCDevBench-1.0.0.apk');
+        assert.equal(BUNDLED_NETHERLINK_VERSION_CODE, 23);
+        assert.equal(BUNDLED_NETHERLINK_MIN_AGENT_VERSION, '1.0.0');
         assert.equal(isConnectorAgentOutdated('0.2.4'), true);
         assert.equal(isConnectorAgentOutdated('v0.1.2'), true);
-        assert.equal(isConnectorAgentOutdated('0.3.0'), false);
-        assert.equal(isConnectorAgentOutdated('0.3.1'), false);
+        assert.equal(isConnectorAgentOutdated('0.3.0'), true);
+        assert.equal(isConnectorAgentOutdated('1.0.0'), false);
+        assert.equal(isConnectorAgentOutdated('1.0.1'), false);
         assert.equal(isConnectorAgentOutdated(''), false);
     });
 
@@ -262,6 +265,16 @@ describe('NetherLink protocol helpers', () => {
             singleTarget.map(d => d.id),
             ['phone-b']
         );
+
+        // 拖拽排序：已知 ID 按用户顺序排列，已移除的旧 ID 安全忽略，新配对设备稳定追加在末尾
+        const reordered = applyDeviceOrder(
+            [phoneA, phoneB, offlinePhoneC],
+            ['stale-removed', 'phone-c', 'phone-b']
+        );
+        assert.deepEqual(
+            reordered.map(d => d.id),
+            ['phone-c', 'phone-b', 'phone-a']
+        );
     });
 
     it('classifies USB, private LAN, and Tailscale/public remote routes accurately', () => {
@@ -280,6 +293,10 @@ describe('NetherLink protocol helpers', () => {
         assert.equal(isRemoteWindowsPcDevice({ platform: 'android' }), false);
         assert.equal(isRemoteWindowsPcDevice({ platform: 'windows_pc' }), true);
         assert.equal(isRemoteWindowsPcDevice({ isRemotePc: true }), true);
+        assert.equal(isApkTranslatorDevice(null), false);
+        assert.equal(isApkTranslatorDevice({ platform: 'android' }), false);
+        assert.equal(isApkTranslatorDevice({ platform: 'win64_apk' }), true);
+        assert.equal(isApkTranslatorDevice({ isApkTranslator: true }), true);
 
         const parsed = parseRemotePcAgentStatus({
             running: true,

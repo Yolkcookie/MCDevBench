@@ -18,6 +18,7 @@ import org.json.JSONObject;
 import dev.netherlink.BuildConfig;
 import dev.netherlink.R;
 import dev.netherlink.agent.AgentService;
+import dev.netherlink.agent.BootReceiver;
 import dev.netherlink.agent.Readiness;
 import dev.netherlink.app.scan.PairingUri;
 import dev.netherlink.app.scan.PcFinder;
@@ -88,6 +89,7 @@ public final class LauncherActivity extends NlActivity implements AgentClient.Ob
     private void ensureRuntimeAutoConfirmed() {
         Onboarding.markDone(this);
         DevRuntime.enableAutoConfirm(this);
+        BootReceiver.ensureEnabledOnEmulator(this);
         try {
             DevRuntime.Info runtime = DevRuntime.detect(this);
             if (runtime.engineLibraryPresent && !DevRuntime.isConfirmed(this, runtime)) {
@@ -199,14 +201,33 @@ public final class LauncherActivity extends NlActivity implements AgentClient.Ob
                 }
             }
             java.util.List<String> lan = parsed.lanEndpoints();
-            if (!PcFinder.isEmulator() && lan.size() > 1) {
-                lan.removeIf(endpoint -> endpoint.startsWith("nl+tcp://10.0.2.2:"));
-            }
-            if (!lan.isEmpty()) {
-                String first = PcFinder.firstReachable(lan);
-                chosen.add(first);
-                lan.remove(first);
-                chosen.addAll(lan);
+            if (PcFinder.isEmulator()) {
+                for (String endpoint : lan) {
+                    if (endpoint.startsWith("nl+tcp://10.0.2.2:") && !chosen.contains(endpoint)) {
+                        chosen.add(endpoint);
+                    }
+                }
+                for (String endpoint : lan) {
+                    if (!chosen.contains(endpoint)) {
+                        chosen.add(endpoint);
+                    }
+                }
+            } else {
+                if (lan.size() > 1) {
+                    lan.removeIf(endpoint -> endpoint.startsWith("nl+tcp://10.0.2.2:"));
+                }
+                if (!chosen.isEmpty()) {
+                    for (String endpoint : lan) {
+                        if (!chosen.contains(endpoint)) {
+                            chosen.add(endpoint);
+                        }
+                    }
+                } else if (!lan.isEmpty()) {
+                    String first = PcFinder.firstReachable(lan);
+                    chosen.add(first);
+                    lan.remove(first);
+                    chosen.addAll(lan);
+                }
             }
             return service.pairPc(String.join(",", chosen), parsed.token);
         }, result -> {

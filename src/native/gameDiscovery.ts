@@ -1,30 +1,84 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { dynamicLibraryManager } from './dynamicLibraryManager';
+import { compareDevpackVersion, scanDynamicMcStudioGameInstallations } from '../update/pcDevpackUpdateChecker';
 
 const MAX_GAME_PATHS = 10_000;
 
-let discoveryPromise: Promise<string[]> | undefined;
+let nativeDiscoveryPromise: Promise<string[]> | undefined;
 
 export const isGameExecutableDiscoverySupported =
     process.platform === 'win32' && process.arch === 'x64';
 
-export function getGameExecutablePaths(extensionPath: string): Promise<string[]> {
+function extractVersionFromExePath(exePath: string): string | null {
+    const segments = exePath.replace(/\\/g, '/').split('/').filter(Boolean);
+    const parent = segments[segments.length - 2];
+    return parent && /^\d+(?:\.\d+)+$/.test(parent) ? parent : null;
+}
+
+/**
+ * 获取本机已安装的 PC 开发包可执行文件路径列表（按版本号从高到低排序）。
+ * 同时合并动态磁盘扫描结果，确保 VS Code 运行期间通过 MCStudio 新下载的版本无需重启即可被实时发现。
+ */
+export async function getGameExecutablePaths(extensionPath: string): Promise<string[]> {
     if (!isGameExecutableDiscoverySupported) {
-        return Promise.resolve([]);
+        return [];
     }
 
-    if (!discoveryPromise) {
-        discoveryPromise = discoverGameExecutablePaths(extensionPath).catch(error => {
-            discoveryPromise = undefined;
-            throw error;
+    if (!nativeDiscoveryPromise) {
+        nativeDiscoveryPromise = discoverNativeGameExecutablePaths(extensionPath).catch(() => {
+            nativeDiscoveryPromise = undefined;
+            return [];
         });
     }
 
-    return discoveryPromise;
+    const [nativePaths, dynamicInstalls] = await Promise.all([
+        nativeDiscoveryPromise,
+        scanDynamicMcStudioGameInstallations().catch(() => []),
+    ]);
+
+    const merged: string[] = [];
+    const seen = new Set<string>();
+    const addCandidate = (rawPath: string) => {
+        const generic = rawPath.replace(/\\/g, '/');
+        const key = generic.toLowerCase();
+        if (seen.has(key)) {
+            return;
+        }
+        if (!fs.existsSync(rawPath)) {
+            return;
+        }
+        seen.add(key);
+        merged.push(generic);
+    };
+
+    for (const item of dynamicInstalls) {
+        addCandidate(item.executablePath);
+    }
+    for (const p of nativePaths) {
+        addCandidate(p);
+    }
+
+    merged.sort((left, right) => {
+        const lv = extractVersionFromExePath(left);
+        const rv = extractVersionFromExePath(right);
+        if (lv && rv) {
+            const cmp = compareDevpackVersion(rv, lv);
+            if (cmp !== null && cmp !== 0) {
+                return cmp;
+            }
+        } else if (lv && !rv) {
+            return -1;
+        } else if (!lv && rv) {
+            return 1;
+        }
+        return left.localeCompare(right);
+    });
+
+    return merged;
 }
 
-async function discoverGameExecutablePaths(extensionPath: string): Promise<string[]> {
+async function discoverNativeGameExecutablePaths(extensionPath: string): Promise<string[]> {
     const libraryPath = path.join(
         extensionPath,
         'bin',
@@ -73,4 +127,3 @@ async function discoverGameExecutablePaths(extensionPath: string): Promise<strin
         });
     }));
 }
-

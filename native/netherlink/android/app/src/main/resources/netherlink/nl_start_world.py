@@ -2,13 +2,14 @@
 # NetherLink：离线进入一个存档。宿主经 nativeJsCall execfile 在游戏的 Python 2 里执行，重载存档时运行时再执行一次。
 #
 # 全局变量（由宿主传入）：
-#   DATA_ROOTS   引擎可能放存档的数据根目录（外部、内部私有目录）
-#   SESSION_DIR  本次游戏会话的目录，失败时写 start_world.error.txt
-#   WORLDS_DIR   存档配置目录（agent 维护，<id>.json：名称、创建选项、启用的包）
-#   NL_CONFIG    {world_id, world_name, behavior_packs, resource_packs}：启动参数与固定启用的包
+#   DATA_ROOTS            引擎可能放存档的数据根目录（外部、内部私有目录）
+#   SESSION_DIR           本次游戏会话的目录，失败时写 start_world.error.txt
+#   WORLDS_DIR            存档配置目录（agent 维护，<id>.json：名称、创建选项、启用的包）
+#   NL_CONFIG             {world_id, world_name, behavior_packs, resource_packs}：启动参数与固定启用的包
+#   FORCE_RECREATE_WORLD  可选布尔值：为 True 时先清理旧同名存档目录再重新创建（用于存档打开失败后的自动自愈）
 #
-# 存档不存在时按配置创建；已存在且有配置时写入配置里的游戏规则。每次执行都重新读取配置，
-# 所以同步 Mod 后重进存档就会带上新的包列表，改了 .mcdev.json 的规则下次进入就生效。
+# 存档不存在或 LevelDB 元数据损坏（如异常断电/强杀导致 db/CURRENT 或 MANIFEST 为 0 字节）时自动清理并按配置重建；
+# 已存在且健康时写入配置里的游戏规则。每次执行都重新读取配置，所以同步 Mod 后重进存档就会带上新的包列表。
 import json
 import os
 import traceback
@@ -31,6 +32,65 @@ def _load_world_config(level_id):
     return config if isinstance(config, dict) else {}
 
 
+def _remove_tree(target):
+    if not os.path.exists(target):
+        return
+    if not os.path.isdir(target) or os.path.islink(target):
+        try:
+            os.remove(target)
+        except OSError:
+            pass
+        return
+    for name in os.listdir(target):
+        _remove_tree(os.path.join(target, name))
+    try:
+        os.rmdir(target)
+    except OSError:
+        pass
+
+
+def _is_world_healthy(world_dir):
+    try:
+        level_dat = os.path.join(world_dir, 'level.dat')
+        if not os.path.isfile(level_dat) or os.path.getsize(level_dat) <= 32:
+            return False
+        db_dir = os.path.join(world_dir, 'db')
+        if os.path.isdir(db_dir):
+            current_path = os.path.join(db_dir, 'CURRENT')
+            if not os.path.isfile(current_path) or os.path.getsize(current_path) <= 0:
+                return False
+            with open(current_path, 'rb') as cf:
+                raw = cf.read(256)
+            if not raw:
+                return False
+            if isinstance(raw, unicode):
+                raw = raw.encode('utf-8')
+            if raw.startswith('MANIFEST-'):
+                manifest_name = raw.splitlines()[0].strip()
+                if not manifest_name or '\x00' in manifest_name:
+                    return False
+                manifest_path = os.path.join(db_dir, manifest_name)
+                if not os.path.isfile(manifest_path) or os.path.getsize(manifest_path) <= 0:
+                    return False
+            else:
+                # 兼容网易加密 LevelDB CURRENT（如 \x80\x1d\x30\x01 开头，可能含 \x00 密文字节）
+                if len(raw) <= 4:
+                    return False
+                has_manifest = False
+                for entry in os.listdir(db_dir):
+                    ename = entry.encode('utf-8') if isinstance(entry, unicode) else str(entry)
+                    if ename.startswith('MANIFEST-'):
+                        mpath = os.path.join(db_dir, ename)
+                        if os.path.isfile(mpath) and os.path.getsize(mpath) > 0:
+                            has_manifest = True
+                            break
+                if not has_manifest:
+                    return False
+        return True
+    except (OSError, IOError, TypeError, ValueError):
+        return False
+
+
 try:
     import world
     import application
@@ -39,14 +99,45 @@ try:
     _cfg = NL_CONFIG
     _level_id = str(_cfg['world_id'])
     _world = _load_world_config(_level_id)
+    _force_recreate = bool(globals().get('FORCE_RECREATE_WORLD', False))
 
     def _opt(key, default):
         value = _world.get(key)
         return default if value is None else value
 
     _level_name = _utf8(_opt('name', None) or _cfg['world_name'])
-    # 世界目录由引擎决定（实测在外部私有目录），内部与外部都检查
-    _exists = any(os.path.isfile(os.path.join(r, 'minecraftWorlds', _level_id, 'level.dat')) for r in DATA_ROOTS)
+
+    # 优先纳入引擎实际读写的存档目录（如 world.get_worlds_path()），确保跨转译引擎切换时准确匹配当前引擎的存档槽位
+    _engine_worlds_dir = None
+    if hasattr(world, 'get_worlds_path'):
+        try:
+            _wp = world.get_worlds_path()
+            if _wp:
+                _engine_worlds_dir = _utf8(_wp).rstrip('/\\')
+        except Exception:
+            _engine_worlds_dir = None
+
+    _cand_world_bases = [os.path.join(_utf8(r), 'minecraftWorlds') for r in DATA_ROOTS]
+    if _engine_worlds_dir and _engine_worlds_dir not in _cand_world_bases:
+        _cand_world_bases.insert(0, _engine_worlds_dir)
+
+    # 启动前检查各候选存档目录下的同名世界：若要求强制重建或 LevelDB 元数据已损坏（如 0 字节 CURRENT/MANIFEST），先清理以便干净重建
+    for _wbase in _cand_world_bases:
+        _wdir = os.path.join(_wbase, _level_id)
+        if os.path.exists(_wdir) and (_force_recreate or not _is_world_healthy(_wdir)):
+            _remove_tree(_wdir)
+
+    # 若引擎暴露了精确的 get_worlds_path()，以该目录下是否存在健康存档为准，避免其他子目录同名存档导致 play_world 找不到存档
+    if _engine_worlds_dir:
+        _exists = _is_world_healthy(os.path.join(_engine_worlds_dir, _level_id))
+    else:
+        _exists = any(_is_world_healthy(os.path.join(b, _level_id)) for b in _cand_world_bases)
+    if _exists and hasattr(world, 'get_world_info'):
+        try:
+            if not world.get_world_info(_level_id):
+                _exists = False
+        except Exception:
+            pass
     _rules = {
         'basic_info': {
             'game_type': _GAME_MODE.get(_opt('game_mode', 'creative'), 1),

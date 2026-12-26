@@ -120,7 +120,7 @@
             android:exported="false"
             android:process=":agent" />
 
-        <!-- 只有在设置中主动开启后才接收系统受保护的开机和更新广播。 -->
+        <!-- 开机与更新自启接收器（安卓模拟器默认自动启用，真机可在设置中开启）。 -->
         <receiver
             android:name="dev.netherlink.agent.BootReceiver"
             android:enabled="false"
@@ -129,6 +129,18 @@
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- 桌面 IDE 经 ADB 发起的纯后台唤醒与免界面静默配对接收器（全程不拉起 Activity，杜绝模拟器跳屏）。 -->
+        <receiver
+            android:name="dev.netherlink.agent.AdbControlReceiver"
+            android:enabled="true"
+            android:exported="true"
+            android:process=":agent">
+            <intent-filter>
+                <action android:name="dev.netherlink.agent.ADB_WAKE" />
+                <action android:name="dev.netherlink.agent.ADB_PAIR" />
             </intent-filter>
         </receiver>
 

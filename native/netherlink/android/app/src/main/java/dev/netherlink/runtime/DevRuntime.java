@@ -33,6 +33,7 @@ public final class DevRuntime {
     public static final String[] VERIFIED_SERIES = {
             "3.9",
             "3.10",
+            "3.11",
     };
 
     /**

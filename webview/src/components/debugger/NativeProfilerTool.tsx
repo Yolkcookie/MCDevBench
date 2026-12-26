@@ -24,7 +24,10 @@ export function NativeProfilerTool({ session, isActive = true, t }: NativeProfil
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string>();
   const [, setClockTick] = useState(0);
-  const isCrossPlatformSession = session?.platform === 'phone' || session?.platform === 'emulator';
+  const isCrossPlatformSession =
+    session?.platform === 'phone' ||
+    session?.platform === 'emulator' ||
+    session?.platform === 'apk_translator';
   const sessionKey = session ? `${session.id}:${session.connectionGeneration}` : '';
 
   useEffect(() => {

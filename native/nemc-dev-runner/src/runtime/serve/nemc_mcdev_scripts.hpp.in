@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
+// Generated header embedding ModSDK bridge scripts for MCDevBench serve mode.
+#pragma once
+
+namespace nemc::runtime::serve {
+
+inline constexpr char kMcdevWorldScript[]      = R"NL_GUEST(@NEMC_MCDEV_WORLD_PY@)NL_GUEST";
+inline constexpr char kMcdevBridgeScript[]     = R"NL_BRIDGE(@NEMC_MCDEV_BRIDGE_PY@)NL_BRIDGE";
+inline constexpr char kMcdevAutomationScript[] = R"NL_AUTO(@NEMC_MCDEV_AUTO_PY@)NL_AUTO";
+
+} // namespace nemc::runtime::serve

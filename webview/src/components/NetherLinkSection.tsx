@@ -2,6 +2,8 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { I18nText } from '../i18n';
 import { usePersistedBoolean } from '../hooks/usePersistedBoolean';
 import {
+  ApkTranslatorJitMode,
+  ApkTranslatorSnapshot,
   BuiltinEmulatorSnapshot,
   DeviceManagementRevealRequest,
   EmulatorDevicePreset,
@@ -12,8 +14,15 @@ import {
   RemotePcAgentStatus,
 } from '../types';
 import { vscode } from '../vscode';
+import { formatNlkDeviceRouteLabel } from '../utils/netherlinkDeviceStatus';
 import { NumberSelect } from './NumberSelect';
-import { EmulatorMobileIcon } from './PlatformIcons';
+import {
+  DragGripIcon,
+  EmulatorMobileIcon,
+  PackageCubeIcon,
+  PowerOffIcon,
+  TranslatorMobileIcon,
+} from './PlatformIcons';
 
 interface Props {
   t: I18nText;
@@ -25,15 +34,18 @@ function isLivePhase(phase?: string): boolean {
   return phase === 'launching' || phase === 'loading' || phase === 'in_world' || phase === 'reattaching';
 }
 
-function pickActiveDevice(snapshot: NetherLinkStateSnapshot | null): NlkDeviceSummary | undefined {
-  if (!snapshot || snapshot.devices.length === 0) {
+function pickActiveDevice(
+  devices: readonly NlkDeviceSummary[],
+  selectedDeviceId?: string,
+): NlkDeviceSummary | undefined {
+  if (devices.length === 0) {
     return undefined;
   }
-  const byId = snapshot.devices.find((d) => d.id === snapshot.selectedDeviceId);
+  const byId = devices.find((d) => d.id === selectedDeviceId);
   if (byId) {
     return byId;
   }
-  return snapshot.devices.find((d) => d.online) ?? snapshot.devices[0];
+  return devices.find((d) => d.online) ?? devices[0];
 }
 
 function sanitizeCodecMode(value?: string): NetherLinkStreamCodecMode {
@@ -42,6 +54,10 @@ function sanitizeCodecMode(value?: string): NetherLinkStreamCodecMode {
 
 function sanitizeFpsOption(value?: number): number {
   return value !== undefined && [0, 60, 45, 30, 15].includes(value) ? value : 0;
+}
+
+function sanitizeMaxEdgeOption(value?: number): number {
+  return value !== undefined && [0, 2560, 1920, 1280, 960, 640].includes(value) ? value : 0;
 }
 
 const QrMatrixSvg: React.FC<{ rows: string[] }> = ({ rows }) => {
@@ -80,6 +96,314 @@ const QrMatrixSvg: React.FC<{ rows: string[] }> = ({ rows }) => {
       <rect width={totalSize} height={totalSize} rx="1.6" fill="#ffffff" />
       <path d={pathData} fill="#111111" />
     </svg>
+  );
+};
+
+const ApkTranslatorCard: React.FC<{
+  t: I18nText;
+  trans: ApkTranslatorSnapshot;
+}> = ({ t, trans }) => {
+  const [dismissedError, setDismissedError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (trans.busyAction || !trans.lastError) {
+      setDismissedError(null);
+    }
+  }, [trans.busyAction, trans.lastError]);
+
+  const sendTrans = (action: string, extra: Record<string, unknown> = {}) => {
+    vscode.postMessage({ type: 'translatorAction', action, ...extra });
+  };
+
+  const busy = Boolean(trans.busyAction);
+  const isEnabled = trans.daemonRunning || trans.online;
+  const jitHelpBtnRef = useRef<HTMLButtonElement>(null);
+  const jitHelpPopRef = useRef<HTMLDivElement>(null);
+  const [jitHelpPos, setJitHelpPos] = useState<{
+    top?: number;
+    bottom?: number;
+    right: number;
+    width: number;
+  } | null>(null);
+
+  const updateJitHelpPosition = () => {
+    const btnEl = jitHelpBtnRef.current;
+    if (!btnEl) {
+      return;
+    }
+    const btnRect = btnEl.getBoundingClientRect();
+    const viewportW = document.documentElement.clientWidth || window.innerWidth;
+    const viewportH = document.documentElement.clientHeight || window.innerHeight;
+    const margin = 8;
+    const right = Math.max(margin, Math.round(viewportW - btnRect.right));
+    const maxAvailWidth = Math.max(168, Math.round(viewportW - right - margin));
+    const width = Math.min(268, maxAvailWidth);
+    const estHeight = jitHelpPopRef.current?.offsetHeight || 320;
+    const spaceBelow = viewportH - btnRect.bottom;
+    if (spaceBelow >= estHeight + 10 || btnRect.top < spaceBelow) {
+      setJitHelpPos({ top: Math.round(btnRect.bottom + 6), right, width });
+    } else {
+      setJitHelpPos({
+        bottom: Math.round(viewportH - btnRect.top + 6),
+        right,
+        width,
+      });
+    }
+  };
+
+  useEffect(() => {
+    if (!jitHelpPos) {
+      return;
+    }
+    const raf = requestAnimationFrame(() => updateJitHelpPosition());
+    const handleViewportChange = () => updateJitHelpPosition();
+    window.addEventListener('scroll', handleViewportChange, true);
+    window.addEventListener('resize', handleViewportChange);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener('scroll', handleViewportChange, true);
+      window.removeEventListener('resize', handleViewportChange);
+    };
+  }, [Boolean(jitHelpPos)]);
+
+  let stateBadge = t.builtinEmuStateStopped;
+  let stateTone: 'neutral' | 'ok' | 'warn' | 'err' = 'neutral';
+  if (!trans.hostBinaryReady) {
+    stateBadge = t.apkTranslatorStateBinaryMissing;
+    stateTone = 'err';
+  } else if (trans.online) {
+    stateBadge =
+      trans.pid > 0
+        ? `${t.builtinEmuStateRunning} · PID ${trans.pid}`
+        : t.builtinEmuStateRunning;
+    stateTone = 'ok';
+  } else if (trans.daemonRunning || trans.busyAction === 'connect') {
+    stateBadge = t.apkTranslatorStateConnecting;
+    stateTone = 'warn';
+  }
+
+  return (
+    <div className="nl-emu-card nl-translator-card">
+      <div className="nl-emu-header">
+        <div className="nl-emu-title-group">
+          <div className="nl-emu-title-line">
+            <span className="nl-emu-title-main">
+              <TranslatorMobileIcon className="nl-emu-icon" />
+              <strong>{t.apkTranslatorTitle}</strong>
+            </span>
+
+            <span className="nl-emu-badge-group">
+              <span
+                className={`nl-emu-badge ${trans.angleReady || trans.jitMode === 'nemc' ? 'tone-ok' : 'tone-warn'}`}
+                title={
+                  trans.angleReady
+                    ? `${t.apkTranslatorAngleTooltip} (${trans.angleDir})`
+                    : trans.jitMode === 'nemc'
+                      ? t.apkTranslatorWglReadyTooltip
+                      : undefined
+                }
+              >
+                {trans.angleReady
+                  ? t.apkTranslatorAngleReadyBadge
+                  : trans.jitMode === 'nemc'
+                    ? t.apkTranslatorWglReadyBadge
+                    : t.apkTranslatorAngleMissingBadge}
+              </span>
+
+              <span className={`nl-emu-badge tone-${stateTone}`}>{stateBadge}</span>
+
+              <span
+                className={`nl-emu-badge ${trans.apkValid ? 'tone-ok' : 'tone-warn'}`}
+                title={trans.apkValid ? trans.apkFileName : undefined}
+              >
+                {trans.apkValid ? t.builtinEmuMcReadyBadge : t.builtinEmuMcMissingBadge}
+              </span>
+            </span>
+          </div>
+          <small className="nl-emu-subtitle">{t.apkTranslatorSubtitle}</small>
+        </div>
+      </div>
+
+      {/* 沙盒运行数据与 JIT 缓存目录行 */}
+      <div className="nl-emu-dir-row">
+        <span className="nl-emu-dir-text" title={trans.runtimeDir}>
+          {t.builtinEmuDirLabel}: {trans.runtimeDir}
+        </span>
+        <button
+          type="button"
+          className="nl-emu-link-btn"
+          disabled={busy || isEnabled || trans.gameRunning}
+          title={t.apkTranslatorChangeDirTooltip}
+          onClick={() => sendTrans('browseDir')}
+        >
+          {t.apkTranslatorChangeDirBtn}
+        </button>
+      </div>
+
+      <div className="nl-emu-spec-row">
+        <label className="nl-emu-spec-label">{t.apkTranslatorJitLabel}</label>
+        <NumberSelect<ApkTranslatorJitMode>
+          id="nl-translator-jit-select"
+          className="nl-compact-select nl-emu-preset-dropdown"
+          value={trans.jitMode}
+          disabled={busy || trans.gameRunning}
+          title={trans.gameRunning ? t.apkTranslatorJitLockedTooltip : undefined}
+          options={[
+            { value: 'dual', label: t.apkTranslatorJitDual },
+            { value: 'single', label: t.apkTranslatorJitSingle },
+            { value: 'nemc', label: t.apkTranslatorJitNemc },
+          ]}
+          onChange={(nextMode) => sendTrans('setJitMode', { jitMode: nextMode })}
+        />
+        <button
+          ref={jitHelpBtnRef}
+          type="button"
+          className={`nl-jit-help-btn ${jitHelpPos ? 'is-active' : ''}`}
+          aria-label={t.apkTranslatorJitHelpAria}
+          onMouseEnter={updateJitHelpPosition}
+          onMouseLeave={() => setJitHelpPos(null)}
+          onFocus={updateJitHelpPosition}
+          onBlur={() => setJitHelpPos(null)}
+        >
+          <span className="codicon codicon-question" />
+        </button>
+        {jitHelpPos && (
+          <div
+            ref={jitHelpPopRef}
+            className="nl-jit-help-popover"
+            role="tooltip"
+            style={{
+              right: `${jitHelpPos.right}px`,
+              width: `${jitHelpPos.width}px`,
+              ...(jitHelpPos.top !== undefined
+                ? { top: `${jitHelpPos.top}px` }
+                : { bottom: `${jitHelpPos.bottom}px` }),
+            }}
+          >
+            <div className={`nl-jit-help-item ${trans.jitMode === 'dual' ? 'is-current' : ''}`}>
+              <div className="nl-jit-help-head">
+                <strong>{t.apkTranslatorJitDual}</strong>
+                <span className="nl-jit-help-tag tone-balanced">{t.apkTranslatorJitDualTag}</span>
+              </div>
+              <div className="nl-jit-help-metrics">{t.apkTranslatorJitDualMetrics}</div>
+              <div className="nl-jit-help-desc">{t.apkTranslatorJitDualDesc}</div>
+            </div>
+
+            <div className={`nl-jit-help-item ${trans.jitMode === 'single' ? 'is-current' : ''}`}>
+              <div className="nl-jit-help-head">
+                <strong>{t.apkTranslatorJitSingle}</strong>
+                <span className="nl-jit-help-tag tone-safe">{t.apkTranslatorJitSingleTag}</span>
+              </div>
+              <div className="nl-jit-help-metrics">{t.apkTranslatorJitSingleMetrics}</div>
+              <div className="nl-jit-help-desc">{t.apkTranslatorJitSingleDesc}</div>
+            </div>
+
+            <div className={`nl-jit-help-item ${trans.jitMode === 'nemc' ? 'is-current' : ''}`}>
+              <div className="nl-jit-help-head">
+                <strong>{t.apkTranslatorJitNemc}</strong>
+                <span className="nl-jit-help-tag tone-fast">{t.apkTranslatorJitNemcTag}</span>
+              </div>
+              <div className="nl-jit-help-metrics">{t.apkTranslatorJitNemcMetrics}</div>
+              <div className="nl-jit-help-desc">{t.apkTranslatorJitNemcDesc}</div>
+            </div>
+
+            <div className="nl-jit-help-footer">{t.apkTranslatorJitHelpFooter}</div>
+          </div>
+        )}
+
+        {isEnabled ? (
+          <button
+            type="button"
+            className="nl-mini-btn nl-danger-btn nl-emu-launch-btn"
+            disabled={busy}
+            onClick={() => sendTrans('disconnect')}
+          >
+            {trans.busyAction === 'disconnect' ? (
+              <span className="codicon codicon-loading codicon-modifier-spin" />
+            ) : (
+              <PowerOffIcon size={12} />
+            )}
+            <span>{t.apkTranslatorDisableBtn}</span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="nl-mini-btn nl-emu-primary-btn nl-emu-launch-btn"
+            disabled={
+              busy ||
+              !trans.apkValid ||
+              !trans.hostBinaryReady ||
+              (!trans.angleReady && trans.jitMode !== 'nemc')
+            }
+            title={!trans.apkValid ? t.apkTranslatorInstallGameTooltip : undefined}
+            onClick={() => sendTrans('connect')}
+          >
+            <span
+              className={`codicon ${
+                trans.busyAction === 'connect'
+                  ? 'codicon-loading codicon-modifier-spin'
+                  : 'codicon-play'
+              }`}
+            />
+            <span>{t.apkTranslatorEnableBtn}</span>
+          </button>
+        )}
+      </div>
+
+      <div className="nl-sub-actions">
+        <button
+          type="button"
+          className="nl-mini-btn"
+          disabled={busy || trans.gameRunning}
+          title={t.apkTranslatorInstallGameTooltip}
+          onClick={() => sendTrans('browseApk')}
+        >
+          <span
+            className={`codicon ${
+              trans.busyAction === 'installGame'
+                ? 'codicon-loading codicon-modifier-spin'
+                : 'codicon-desktop-download'
+            }`}
+          />
+          <span>{t.apkTranslatorInstallGameBtn}</span>
+        </button>
+
+        <button
+          type="button"
+          className="nl-mini-btn"
+          disabled={busy || trans.gameRunning}
+          title={t.apkTranslatorClearCacheTooltip}
+          onClick={() => sendTrans('clearCache')}
+        >
+          <span
+            className={`codicon ${
+              trans.busyAction === 'clearCache'
+                ? 'codicon-loading codicon-modifier-spin'
+                : 'codicon-clear-all'
+            }`}
+          />
+          <span>{t.apkTranslatorClearCacheBtn}</span>
+        </button>
+      </div>
+
+      {trans.lastError && trans.lastError !== dismissedError ? (
+        <div className="nl-feedback-line is-error is-dismissible" role="alert">
+          <span className="nl-feedback-text">{trans.lastError}</span>
+          <button
+            type="button"
+            className="nl-feedback-close"
+            title={t.dismissNotice}
+            aria-label={t.dismissNotice}
+            onClick={() => {
+              setDismissedError(trans.lastError ?? null);
+              sendTrans('clearError');
+            }}
+          >
+            <span className="codicon codicon-close" />
+          </button>
+        </div>
+      ) : null}
+    </div>
   );
 };
 
@@ -253,7 +577,11 @@ const BuiltinEmulatorCard: React.FC<{
                 disabled={busy}
                 onClick={() => sendEmu('stop')}
               >
-                <span className="codicon codicon-debug-stop" />
+                {emu.vmState === 'stopping' || emu.busyAction === 'stop' ? (
+                  <span className="codicon codicon-loading codicon-modifier-spin" />
+                ) : (
+                  <PowerOffIcon size={12} />
+                )}
                 <span>{t.builtinEmuStopBtn}</span>
               </button>
             ) : (
@@ -318,7 +646,7 @@ const BuiltinEmulatorCard: React.FC<{
                 title={t.builtinEmuInstallConnectorTooltip}
                 onClick={() => sendEmu('installConnector')}
               >
-                <span className="codicon codicon-package" />
+                <PackageCubeIcon size={12} />
                 <span>{t.builtinEmuInstallConnectorBtn}</span>
               </button>
             </div>
@@ -739,25 +1067,88 @@ const RemotePcNodeCard: React.FC<{
 
 export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, revealRequest = null }) => {
   const [clusterOpen, setClusterOpen] = usePersistedBoolean('cluster.netherlink', false);
+  const [translatorPanelOpen, setTranslatorPanelOpen] = useState(false);
   const [emulatorPanelOpen, setEmulatorPanelOpen] = useState(false);
   const [remotePcPanelOpen, setRemotePcPanelOpen] = useState(false);
-  const [copiedPairUri, setCopiedPairUri] = useState(false);
   const [copiedAddr, setCopiedAddr] = useState<string | null>(null);
+  const [dragOrderedIds, setDragOrderedIds] = useState<string[] | null>(null);
+  const [draggingDeviceId, setDraggingDeviceId] = useState<string | null>(null);
+  const pairedListRef = useRef<HTMLDivElement>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  const suppressClickUntilRef = useRef(0);
+  const dragSessionRef = useRef<{
+    pointerId: number;
+    deviceId: string;
+    startY: number;
+    active: boolean;
+    initialOrder: string[];
+    currentOrder: string[];
+  } | null>(null);
   const lastRevealSeqRef = useRef(0);
   const detailsRef = useRef<HTMLDetailsElement>(null);
 
-  const devices = snapshot?.devices ?? [];
-  const activeDevice = pickActiveDevice(snapshot);
+  const rawDevices = snapshot?.devices ?? [];
+  const devices = useMemo(() => {
+    if (!dragOrderedIds || dragOrderedIds.length === 0 || rawDevices.length <= 1) {
+      return rawDevices;
+    }
+    const byId = new Map(rawDevices.map((d) => [d.id, d]));
+    const ordered: NlkDeviceSummary[] = [];
+    for (const id of dragOrderedIds) {
+      const matched = byId.get(id);
+      if (matched) {
+        ordered.push(matched);
+        byId.delete(id);
+      }
+    }
+    for (const rest of byId.values()) {
+      ordered.push(rest);
+    }
+    return ordered;
+  }, [rawDevices, dragOrderedIds]);
+
+  useEffect(() => {
+    if (!dragOrderedIds || dragSessionRef.current?.active) {
+      return;
+    }
+    const incomingKey = rawDevices.map((d) => d.id).join('\0');
+    const localKey = dragOrderedIds.join('\0');
+    if (incomingKey === localKey || rawDevices.length !== dragOrderedIds.length) {
+      setDragOrderedIds(null);
+    }
+  }, [rawDevices, dragOrderedIds]);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
+
+  const activeDevice = pickActiveDevice(devices, snapshot?.selectedDeviceId);
   const busy = Boolean(snapshot?.busyAction);
   const pairingOpen = Boolean(snapshot?.pairing?.open);
+  const apkTranslator = snapshot?.apkTranslator;
+  const translatorSupported = Boolean(apkTranslator?.supported);
+  const translatorReady = Boolean(
+    apkTranslator &&
+      apkTranslator.hostBinaryReady &&
+      apkTranslator.apkValid &&
+      (apkTranslator.angleReady || apkTranslator.jitMode === 'nemc'),
+  );
   const builtinEmu = snapshot?.builtinEmulator;
   const emuSupported = Boolean(builtinEmu?.supported);
+  const emuReady = builtinEmu?.provisionState === 'ready';
   const remotePcStatus = snapshot?.remotePcAgent;
   const localDeviceName = snapshot?.localDeviceName || remotePcStatus?.deviceName || 'PC';
+  const topActionCount = 2 + (translatorSupported ? 1 : 0) + (emuSupported ? 1 : 0);
+  const topActionGridClass =
+    topActionCount === 4 ? ' is-four' : topActionCount === 3 ? ' is-three' : '';
 
-  // 三个子页面严格互斥：当宿主侧配对面板打开时，自动收起模拟器与远程设备接入面板
+  // 四个子页面严格互斥：当宿主侧配对面板打开时，自动收起转译器、安卓模拟器与远程设备接入面板
   useEffect(() => {
     if (pairingOpen) {
+      setTranslatorPanelOpen(false);
       setEmulatorPanelOpen(false);
       setRemotePcPanelOpen(false);
     }
@@ -767,17 +1158,137 @@ export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, revealRequest 
     vscode.postMessage({ type: 'netherlinkAction', action, ...extra });
   };
 
+  const handleDevicePointerDown = (
+    e: React.PointerEvent<HTMLDivElement>,
+    deviceId: string,
+  ) => {
+    if (devices.length <= 1 || e.button !== 0 || busy) {
+      return;
+    }
+    const targetEl = e.target as HTMLElement | null;
+    if (
+      targetEl?.closest(
+        'button, select, input, .nl-device-stream-controls, .nl-paired-delete',
+      )
+    ) {
+      return;
+    }
+
+    dragCleanupRef.current?.();
+    const initialOrder = devices.map((d) => d.id);
+    const session = {
+      pointerId: e.pointerId,
+      deviceId,
+      startY: e.clientY,
+      active: false,
+      initialOrder,
+      currentOrder: [...initialOrder],
+    };
+    dragSessionRef.current = session;
+
+    const onPointerMove = (ev: PointerEvent) => {
+      const cur = dragSessionRef.current;
+      if (!cur || ev.pointerId !== cur.pointerId) {
+        return;
+      }
+      if (!cur.active) {
+        if (Math.abs(ev.clientY - cur.startY) < 5) {
+          return;
+        }
+        cur.active = true;
+        setDraggingDeviceId(cur.deviceId);
+        setDragOrderedIds([...cur.currentOrder]);
+      }
+      ev.preventDefault();
+
+      const container = pairedListRef.current;
+      if (!container) {
+        return;
+      }
+      const dragIdx = cur.currentOrder.indexOf(cur.deviceId);
+      if (dragIdx < 0) {
+        return;
+      }
+      const itemNodes = container.querySelectorAll<HTMLElement>('[data-device-id]');
+      for (const node of itemNodes) {
+        const overId = node.dataset.deviceId;
+        if (!overId || overId === cur.deviceId) {
+          continue;
+        }
+        const overIdx = cur.currentOrder.indexOf(overId);
+        if (overIdx < 0) {
+          continue;
+        }
+        const rect = node.getBoundingClientRect();
+        const midY = rect.top + rect.height * 0.5;
+        if (
+          (dragIdx < overIdx && ev.clientY > midY) ||
+          (dragIdx > overIdx && ev.clientY < midY)
+        ) {
+          const nextOrder = [...cur.currentOrder];
+          nextOrder.splice(dragIdx, 1);
+          nextOrder.splice(overIdx, 0, cur.deviceId);
+          cur.currentOrder = nextOrder;
+          setDragOrderedIds(nextOrder);
+          break;
+        }
+      }
+    };
+
+    const onPointerEnd = (ev: PointerEvent) => {
+      const cur = dragSessionRef.current;
+      if (!cur || ev.pointerId !== cur.pointerId) {
+        return;
+      }
+      cleanupListeners();
+      dragSessionRef.current = null;
+      if (cur.active) {
+        suppressClickUntilRef.current = Date.now() + 260;
+        setDraggingDeviceId(null);
+        if (cur.currentOrder.join('\0') !== cur.initialOrder.join('\0')) {
+          setDragOrderedIds([...cur.currentOrder]);
+          sendAction('reorderDevices', { deviceIds: cur.currentOrder });
+        } else {
+          setDragOrderedIds(null);
+        }
+      }
+    };
+
+    const cleanupListeners = () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerEnd);
+      window.removeEventListener('pointercancel', onPointerEnd);
+      if (dragCleanupRef.current === cleanupListeners) {
+        dragCleanupRef.current = null;
+      }
+    };
+
+    dragCleanupRef.current = cleanupListeners;
+    window.addEventListener('pointermove', onPointerMove, { passive: false });
+    window.addEventListener('pointerup', onPointerEnd);
+    window.addEventListener('pointercancel', onPointerEnd);
+  };
+
   useEffect(() => {
     if (revealRequest && revealRequest.seq > lastRevealSeqRef.current) {
       lastRevealSeqRef.current = revealRequest.seq;
       setClusterOpen(true);
-      if (revealRequest.mode === 'emulator' && emuSupported) {
+      if (revealRequest.mode === 'translator' && translatorSupported) {
         if (pairingOpen) {
           sendAction('closePairing');
         }
+        setEmulatorPanelOpen(false);
+        setRemotePcPanelOpen(false);
+        setTranslatorPanelOpen(true);
+      } else if (revealRequest.mode === 'emulator' && emuSupported) {
+        if (pairingOpen) {
+          sendAction('closePairing');
+        }
+        setTranslatorPanelOpen(false);
         setRemotePcPanelOpen(false);
         setEmulatorPanelOpen(true);
       } else if (revealRequest.mode === 'pair') {
+        setTranslatorPanelOpen(false);
         setEmulatorPanelOpen(false);
         setRemotePcPanelOpen(false);
         if (!pairingOpen) {
@@ -791,22 +1302,13 @@ export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, revealRequest 
       const timer = window.setTimeout(scrollTarget, 240);
       return () => window.clearTimeout(timer);
     }
-  }, [revealRequest, emuSupported, pairingOpen, setClusterOpen]);
+  }, [revealRequest, translatorSupported, emuSupported, pairingOpen, setClusterOpen]);
 
   let statusText = t.netherlinkUnpaired;
   if (pairingOpen) {
     statusText = t.netherlinkPairingBadge;
   } else if (activeDevice) {
-    if (activeDevice.online) {
-      statusText =
-        activeDevice.route === 'usb'
-          ? t.netherlinkOnlineUsb
-          : activeDevice.route === 'remote'
-            ? t.netherlinkOnlineRemote
-            : t.netherlinkOnlineLan;
-    } else {
-      statusText = t.netherlinkOffline;
-    }
+    statusText = formatNlkDeviceRouteLabel(activeDevice, snapshot, t);
   }
 
   const onlineCount = devices.filter((d) => d.online).length;
@@ -833,6 +1335,7 @@ export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, revealRequest 
             if (pairingOpen) {
               sendAction('closePairing');
             }
+            setTranslatorPanelOpen(false);
             setEmulatorPanelOpen(false);
             setRemotePcPanelOpen(false);
           }
@@ -857,25 +1360,26 @@ export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, revealRequest 
           <div className="nl-hint-card">{t.netherlinkMissingBinaryHint}</div>
         ) : (
           <>
-            {/* 已配对设备列表（右侧直接调整画面刷新率或删除设备） */}
+            {/* 已配对设备列表（支持按住上下拖拽排序，右侧直接调整画面刷新率或删除设备） */}
             {devices.length > 0 ? (
-              <div className="nl-paired-list">
+              <div
+                ref={pairedListRef}
+                className={`nl-paired-list${draggingDeviceId ? ' is-reordering' : ''}`}
+              >
                 {devices.map((dev) => {
                   const isSelected = activeDevice?.id === dev.id;
+                  const isDragging = draggingDeviceId === dev.id;
+                  const isDraggable = devices.length > 1 && !busy;
                   const devPhase = dev.game?.phase ?? 'none';
                   const devLive = dev.online && isLivePhase(devPhase);
-                  const routeLabel = dev.online
-                    ? dev.route === 'usb'
-                      ? t.netherlinkOnlineUsb
-                      : dev.route === 'remote'
-                        ? t.netherlinkOnlineRemote
-                        : t.netherlinkOnlineLan
-                    : t.netherlinkOffline;
+                  const routeLabel = formatNlkDeviceRouteLabel(dev, snapshot, t);
                   const rawDevCodecMode = sanitizeCodecMode(
                     snapshot?.deviceCodecModes?.[dev.id] ?? 'auto',
                   );
-                  // 安卓模拟器与远程 Windows PC 节点均采用零延迟 MJPEG 帧流，不展示无效手机硬编选项
-                  const isMjpegOnlyDevice = Boolean(dev.isEmulator || dev.isRemotePc);
+                  // APK 动态转译器、安卓模拟器与远程 Windows PC 节点均采用零延迟 MJPEG 帧流，不展示无效手机硬编选项
+                  const isMjpegOnlyDevice = Boolean(
+                    dev.isEmulator || dev.isRemotePc || dev.isApkTranslator,
+                  );
                   const devCodecMode: NetherLinkStreamCodecMode =
                     isMjpegOnlyDevice && (rawDevCodecMode === 'h265' || rawDevCodecMode === 'h264')
                       ? 'mjpeg'
@@ -895,6 +1399,13 @@ export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, revealRequest 
                   const devFps = sanitizeFpsOption(
                     snapshot?.deviceStreamFps?.[dev.id] ?? 0,
                   );
+                  const rawDevMaxEdge = snapshot?.deviceStreamMaxEdge?.[dev.id];
+                  const devMaxEdge =
+                    rawDevMaxEdge !== undefined
+                      ? sanitizeMaxEdgeOption(rawDevMaxEdge)
+                      : dev.isEmulator
+                        ? 1280
+                        : 0;
                   const activeStreamCodec = snapshot?.streamCodecs?.[dev.id];
                   const streamCodecBadge =
                     activeStreamCodec === 'h265'
@@ -907,11 +1418,22 @@ export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, revealRequest 
                   return (
                     <div
                       key={dev.id}
+                      data-device-id={dev.id}
                       role="radio"
                       tabIndex={0}
                       aria-checked={isSelected}
-                      className={`nl-paired-item${isSelected ? ' is-selected' : ''}`}
-                      onClick={() => sendAction('selectDevice', { deviceId: dev.id })}
+                      className={`nl-paired-item${isSelected ? ' is-selected' : ''}${
+                        isDraggable ? ' is-draggable' : ''
+                      }${isDragging ? ' is-dragging' : ''}`}
+                      onPointerDown={(e) => handleDevicePointerDown(e, dev.id)}
+                      onClick={(e) => {
+                        if (Date.now() < suppressClickUntilRef.current) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          return;
+                        }
+                        sendAction('selectDevice', { deviceId: dev.id });
+                      }}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter' || e.key === ' ') {
                           e.preventDefault();
@@ -919,8 +1441,17 @@ export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, revealRequest 
                         }
                       }}
                     >
-                      <span className="nl-paired-radio" aria-hidden="true" />
-                      {dev.isEmulator ? (
+                      <span
+                        className={`nl-paired-grip${isDraggable ? '' : ' is-disabled'}`}
+                        aria-hidden="true"
+                      >
+                        <DragGripIcon />
+                      </span>
+                      {dev.isApkTranslator ? (
+                        <TranslatorMobileIcon
+                          className={`nl-paired-icon${dev.online ? ' is-online' : ''}`}
+                        />
+                      ) : dev.isEmulator ? (
                         <EmulatorMobileIcon
                           className={`nl-paired-icon${dev.online ? ' is-online' : ''}`}
                         />
@@ -993,6 +1524,27 @@ export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, revealRequest 
                             });
                           }}
                         />
+
+                        <NumberSelect<number>
+                          id={`nl-res-${dev.id}`}
+                          className="nl-compact-select nl-stream-mini-dropdown is-res-dropdown"
+                          title={t.netherlinkResolutionTooltip}
+                          value={devMaxEdge}
+                          options={[
+                            { value: 0, label: t.netherlinkResolutionAuto },
+                            { value: 2560, label: '2K' },
+                            { value: 1920, label: '1080P' },
+                            { value: 1280, label: '720P' },
+                            { value: 960, label: '540P' },
+                            { value: 640, label: '360P' },
+                          ]}
+                          onChange={(nextMaxEdge) => {
+                            sendAction('setStreamConfig', {
+                              deviceId: dev.id,
+                              maxEdge: nextMaxEdge,
+                            });
+                          }}
+                        />
                       </div>
 
                       <button
@@ -1015,8 +1567,8 @@ export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, revealRequest 
               <div className="nl-hint-card">{t.netherlinkNoDeviceHint}</div>
             )}
 
-            {/* 同行三选一操作栏：添加设备 / 添加模拟器 / 作为远程设备接入（同时仅展开 1 个，展开后均显示“收起”） */}
-            <div className={`nl-sub-actions nl-top-actions${emuSupported ? ' is-three' : ''}`}>
+            {/* 同行四等宽互斥操作栏：添加设备 / 添加转译器 / 添加模拟器 / 作为远程设备接入（同时仅展开 1 个，展开后均显示“收起”） */}
+            <div className={`nl-sub-actions nl-top-actions${topActionGridClass}`}>
               {pairingOpen ? (
                 <button
                   type="button"
@@ -1033,15 +1585,45 @@ export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, revealRequest 
                   disabled={busy}
                   title={t.netherlinkPairAddDeviceBtn}
                   onClick={() => {
+                    setTranslatorPanelOpen(false);
                     setEmulatorPanelOpen(false);
                     setRemotePcPanelOpen(false);
-                    setCopiedPairUri(false);
                     sendAction('pair');
                   }}
                 >
                   <span className="codicon codicon-add"></span>
                   <span>{t.netherlinkPairAddDeviceBtn}</span>
                 </button>
+              )}
+
+              {translatorSupported && (
+                translatorPanelOpen ? (
+                  <button
+                    type="button"
+                    className="nl-mini-btn is-active"
+                    onClick={() => setTranslatorPanelOpen(false)}
+                  >
+                    <span className="codicon codicon-chevron-up"></span>
+                    <span>{t.netherlinkCancelAddTranslatorBtn}</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="nl-mini-btn"
+                    title={translatorReady ? t.netherlinkManageTranslatorBtn : t.netherlinkAddTranslatorBtn}
+                    onClick={() => {
+                      if (pairingOpen) {
+                        sendAction('closePairing');
+                      }
+                      setEmulatorPanelOpen(false);
+                      setRemotePcPanelOpen(false);
+                      setTranslatorPanelOpen(true);
+                    }}
+                  >
+                    <span className={`codicon ${translatorReady ? 'codicon-settings-gear' : 'codicon-add'}`}></span>
+                    <span>{translatorReady ? t.netherlinkManageTranslatorBtn : t.netherlinkAddTranslatorBtn}</span>
+                  </button>
+                )
               )}
 
               {emuSupported && (
@@ -1058,17 +1640,18 @@ export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, revealRequest 
                   <button
                     type="button"
                     className="nl-mini-btn"
-                    title={t.netherlinkAddEmulatorBtn}
+                    title={emuReady ? t.netherlinkManageEmulatorBtn : t.netherlinkAddEmulatorBtn}
                     onClick={() => {
                       if (pairingOpen) {
                         sendAction('closePairing');
                       }
+                      setTranslatorPanelOpen(false);
                       setRemotePcPanelOpen(false);
                       setEmulatorPanelOpen(true);
                     }}
                   >
-                    <span className="codicon codicon-add"></span>
-                    <span>{t.netherlinkAddEmulatorBtn}</span>
+                    <span className={`codicon ${emuReady ? 'codicon-settings-gear' : 'codicon-add'}`}></span>
+                    <span>{emuReady ? t.netherlinkManageEmulatorBtn : t.netherlinkAddEmulatorBtn}</span>
                   </button>
                 )
               )}
@@ -1091,6 +1674,7 @@ export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, revealRequest 
                     if (pairingOpen) {
                       sendAction('closePairing');
                     }
+                    setTranslatorPanelOpen(false);
                     setEmulatorPanelOpen(false);
                     setRemotePcPanelOpen(true);
                   }}
@@ -1235,7 +1819,7 @@ export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, revealRequest 
                         disabled={busy}
                         onClick={() => sendAction('apk')}
                       >
-                        <span className="codicon codicon-package"></span>
+                        <PackageCubeIcon size={12} />
                         <span>{t.netherlinkApkBtn}</span>
                       </button>
                     )}
@@ -1271,13 +1855,12 @@ export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, revealRequest 
                         onClick={() => {
                           sendAction('copyText', {
                             text: snapshot.pairing?.shareUri || snapshot.pairing?.uri,
+                            notify: t.netherlinkCopyPairUriDone,
                           });
-                          setCopiedPairUri(true);
-                          window.setTimeout(() => setCopiedPairUri(false), 2000);
                         }}
                       >
-                        <span className={`codicon ${copiedPairUri ? 'codicon-check' : 'codicon-copy'}`} />
-                        <span>{copiedPairUri ? t.netherlinkCopyPairUriDone : t.netherlinkCopyPairUriBtn}</span>
+                        <span className="codicon codicon-copy" />
+                        <span>{t.netherlinkCopyPairUriBtn}</span>
                       </button>
                     )}
                   </div>
@@ -1285,16 +1868,24 @@ export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, revealRequest 
               </div>
             )}
 
-            {/* 2. 安卓模拟器部署与管理面板（与另外两个面板严格互斥） */}
-            {!pairingOpen && emuSupported && emulatorPanelOpen && builtinEmu && (
+            {/* 2. APK 动态转译器配置与管理面板（与另外三个面板严格互斥） */}
+            {!pairingOpen && translatorSupported && translatorPanelOpen && apkTranslator && (
+              <ApkTranslatorCard
+                t={t}
+                trans={apkTranslator}
+              />
+            )}
+
+            {/* 3. 安卓模拟器部署与管理面板（与另外三个面板严格互斥） */}
+            {!pairingOpen && !translatorPanelOpen && emuSupported && emulatorPanelOpen && builtinEmu && (
               <BuiltinEmulatorCard
                 t={t}
                 emu={builtinEmu}
               />
             )}
 
-            {/* 3. 作为远程设备接入面板（与另外两个面板严格互斥） */}
-            {!pairingOpen && !emulatorPanelOpen && remotePcPanelOpen && (
+            {/* 4. 作为远程设备接入面板（与另外三个面板严格互斥） */}
+            {!pairingOpen && !translatorPanelOpen && !emulatorPanelOpen && remotePcPanelOpen && (
               <RemotePcNodeCard
                 t={t}
                 status={remotePcStatus}

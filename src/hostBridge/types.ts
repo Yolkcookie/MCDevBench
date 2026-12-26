@@ -24,7 +24,7 @@ export interface HostBridgeMethodDescriptor {
     gameAvailability: string;
 }
 
-export type HostBridgeSessionPlatform = 'pc' | 'phone' | 'emulator' | 'remote_pc';
+export type HostBridgeSessionPlatform = 'pc' | 'phone' | 'apk_translator' | 'emulator' | 'remote_pc';
 
 export interface HostBridgeSessionSummary {
     id: string;

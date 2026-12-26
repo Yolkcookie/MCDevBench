@@ -8,6 +8,7 @@ add_library(nl_host_core STATIC
     src/mcdev_project.cpp
     src/adb.cpp
     src/pc_agent_daemon.cpp
+    src/apk_agent_daemon.cpp
 )
 add_library(NetherLink::host_core ALIAS nl_host_core)
 netherlink_target_defaults(nl_host_core)

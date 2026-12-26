@@ -226,6 +226,7 @@ export interface StreamConnectParams {
   readonly fps: number;
   readonly codecMode?: StreamCodecMode;
   readonly maxEdge?: number;
+  readonly quality?: number;
 }
 
 export class NetherLinkStreamPlayer {
@@ -261,6 +262,7 @@ export class NetherLinkStreamPlayer {
 
   private currentParams: StreamConnectParams | null = null;
   private reconnectTimer: number | null = null;
+  private pendingViewportSize: { readonly width: number; readonly height: number } | null = null;
   private disposed = false;
 
   constructor(
@@ -304,8 +306,11 @@ export class NetherLinkStreamPlayer {
       device: params.deviceId,
       codecs: codecsToUse.join(','),
       fps: String(Math.max(1, Math.min(60, Math.round(params.fps)))),
-      maxEdge: String(params.maxEdge ?? 1088),
+      maxEdge: String(params.maxEdge ?? 1920),
     });
+    if (typeof params.quality === 'number' && Number.isFinite(params.quality)) {
+      qs.set('quality', String(Math.max(35, Math.min(96, Math.round(params.quality)))));
+    }
 
     const wsUrlObj = new URL(params.wsBaseUrl);
     if (!wsUrlObj.pathname || wsUrlObj.pathname === '') {
@@ -317,6 +322,19 @@ export class NetherLinkStreamPlayer {
     const ws = new WebSocket(wsUrlObj.toString());
     ws.binaryType = 'arraybuffer';
     this.ws = ws;
+
+    ws.onopen = () => {
+      if (this.disposed || this.ws !== ws) {
+        return;
+      }
+      if (this.pendingViewportSize) {
+        this.sendControl({
+          op: 'viewport_size',
+          width: this.pendingViewportSize.width,
+          height: this.pendingViewportSize.height,
+        });
+      }
+    };
 
     let receivedAnyData = false;
 
@@ -380,6 +398,48 @@ export class NetherLinkStreamPlayer {
     void this.connect(nextParams);
   }
 
+  public updateResolution(maxEdge: number, quality?: number): void {
+    if (this.disposed || !this.currentParams) {
+      return;
+    }
+    const clampedEdge = Math.max(256, Math.min(3840, Math.round(maxEdge)));
+    const nextQuality =
+      typeof quality === 'number' && Number.isFinite(quality)
+        ? Math.max(35, Math.min(96, Math.round(quality)))
+        : this.currentParams.quality;
+    if (this.currentParams.maxEdge === clampedEdge && this.currentParams.quality === nextQuality) {
+      return;
+    }
+    const nextParams: StreamConnectParams = {
+      ...this.currentParams,
+      maxEdge: clampedEdge,
+      quality: nextQuality,
+    };
+    this.currentParams = nextParams;
+    void this.connect(nextParams);
+  }
+
+  public updateDynamicMaxEdge(maxEdge: number, quality?: number): void {
+    const clampedEdge = Math.max(256, Math.min(3840, Math.round(maxEdge)));
+    const nextQuality =
+      typeof quality === 'number' && Number.isFinite(quality)
+        ? Math.max(35, Math.min(96, Math.round(quality)))
+        : undefined;
+    if (this.currentParams) {
+      this.currentParams = {
+        ...this.currentParams,
+        maxEdge: clampedEdge,
+        quality: nextQuality ?? this.currentParams.quality,
+      };
+    }
+    this.pendingViewportSize = null;
+    const payload: Record<string, unknown> = { op: 'update', max_edge: clampedEdge };
+    if (nextQuality !== undefined) {
+      payload.quality = nextQuality;
+    }
+    this.sendControl(payload);
+  }
+
   public sendTouch(phase: 'down' | 'move' | 'up' | 'cancel', x: number, y: number): void {
     this.sendControl({ op: 'touch', phase, x, y });
   }
@@ -398,6 +458,20 @@ export class NetherLinkStreamPlayer {
 
   public requestKeyframe(): void {
     this.sendControl({ op: 'keyframe' });
+  }
+
+  public sendViewportResize(width: number, height: number): void {
+    const safeW = (Math.max(320, Math.min(3840, Math.round(width))) + 1) & ~1;
+    const safeH = (Math.max(240, Math.min(2160, Math.round(height))) + 1) & ~1;
+    if (
+      this.pendingViewportSize &&
+      this.pendingViewportSize.width === safeW &&
+      this.pendingViewportSize.height === safeH
+    ) {
+      return;
+    }
+    this.pendingViewportSize = { width: safeW, height: safeH };
+    this.sendControl({ op: 'viewport_size', width: safeW, height: safeH });
   }
 
   public dispose(): void {

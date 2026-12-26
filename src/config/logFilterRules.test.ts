@@ -121,12 +121,12 @@ test('resolveEffectiveLogFilterConfig and stripLegacyLogFilterPlugin replace ext
     assert.equal(Array.isArray(effective.rules), true);
 
     const stripped = stripLegacyLogFilterPlugin([
-        { id: 'MCDKLogFilter', path: 'E:/Minecraft/Tool/MCDKLogFilter', enable: true },
-        { id: 'OtherPlugin', path: 'E:/Other', enable: true },
+        { id: 'MCDKLogFilter', path: 'D:/Tools/MCDKLogFilter', enable: true },
+        { id: 'OtherPlugin', path: 'D:/Other', enable: true },
     ]);
-    assert.deepEqual(stripped, [{ id: 'OtherPlugin', path: 'E:/Other', enable: true }]);
+    assert.deepEqual(stripped, [{ id: 'OtherPlugin', path: 'D:/Other', enable: true }]);
     assert.equal(
-        stripLegacyLogFilterPlugin([{ id: 'MCDKLogFilter', path: 'E:/Minecraft/Tool/MCDKLogFilter' }]),
+        stripLegacyLogFilterPlugin([{ id: 'MCDKLogFilter', path: 'D:/Tools/MCDKLogFilter' }]),
         undefined
     );
 });
@@ -335,7 +335,7 @@ test('package.json default logFilter.rules stays strictly in sync with DEFAULT_G
         contributes: {
             configuration: {
                 properties: {
-                    'mcdev-tools': {
+                    'mcdev-bench': {
                         patternProperties: Record<
                             string,
                             {
@@ -350,7 +350,7 @@ test('package.json default logFilter.rules stays strictly in sync with DEFAULT_G
         };
     };
     const patternSchemas = Object.values(
-        pkg.contributes.configuration.properties['mcdev-tools'].patternProperties
+        pkg.contributes.configuration.properties['mcdev-bench'].patternProperties
     );
     assert.equal(patternSchemas.length, 1);
     assert.deepEqual(

@@ -114,6 +114,9 @@ export function SessionPicker({ sessions, selectedId, onSelect, t }: SessionPick
 function getSessionName(session: HostBridgeSessionSummary, t: I18nText): string {
   const projectName = session.projectRoot.split(/[\\/]/).filter(Boolean).pop();
   const baseName = session.worldName || session.worldFolderName || projectName || t.hostBridgeSession;
+  if (session.platform === 'apk_translator') {
+    return `[${t.perfLimiterKindTranslator}] ${session.deviceLabel && session.deviceLabel !== baseName ? `${session.deviceLabel} · ${baseName}` : baseName}`;
+  }
   if (session.platform === 'emulator') {
     return `[${t.perfLimiterKindEmulator}] ${session.deviceLabel && session.deviceLabel !== baseName ? `${session.deviceLabel} · ${baseName}` : baseName}`;
   }
@@ -129,13 +132,15 @@ function getSessionName(session: HostBridgeSessionSummary, t: I18nText): string 
 function getSessionDetail(session: HostBridgeSessionSummary, t: I18nText): string {
   const state = getSessionStateLabel(session, t);
   const platformTag =
-    session.platform === 'emulator'
-      ? 'Android Emulator'
-      : session.platform === 'remote_pc'
-        ? 'Remote Windows PC'
-        : session.platform === 'phone'
-          ? 'Android Phone'
-          : 'Windows PC';
+    session.platform === 'apk_translator'
+      ? 'APK Dynamic Translator'
+      : session.platform === 'emulator'
+        ? 'Android Emulator'
+        : session.platform === 'remote_pc'
+          ? 'Remote Windows PC'
+          : session.platform === 'phone'
+            ? 'Android Phone'
+            : 'Windows PC';
   return session.minecraftPid === undefined
     ? `${platformTag} | ${state}`
     : `${platformTag} | ${state} | PID ${session.minecraftPid}`;

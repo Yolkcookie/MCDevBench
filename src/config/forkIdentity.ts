@@ -6,7 +6,7 @@ import * as path from 'path';
  * ============================================================================
  * 【衍生魔改版强制防冲突规范 / MANDATORY FORK ISOLATION REQUIREMENT】
  * ============================================================================
- * 本扩展在 `.mcdev.json` 与 VS Code 全局 `settings.json` ("mcdev-tools") 中采用
+ * 本扩展在 `.mcdev.json` 与 VS Code 全局 `settings.json` ("mcdev-bench") 中采用
  * 以加密版本指纹为键名的隔离存储结构：
  *   "mcfp2.<editionSegment>.<versionPayload>.<mac>": { ...配置数据 }
  *

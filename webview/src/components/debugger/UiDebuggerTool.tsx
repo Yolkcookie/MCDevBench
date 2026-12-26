@@ -898,7 +898,9 @@ export function UiDebuggerTool({ session, isActive = true, t }: UiDebuggerToolPr
           t={t}
         />
         <div className="ui-debugger-toolbar-meta">
-          {session.platform !== 'phone' && session.platform !== 'emulator' && (
+          {session.platform !== 'phone' &&
+            session.platform !== 'emulator' &&
+            session.platform !== 'apk_translator' && (
             <div
               className={`ui-debugger-picker-modes ${state.pickerBusy ? 'busy' : ''}`}
               role="group"

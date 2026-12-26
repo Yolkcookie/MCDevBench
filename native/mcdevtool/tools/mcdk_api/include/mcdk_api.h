@@ -131,6 +131,10 @@ MCDK_API_EXPORT const char* mcdk_api_emu_manage_windows_json(
     int         hide_main_window
 ) MCDK_API_NOEXCEPT;
 
+MCDK_API_EXPORT void mcdk_api_emu_set_loading_status(
+    const char* status_utf8
+) MCDK_API_NOEXCEPT;
+
 MCDK_API_EXPORT void mcdk_api_emu_shutdown(void) MCDK_API_NOEXCEPT;
 
 /*

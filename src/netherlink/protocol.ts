@@ -591,6 +591,69 @@ export function pickTargetDevice(
 }
 
 /**
+ * 清洗并去重用户设备排序 ID 列表。
+ */
+export function normalizeDeviceOrderIds(rawIds: readonly unknown[]): string[] {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of rawIds) {
+        if (typeof item !== 'string') {
+            continue;
+        }
+        const trimmed = item.trim();
+        if (!trimmed || seen.has(trimmed)) {
+            continue;
+        }
+        seen.add(trimmed);
+        out.push(trimmed);
+    }
+    return out;
+}
+
+/**
+ * 按用户保存的拖拽顺序重排设备列表：
+ * - 已记录在 orderedIds 中的设备严格按用户顺序排列；
+ * - 新配对尚未记录顺序的设备保持相对原始顺序追加在末尾。
+ */
+export function applyDeviceOrder(
+    devices: readonly NlkDeviceSummary[],
+    orderedIds: readonly string[]
+): NlkDeviceSummary[] {
+    if (devices.length <= 1 || orderedIds.length === 0) {
+        return [...devices];
+    }
+    const rankById = new Map<string, number>();
+    let rank = 0;
+    for (const id of orderedIds) {
+        if (id && !rankById.has(id)) {
+            rankById.set(id, rank++);
+        }
+    }
+    if (rankById.size === 0) {
+        return [...devices];
+    }
+    return devices
+        .map((dev, origIdx) => ({
+            dev,
+            origIdx,
+            rank: rankById.get(dev.id),
+        }))
+        .sort((a, b) => {
+            if (a.rank !== undefined && b.rank !== undefined) {
+                return a.rank - b.rank;
+            }
+            if (a.rank !== undefined) {
+                return -1;
+            }
+            if (b.rank !== undefined) {
+                return 1;
+            }
+            return a.origIdx - b.origIdx;
+        })
+        .map(entry => entry.dev);
+}
+
+/**
  * 判定内嵌配对二维码面板是否应当自动收起：
  * - 忽略打开配对前就已经在线的设备（baselineOnlineIds），避免已有在线设备导致二维码刚打开就被误关闭；
  * - 仅当检测到新设备配对上线，或 daemon 明确报告配对口已关闭（消费令牌/超时/取消）时才收起。
@@ -707,6 +770,19 @@ export const LEGACY_MCDK_ANDROID_PACKAGE = 'dev.netherlink.mcdk';
 /** USB 自动配对唤醒的显式 Activity 组件名 */
 export const NETHERLINK_LAUNCHER_COMPONENT = 'dev.mcdevbench.app/dev.netherlink.app.LauncherActivity';
 
+/** 连接器开机与更新自启 BroadcastReceiver 组件名 */
+export const NETHERLINK_BOOT_RECEIVER_COMPONENT = 'dev.mcdevbench.app/dev.netherlink.agent.BootReceiver';
+
+/** 连接器无界面纯后台 ADB 控制 BroadcastReceiver 组件名 */
+export const NETHERLINK_ADB_CONTROL_RECEIVER_COMPONENT =
+    'dev.mcdevbench.app/dev.netherlink.agent.AdbControlReceiver';
+
+/** 经 ADB 纯后台唤醒连接器并触发立即重连的广播 Action */
+export const NETHERLINK_ADB_WAKE_ACTION = 'dev.netherlink.agent.ADB_WAKE';
+
+/** 经 ADB 纯后台静默配对（免启动 Activity、零跳屏）的广播 Action */
+export const NETHERLINK_ADB_PAIR_ACTION = 'dev.netherlink.agent.ADB_PAIR';
+
 /** MCDevBench 独立配对 URI 协议前缀 */
 export const NETHERLINK_PAIR_URI_PREFIX = 'mcdevbench://pair?v=1';
 
@@ -714,13 +790,13 @@ export const NETHERLINK_PAIR_URI_PREFIX = 'mcdevbench://pair?v=1';
 export const NETHERLINK_DEFAULT_PORT = 47120;
 
 /** 插件随附定制版连接器 APK 文件名 */
-export const BUNDLED_NETHERLINK_APK_NAME = 'MCDevBench-0.3.0.apk';
+export const BUNDLED_NETHERLINK_APK_NAME = 'MCDevBench-1.0.0.apk';
 
-/** 插件随附定制版 MCDevBench 连接器 APK 的 Android versionCode（0.3.0 独立包名版 + 密文远程配对链接自动识别 -> 20） */
-export const BUNDLED_NETHERLINK_VERSION_CODE = 20;
+/** 插件随附定制版 MCDevBench 连接器 APK 的 Android versionCode（1.0.0 模拟器开机自启 + 后台静默配对 + 测试存档损坏校验自愈 + 优雅退出刷盘 -> 23） */
+export const BUNDLED_NETHERLINK_VERSION_CODE = 23;
 
 /** 当前桌面端配套的最新手机端连接器语义化版本号（低于此版本时提示更新至新版 MCDevBench 连接器） */
-export const BUNDLED_NETHERLINK_MIN_AGENT_VERSION = '0.3.0';
+export const BUNDLED_NETHERLINK_MIN_AGENT_VERSION = '1.0.0';
 
 /**
  * 判断设备上报的 agent_version 是否为旧版连接器（例如 v0.2.4 NetherLink MCDK）。
@@ -759,6 +835,15 @@ export function isRemoteWindowsPcDevice(
 }
 
 /**
+ * 判断设备是否为通过 `nlk apk-agent` 接入的本机 Win64 ARM64->x64 APK 动态转译器。
+ */
+export function isApkTranslatorDevice(
+    dev: Pick<NlkDeviceSummary, 'platform' | 'isApkTranslator'> | undefined | null
+): boolean {
+    return Boolean(dev && (dev.isApkTranslator === true || dev.platform === 'win64_apk'));
+}
+
+/**
  * 将远程设备链路底层返回的英文错误消息本地化为用户易读提示。
  */
 export function localizeRemotePcLinkError(
@@ -779,7 +864,7 @@ export function localizeRemotePcLinkError(
         return '连接主开发机超时，请检查主开发机 IP 地址、47120 端口与防火墙/异地组网状态';
     }
     if (/Encrypted pairing link is invalid or corrupted/i.test(text)) {
-        return '密文配对链接无效或已损坏，请在主开发机重新点击“复制远程配对链接”';
+        return '密文配对链接无效或已损坏，请在主开发机重新点击“复制本机的配对链接”';
     }
     if (/Pairing rejected or timed out/i.test(text)) {
         return '配对请求被拒绝或已超时，请在主开发机刷新配对码后重试';

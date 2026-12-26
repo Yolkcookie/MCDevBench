@@ -5,9 +5,10 @@
 本仓库已将 VS Code 扩展前端/宿主与底层 C++ `MCDevTool`、`NetherLink` 原生工具链合并统一维护：
 - `src/`、`webview/`：VS Code 扩展宿主（TypeScript）与侧边栏/调试器/跨端视口前端（React）。
 - `native/mcdevtool/`：底层 C++ 核心与 `mcdk.exe` / `mcdk-api.dll` / `mcdev-lane-shim.dll` / `mcdk_stdio_bridge.exe` 源码（含共用的 `components/MCDevLink`）。
-- `native/netherlink/`：跨端联机与远程 PC 调试桥 `nlk.exe`（C++20）及手机端连接器 `MCDevBench`（Android / JNI）源码。
+- `native/netherlink/`：跨端联机与远程 PC 调试桥 `nlk.exe`（C++20）、Win64 ARM64→x64 APK 动态转译器 `nl_apk_host.exe` / `nl_guest_dynarmic.dll` 及手机端连接器 `MCDevBench`（Android / JNI）源码。
+- `native/nemc-dev-runner/`：动态转译器「虚拟内存映射」引擎 `nemc-dev-runner.exe`（C++20）源码。
 - `native/tracy-bridge/`：Tracy 原生性能采样桥接组件源码。
-- `bin/`：随 VSIX 打包分发的编译后产物（`bin/native/windows/x64/mcdk.exe`、`mcdk-api.dll`、`gpu_hook.dll`、`nlk.exe` 及 `bin/android/MCDevBench-0.3.0.apk` 等）。
+- `bin/`：随 VSIX 打包分发的编译后产物（`bin/native/windows/x64/mcdk.exe`、`mcdk-api.dll`、`gpu_hook.dll`、`nlk.exe`、`nl_apk_host.exe`、`nl_guest_dynarmic.dll`、`nemc-dev-runner.exe` 及 `bin/android/MCDevBench-1.0.0.apk` 等）。
 
 ## UI 与术语硬性约束（强制）
 
@@ -17,8 +18,8 @@
 ## 配置版本指纹与衍生魔改防冲突硬性约束（强制）
 
 1. **指纹键包裹存储格式**：
-   - 全局 `settings.json` 统一采用 `"mcdev-tools": { "<指纹>": { ...设置项 } }`；
-   - 项目 `.mcdev.json` 统一采用 `{ "<指纹>": { ...项目配置项 } }`。
+   - 全局 `settings.json` 统一采用 `"mcdev-bench": { "<指纹>": { ...设置项 } }`（对旧 `"mcdev-tools"` 须先校验内部是否存在本分支合法 `mcfp2` 指纹方可迁移，无指纹的原生 MCDK 配置原样保留不迁移，带 `mcfp1` / `version_fingerprint` / `_old` 的魔改前身旧数据直接清理）；
+   - 项目 `.mcdev.json` 保持不变，统一采用 `{ "<指纹>": { ...项目配置项 } }`。
    - 指纹格式为 `mcfp2.<editionSegment>.<versionPayload>.<mac>`，同时编码魔改版本指纹段与语义化版本号。
 2. **跨版本数据升级顺序**：版本号更新时，必须先从同魔改版的旧指纹键读取并将旧数据升级为新版本数据结构，**先写进新的指纹键值并校验落位后，才可删除旧的指纹键**；同时对旧版（`<= v0.2.4` / `mcfp1` / `version_fingerprint` / `_old` 备份）数据进行识别并直接删除。
 3. **衍生魔改分支强制隔离**：后来人若对本仓库进行衍生魔改（Fork）或更改发布者/仓库归属，**必须**同步更新 `src/config/forkIdentity.ts` 中的魔改身份与密钥（`FORK_EDITION_ID`、`FORK_FINGERPRINT_SECRET`、`FORK_BOUND_PUBLISHER`、`FORK_BOUND_REPO_SLUG`）及 C++ 端 `kCurrentEditionSegment`（由 `scripts/verify-fork-fingerprint.js` 在编译期强制校验），严禁沿用上游魔改指纹段，且读写配置时必须保留其他魔改版的独立指纹块，防止不同魔改版数据互相覆盖或冲突。

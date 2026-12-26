@@ -1187,9 +1187,9 @@ private:
         }
         json meta{
             {"kind", "screen.stream"},
-            {"max_edge", std::clamp(params.value("max_edge", 1088), 256, 1920)},
+            {"max_edge", std::clamp(params.value("max_edge", 1920), 256, 3840)},
             {"fps", std::clamp(params.value("fps", 30), 1, 60)},
-            {"quality", std::clamp(params.value("quality", 76), 35, 92)},
+            {"quality", std::clamp(params.value("quality", 88), 35, 96)},
         };
         if (params.contains("bitrate") && params["bitrate"].is_number_integer()) {
             meta["bitrate"] = params["bitrate"];

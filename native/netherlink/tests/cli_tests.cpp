@@ -263,6 +263,14 @@ void doubleDashStopsOptions() {
 
     // exec 只接受一个位置参数
     CHECK(!nl::cli::parseArgs(std::vector<std::string>{"exec", "-", "extra"}).ok());
+
+    // apk-agent --jit 支持 dual / single / nemc 三种转译引擎模式
+    for (const char* jitMode : {"dual", "single", "nemc"}) {
+        const auto parsedJit = nl::cli::parseArgs(std::vector<std::string>{"apk-agent", "configure", "--jit", jitMode});
+        CHECK(parsedJit.ok());
+        CHECK(parsedJit.value().value("jit") == std::optional<std::string>(jitMode));
+    }
+    CHECK(!nl::cli::parseArgs(std::vector<std::string>{"apk-agent", "configure", "--jit", "unknown_engine"}).ok());
 }
 
 } // namespace

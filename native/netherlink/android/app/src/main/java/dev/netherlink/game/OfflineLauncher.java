@@ -15,6 +15,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 离线进世界：跳过网易 SDK 初始化与登录后，在引擎就绪时经 Python 桥依次执行
@@ -75,10 +77,16 @@ final class OfflineLauncher {
     // 运行时接入点：agent 重启后由 AgentLink 送来新的端口与令牌（retarget）
     private Step installStep;
     private String runtimeScriptPath;
+    private String startWorldScriptPath;
+    private JSONObject startWorldGlobals;
     private String sessionName;
     private JSONArray dataRoots;
     private JSONObject startWorld;
     private boolean runtimeInstallDone;
+    private boolean disconnectDuringWorldEnter;
+    private boolean worldRecreatedAfterDisconnect;
+    private volatile CountDownLatch pendingGracefulQuit;
+    private boolean gracefulQuitDispatched;
     private int retargetPort;
     private String retargetToken;
     private boolean retargetInFlight;
@@ -115,6 +123,8 @@ final class OfflineLauncher {
                 .put("SESSION_DIR", sessionDir.getAbsolutePath())
                 .put("WORLDS_DIR", worldsDir.getAbsolutePath())
                 .put("NL_CONFIG", config);
+        launcher.startWorldScriptPath = script.getAbsolutePath();
+        launcher.startWorldGlobals = globals;
 
         launcher.steps.add(new Step("probe", eval("True"), 60, false, true));
         if (runtimePort > 0 && runtimeToken != null) {
@@ -249,16 +259,86 @@ final class OfflineLauncher {
             if (screen != null && !screen.equals(lastScreen)) {
                 lastScreen = screen;
                 Bootstrap.record("screen", Bootstrap.detail("top_screen", screen));
+                if (screen.startsWith("disconnect_screen")) {
+                    synchronized (this) {
+                        if (!finished && index < steps.size() && "confirm_in_world".equals(steps.get(index).name)) {
+                            disconnectDuringWorldEnter = true;
+                        }
+                    }
+                }
             }
         } catch (JSONException ignored) {
             // 非 JSON 的运行时消息
         }
     }
 
+    /**
+     * 停止或重启游戏进程前请求引擎主线程先调用 quit_local_game() 正常刷盘关闭加密 LevelDB，避免强杀产生 0 字节损坏存档。
+     */
+    void prepareGracefulQuitAndWait(long timeoutMs) {
+        CountDownLatch latch;
+        synchronized (this) {
+            if (!engineReady || bridgeFailed) {
+                return;
+            }
+            if (pendingGracefulQuit == null) {
+                pendingGracefulQuit = new CountDownLatch(1);
+                gracefulQuitDispatched = false;
+            }
+            latch = pendingGracefulQuit;
+        }
+        try {
+            if (latch.await(Math.max(100L, timeoutMs), TimeUnit.MILLISECONDS)) {
+                SystemClock.sleep(120);
+            }
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private void dispatchPendingGracefulQuitIfNeeded(Activity activity) {
+        final CountDownLatch latch = pendingGracefulQuit;
+        if (latch == null || gracefulQuitDispatched) {
+            return;
+        }
+        gracefulQuitDispatched = true;
+        try {
+            EngineBridge.initialize(enginePath);
+            String quitMsg = eval("(lambda cl: cl.quit_local_game() if cl.get_level_id() not in (None, -1, '-1', '') else None)(__import__('clientlevel'))");
+            EngineBridge.call(activity, quitMsg, new Callback((code, result, rejected) -> latch.countDown()));
+        } catch (Throwable ignored) {
+            latch.countDown();
+        }
+    }
+
     synchronized void tick(Activity activity) {
+        dispatchPendingGracefulQuitIfNeeded(activity);
         pumpRuntime(activity);
         sendRetarget(activity);
-        if (!engineReady || finished || bridgeFailed || inFlight || SystemClock.uptimeMillis() < nextAttemptAt) {
+        if (!engineReady || finished || bridgeFailed || inFlight) {
+            return;
+        }
+        // 若 play_world 异步打开旧测试存档时因加密链或 LevelDB 损坏落入 disconnect_screen（表层仍被“检查资源更新中”盖住），立即自动清理重建存档并重进世界
+        if (disconnectDuringWorldEnter && !worldRecreatedAfterDisconnect
+                && index < steps.size() && "confirm_in_world".equals(steps.get(index).name)
+                && startWorldScriptPath != null && startWorldGlobals != null) {
+            disconnectDuringWorldEnter = false;
+            worldRecreatedAfterDisconnect = true;
+            try {
+                JSONObject recreateGlobals = new JSONObject(startWorldGlobals.toString())
+                        .put("FORCE_RECREATE_WORLD", true);
+                String recreateMsg = rpc("__builtin__", "execfile",
+                        new JSONArray().put(startWorldScriptPath).put(recreateGlobals));
+                steps.add(index, new Step("recreate_corrupted_world", recreateMsg, 1, false, false));
+                attempts = 0;
+                rejections = 0;
+                nextAttemptAt = SystemClock.uptimeMillis() + 250;
+                Bootstrap.record("world_open_failed_recreating", Bootstrap.detail("screen", String.valueOf(lastScreen)));
+            } catch (JSONException e) {
+                Bootstrap.record("world_recreate_prepare_failed", Bootstrap.error(e));
+            }
+        }
+        if (SystemClock.uptimeMillis() < nextAttemptAt) {
             return;
         }
         try {

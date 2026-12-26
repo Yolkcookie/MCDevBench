@@ -39,6 +39,7 @@ export interface I18nText {
   runtimeLogsOpenViewport: string;
   runtimeLogsPopOutViewport: string;
   runtimeLogsPopOutEmulatorViewport: string;
+  runtimeLogsPopOutTranslatorViewport: string;
   runtimeLogsPopOutPhoneViewport: string;
   runtimeLogsCalibrateViewport: string;
   runtimeLogsResizeHint: string;
@@ -220,10 +221,15 @@ export interface I18nText {
   launcherPath: string;
   launcherAutoDetect: string;
   launcherBrowseItem: string;
+  launcherCheckUpdateItem: string;
+  launcherCheckingUpdateItem: string;
   launcherPathPlaceholder: string;
   launcherShowDetectedPaths: string;
   launcherNoDetectedPaths: string;
   launcherLatest: string;
+  pcUpdateNewBadgeTooltip: string;
+  pcUpdateBannerMessage: string;
+  pcUpdateDismissTooltip: string;
   mobileDevicePlaceholder: string;
   mobileAddDeviceItem: string;
   mcpServerConfig: string;
@@ -462,7 +468,12 @@ export interface I18nText {
   netherlinkOnlineUsb: string;
   netherlinkOnlineLan: string;
   netherlinkOnlineRemote: string;
+  netherlinkOnlineTranslator: string;
+  netherlinkOnlineEmulator: string;
   netherlinkOffline: string;
+  netherlinkTranslatorNotStarted: string;
+  netherlinkEmulatorNotStarted: string;
+  netherlinkConnectorNotStarted: string;
   netherlinkUnpaired: string;
   netherlinkPairingBadge: string;
   netherlinkInWorld: string;
@@ -474,7 +485,11 @@ export interface I18nText {
   netherlinkPairBtn: string;
   netherlinkPairAddDeviceBtn: string;
   netherlinkPairCancelAddBtn: string;
+  netherlinkAddTranslatorBtn: string;
+  netherlinkManageTranslatorBtn: string;
+  netherlinkCancelAddTranslatorBtn: string;
   netherlinkAddEmulatorBtn: string;
+  netherlinkManageEmulatorBtn: string;
   netherlinkCancelAddEmulatorBtn: string;
   netherlinkPairRemoveDeviceTooltip: string;
   netherlinkPairScanQrHint: string;
@@ -486,8 +501,10 @@ export interface I18nText {
   netherlinkRefresh15: string;
   netherlinkCodecAuto: string;
   netherlinkFpsAuto: string;
+  netherlinkResolutionAuto: string;
   netherlinkCodecTooltip: string;
   netherlinkFpsTooltip: string;
+  netherlinkResolutionTooltip: string;
   netherlinkRefreshNowBtn: string;
   netherlinkReloadPyBtn: string;
   netherlinkReloadWorldBtn: string;
@@ -570,6 +587,50 @@ export interface I18nText {
   builtinEmuPresetHigh: string;
   builtinEmuMcReadyBadge: string;
   builtinEmuMcMissingBadge: string;
+  apkTranslatorTitle: string;
+  apkTranslatorSubtitle: string;
+  apkTranslatorStateBinaryMissing: string;
+  apkTranslatorStateNoApk: string;
+  apkTranslatorStateReady: string;
+  apkTranslatorStateConnecting: string;
+  apkTranslatorStateOnline: string;
+  apkTranslatorStateInGame: string;
+  apkTranslatorAngleReadyBadge: string;
+  apkTranslatorAngleMissingBadge: string;
+  apkTranslatorAngleTooltip: string;
+  apkTranslatorWglReadyBadge: string;
+  apkTranslatorWglReadyTooltip: string;
+  apkTranslatorApkLabel: string;
+  apkTranslatorApkUnset: string;
+  apkTranslatorSelectApkBtn: string;
+  apkTranslatorChangeApkBtn: string;
+  apkTranslatorSelectApkPrimaryBtn: string;
+  apkTranslatorDirLabel: string;
+  apkTranslatorChangeDirBtn: string;
+  apkTranslatorChangeDirTooltip: string;
+  apkTranslatorJitLabel: string;
+  apkTranslatorJitLockedTooltip: string;
+  apkTranslatorJitDual: string;
+  apkTranslatorJitSingle: string;
+  apkTranslatorJitNemc: string;
+  apkTranslatorJitHelpAria: string;
+  apkTranslatorJitDualTag: string;
+  apkTranslatorJitDualMetrics: string;
+  apkTranslatorJitDualDesc: string;
+  apkTranslatorJitSingleTag: string;
+  apkTranslatorJitSingleMetrics: string;
+  apkTranslatorJitSingleDesc: string;
+  apkTranslatorJitNemcTag: string;
+  apkTranslatorJitNemcMetrics: string;
+  apkTranslatorJitNemcDesc: string;
+  apkTranslatorJitHelpFooter: string;
+  apkTranslatorEnableBtn: string;
+  apkTranslatorDisableBtn: string;
+  apkTranslatorInstallGameBtn: string;
+  apkTranslatorInstallGameTooltip: string;
+  apkTranslatorShowScreenDisabledTooltip: string;
+  apkTranslatorClearCacheBtn: string;
+  apkTranslatorClearCacheTooltip: string;
   perfLimiterTab: string;
   perfLimiterOpenBtn: string;
   perfLimiterOpenTooltip: string;
@@ -577,6 +638,7 @@ export interface I18nText {
   perfLimiterEmptyHint: string;
   perfLimiterKindPc: string;
   perfLimiterKindEmulator: string;
+  perfLimiterKindTranslator: string;
   perfLimiterLiveMetricsTitle: string;
   perfLimiterMemUsage: string;
   perfLimiterIoRead: string;
@@ -593,6 +655,7 @@ export interface I18nText {
   perfLimiterGpuHint: string;
   perfLimiterGpuInWorldWarning: string;
   perfLimiterGpuEmulatorNote: string;
+  perfLimiterGpuTranslatorNote: string;
   perfLimiterGpuMissingDll: string;
   perfLimiterMemLabel: string;
   perfLimiterMemHint: string;
@@ -785,10 +848,15 @@ export const i18n: Record<string, I18nText> = {
     launcherPath: 'Game Launcher Path',
     launcherAutoDetect: 'Auto Detect Game Path',
     launcherBrowseItem: 'Browse...',
+    launcherCheckUpdateItem: 'Check for Updates',
+    launcherCheckingUpdateItem: 'Checking for updates...',
     launcherPathPlaceholder: 'Auto detect (default)',
     launcherShowDetectedPaths: 'Show detected games',
     launcherNoDetectedPaths: 'No game installations detected',
     launcherLatest: 'Latest',
+    pcUpdateNewBadgeTooltip: 'PC version update detected, click to view details',
+    pcUpdateBannerMessage: 'PC version update detected: {latest}. Update via MCStudio.',
+    pcUpdateDismissTooltip: 'Dismiss',
     mobileDevicePlaceholder: 'Select Device',
     mobileAddDeviceItem: 'Add Device',
     mcpServerConfig: 'MCP Server',
@@ -1055,6 +1123,7 @@ export const i18n: Record<string, I18nText> = {
     runtimeLogsOpenViewport: 'Dock this instance into "Minecraft Game" Tab',
     runtimeLogsPopOutViewport: 'Pop out this game into a standalone window',
     runtimeLogsPopOutEmulatorViewport: 'Pop out into Android Emulator window',
+    runtimeLogsPopOutTranslatorViewport: 'Pop out into APK Translator window',
     runtimeLogsPopOutPhoneViewport: 'Pop out mobile screen into a standalone window',
     runtimeLogsCalibrateViewport: 'Calibrate game viewport alignment',
     runtimeLogsResizeHint: 'Drag to resize height (double-click to fill sidebar)',
@@ -1066,7 +1135,12 @@ export const i18n: Record<string, I18nText> = {
     netherlinkOnlineUsb: 'Online · USB',
     netherlinkOnlineLan: 'Online · LAN',
     netherlinkOnlineRemote: 'Online · Remote',
+    netherlinkOnlineTranslator: 'Online · Translator',
+    netherlinkOnlineEmulator: 'Online · Emulator',
     netherlinkOffline: 'Offline',
+    netherlinkTranslatorNotStarted: 'Translator not started',
+    netherlinkEmulatorNotStarted: 'Emulator not started',
+    netherlinkConnectorNotStarted: 'Connector not started',
     netherlinkUnpaired: 'Not Paired',
     netherlinkPairingBadge: 'Pairing',
     netherlinkInWorld: 'In World',
@@ -1081,17 +1155,23 @@ export const i18n: Record<string, I18nText> = {
     netherlinkPairRemoveDeviceTooltip: 'Remove this device and uninstall connector',
     netherlinkPairScanQrHint: 'Open connector MCDevBench on phone to scan QR',
     netherlinkApkBtn: 'Export Connector APK',
+    netherlinkAddTranslatorBtn: 'Add Translator',
+    netherlinkManageTranslatorBtn: 'Manage Translator',
+    netherlinkCancelAddTranslatorBtn: 'Collapse',
     netherlinkAddEmulatorBtn: 'Add Emulator',
+    netherlinkManageEmulatorBtn: 'Manage Emulator',
     netherlinkCancelAddEmulatorBtn: 'Collapse',
     netherlinkAutoRefreshLabel: 'Screen Refresh',
     netherlinkRefreshAuto: 'Auto Refresh',
     netherlinkRefresh05: '0.5s',
     netherlinkRefresh10: '1.0s',
     netherlinkRefresh15: '1.5s',
-    netherlinkCodecAuto: 'Auto Codec',
-    netherlinkFpsAuto: 'Auto FPS',
+    netherlinkCodecAuto: 'Auto',
+    netherlinkFpsAuto: 'Auto',
+    netherlinkResolutionAuto: 'Auto',
     netherlinkCodecTooltip: 'Video Codec Mode',
     netherlinkFpsTooltip: 'Stream Frame Rate',
+    netherlinkResolutionTooltip: 'Stream Resolution',
     netherlinkRefreshNowBtn: 'Refresh Cross-Platform Screen',
     netherlinkReloadPyBtn: 'Reload Python',
     netherlinkReloadWorldBtn: 'Reload World',
@@ -1111,8 +1191,8 @@ export const i18n: Record<string, I18nText> = {
     netherlinkConnectorUpdateTooltip: 'Older mobile connector detected — click to update via USB or export new MCDevBench APK',
     netherlinkRemotePcBtn: 'Join as Remote',
     netherlinkCancelRemotePcBtn: 'Collapse',
-    netherlinkCopyPairUriBtn: 'Copy Remote Pairing Link',
-    netherlinkCopyPairUriDone: 'Remote Pairing Link Copied',
+    netherlinkCopyPairUriBtn: 'Copy Local Pairing Link',
+    netherlinkCopyPairUriDone: 'Local pairing link copied to clipboard',
     netherlinkCopyPairUriTooltip: 'Auto-recognized by both Android PE connector (clipboard) and Remote Windows PC',
     netherlinkRemotePcPairHint: 'Auto-recognized when copied to mobile MCDevBench or Remote PC',
     netherlinkAddrKindLan: 'LAN',
@@ -1174,13 +1254,58 @@ export const i18n: Record<string, I18nText> = {
     builtinEmuPresetHigh: 'High-End (6C / 6GB)',
     builtinEmuMcReadyBadge: 'Game Installed',
     builtinEmuMcMissingBadge: 'Game Not Installed',
+    apkTranslatorTitle: 'Dynamic Translator',
+    apkTranslatorSubtitle: 'APK Translator · ARM64 - x64 Dynamic JIT · Run Without Emulator',
+    apkTranslatorStateBinaryMissing: 'Core Missing',
+    apkTranslatorStateNoApk: 'APK Not Set',
+    apkTranslatorStateReady: 'Ready · Disabled',
+    apkTranslatorStateConnecting: 'Connecting...',
+    apkTranslatorStateOnline: 'Online',
+    apkTranslatorStateInGame: 'In Game',
+    apkTranslatorAngleReadyBadge: 'ANGLE · D3D11',
+    apkTranslatorAngleMissingBadge: 'ANGLE Missing',
+    apkTranslatorAngleTooltip: 'OpenGL ES 3.0 → Direct3D 11 graphics translation backend ready',
+    apkTranslatorWglReadyBadge: 'WGL · GL3.3',
+    apkTranslatorWglReadyTooltip: 'NEMC-Dev-Runner native desktop WGL OpenGL 3.3+ graphics backend ready',
+    apkTranslatorApkLabel: 'Dev APK',
+    apkTranslatorApkUnset: 'Not selected',
+    apkTranslatorSelectApkBtn: 'Select APK',
+    apkTranslatorChangeApkBtn: 'Change APK',
+    apkTranslatorSelectApkPrimaryBtn: 'Select PE Developer APK (ARM64)',
+    apkTranslatorDirLabel: 'Data Dir',
+    apkTranslatorChangeDirBtn: 'Change Dir',
+    apkTranslatorChangeDirTooltip: 'Change sandbox runtime data & Dynarmic JIT cache directory',
+    apkTranslatorJitLabel: 'JIT Engine',
+    apkTranslatorJitLockedTooltip: 'Stop the running game before changing JIT engine mode',
+    apkTranslatorJitDual: 'Dual-Lane Parallel',
+    apkTranslatorJitSingle: 'Single-Lane Compatible',
+    apkTranslatorJitNemc: 'Virtual Memory Mapping',
+    apkTranslatorJitHelpAria: 'Compare JIT translation engine modes',
+    apkTranslatorJitDualTag: 'Balanced',
+    apkTranslatorJitDualMetrics: 'Boot Speed: Fast\nCompatibility: High\nGame FPS: High',
+    apkTranslatorJitDualDesc: 'Dual render & worker JIT lanes without large contiguous VM reservation. Reliable for daily debugging.',
+    apkTranslatorJitSingleTag: 'Safest',
+    apkTranslatorJitSingleMetrics: 'Boot Speed: Moderate\nCompatibility: Highest\nGame FPS: Lower',
+    apkTranslatorJitSingleDesc: 'Single-lane serialized execution eliminates thread races. Best for restricted setups or crash troubleshooting.',
+    apkTranslatorJitNemcTag: 'Best FPS',
+    apkTranslatorJitNemcMetrics: 'Boot Speed: Slower 1st / Fast cached\nCompatibility: Good\nGame FPS: Highest',
+    apkTranslatorJitNemcDesc: 'Direct host virtual memory mapping with multi-core parallel JIT. Ideal for large worlds and heavy mods.',
+    apkTranslatorJitHelpFooter: 'All three modes share the same sandbox and test worlds; switch anytime when the game is stopped.',
+    apkTranslatorEnableBtn: 'Start Translator',
+    apkTranslatorDisableBtn: 'Stop Translator',
+    apkTranslatorInstallGameBtn: 'Install Game',
+    apkTranslatorInstallGameTooltip: 'Select or replace local NetEase Minecraft ARM64 Developer APK (.apk)',
+    apkTranslatorShowScreenDisabledTooltip: 'Launch the game first to toggle standalone window or docked tab',
+    apkTranslatorClearCacheBtn: 'Clear Cache',
+    apkTranslatorClearCacheTooltip: 'Clear cached JIT blocks (useful after updating the APK file)',
     perfLimiterTab: 'Perf Limiter',
     perfLimiterOpenBtn: 'Performance Limiter (Low-End Device Simulation)',
     perfLimiterOpenTooltip: 'Throttle CPU cores, GPU compute, memory limit and disk IO to simulate low-end mobile devices',
-    perfLimiterProcessListTitle: 'Target Processes (PC Game & Android Emulator)',
-    perfLimiterEmptyHint: 'No running Minecraft.Windows.exe or Android Emulator processes detected.',
+    perfLimiterProcessListTitle: 'Target Processes (PC Game, APK Translator & Android Emulator)',
+    perfLimiterEmptyHint: 'No running Minecraft.Windows.exe, APK Translator, or Android Emulator processes detected.',
     perfLimiterKindPc: 'PC Game',
     perfLimiterKindEmulator: 'Android Emulator',
+    perfLimiterKindTranslator: 'APK Translator',
     perfLimiterLiveMetricsTitle: 'Real-Time Resource Usage',
     perfLimiterMemUsage: 'Private Memory',
     perfLimiterIoRead: 'Disk Read',
@@ -1197,6 +1322,7 @@ export const i18n: Record<string, I18nText> = {
     perfLimiterGpuHint: 'Simulates mobile GPU frame render cost via OpenGL SwapBuffers QPC spin-wait.',
     perfLimiterGpuInWorldWarning: 'Enable GPU throttling after entering a world to avoid startup integrity checks.',
     perfLimiterGpuEmulatorNote: 'For Android Emulator, combine CPU/Memory limits with the Low-End hardware preset.',
+    perfLimiterGpuTranslatorNote: 'For APK Dynamic Translator (ANGLE D3D11), use CPU affinity & memory hard cap to simulate low-end mobile devices.',
     perfLimiterGpuMissingDll: 'gpu_hook.dll not found in bin/native/windows/x64.',
     perfLimiterMemLabel: 'Memory Hard Cap',
     perfLimiterMemHint: 'Caps process committed memory via Win32 Job Object to simulate low-RAM devices.',
@@ -1387,10 +1513,15 @@ export const i18n: Record<string, I18nText> = {
     launcherPath: '游戏启动路径',
     launcherAutoDetect: '自动检测游戏路径',
     launcherBrowseItem: '浏览...',
+    launcherCheckUpdateItem: '检查更新',
+    launcherCheckingUpdateItem: '正在检查更新...',
     launcherPathPlaceholder: '自动检测（默认）',
     launcherShowDetectedPaths: '显示已检测到的游戏',
     launcherNoDetectedPaths: '未发现游戏安装',
     launcherLatest: '最新',
+    pcUpdateNewBadgeTooltip: '检测到 PC 版本更新，点击查看详情',
+    pcUpdateBannerMessage: '检测到 PC 版本更新：{latest}，可前往 MCStudio 更新。',
+    pcUpdateDismissTooltip: '关闭提示',
     mobileDevicePlaceholder: '选择设备',
     mobileAddDeviceItem: '添加设备',
     mcpServerConfig: 'MCP 服务器',
@@ -1657,6 +1788,7 @@ export const i18n: Record<string, I18nText> = {
     runtimeLogsOpenViewport: '将此实例嵌入到“Minecraft 游戏”标签页',
     runtimeLogsPopOutViewport: '弹出此游戏为独立窗口',
     runtimeLogsPopOutEmulatorViewport: '弹出为安卓模拟器窗口',
+    runtimeLogsPopOutTranslatorViewport: '弹出为 APK 转译器窗口',
     runtimeLogsPopOutPhoneViewport: '弹出此手机画面为独立窗口',
     runtimeLogsCalibrateViewport: '校准游戏画面与标签页边框对齐',
     runtimeLogsResizeHint: '上下拖动调整高度（双击恢复自动占满侧边栏）',
@@ -1668,7 +1800,12 @@ export const i18n: Record<string, I18nText> = {
     netherlinkOnlineUsb: '在线 · USB',
     netherlinkOnlineLan: '在线 · 局域网',
     netherlinkOnlineRemote: '在线 · 远程',
+    netherlinkOnlineTranslator: '在线 · 转译器',
+    netherlinkOnlineEmulator: '在线 · 模拟器',
     netherlinkOffline: '设备离线',
+    netherlinkTranslatorNotStarted: '转译器未启动',
+    netherlinkEmulatorNotStarted: '模拟器未启动',
+    netherlinkConnectorNotStarted: '连接器未启动',
     netherlinkUnpaired: '未配对',
     netherlinkPairingBadge: '等待配对',
     netherlinkInWorld: '世界中',
@@ -1680,7 +1817,11 @@ export const i18n: Record<string, I18nText> = {
     netherlinkPairBtn: '配对管理',
     netherlinkPairAddDeviceBtn: '添加设备',
     netherlinkPairCancelAddBtn: '收起',
+    netherlinkAddTranslatorBtn: '添加转译器',
+    netherlinkManageTranslatorBtn: '管理转译器',
+    netherlinkCancelAddTranslatorBtn: '收起',
     netherlinkAddEmulatorBtn: '添加模拟器',
+    netherlinkManageEmulatorBtn: '管理模拟器',
     netherlinkCancelAddEmulatorBtn: '收起',
     netherlinkPairRemoveDeviceTooltip: '删除此设备并自动卸载连接器',
     netherlinkPairScanQrHint: '手机打开连接器 MCDevBench 扫码连接',
@@ -1690,10 +1831,12 @@ export const i18n: Record<string, I18nText> = {
     netherlinkRefresh05: '0.5s',
     netherlinkRefresh10: '1.0s',
     netherlinkRefresh15: '1.5s',
-    netherlinkCodecAuto: '自动编码',
-    netherlinkFpsAuto: '自动帧率',
+    netherlinkCodecAuto: 'Auto',
+    netherlinkFpsAuto: 'Auto',
+    netherlinkResolutionAuto: 'Auto',
     netherlinkCodecTooltip: '视频编码模式',
     netherlinkFpsTooltip: '实时画面帧率',
+    netherlinkResolutionTooltip: '实时画面分辨率',
     netherlinkRefreshNowBtn: '刷新画面',
     netherlinkReloadPyBtn: '热更脚本',
     netherlinkReloadWorldBtn: '重进存档',
@@ -1707,14 +1850,14 @@ export const i18n: Record<string, I18nText> = {
     netherlinkRefreshQrTooltip: '点击刷新二维码与配对码',
     netherlinkPairCloseTooltip: '收起配对卡片',
     netherlinkEmulatorAddrHint: '电脑模拟器地址: 10.0.2.2:47120',
-    netherlinkNoDeviceHint: '尚未配对手机或模拟器',
+    netherlinkNoDeviceHint: '尚未配对手机、转译器或安卓模拟器',
     netherlinkMissingBinaryHint: '未找到内置 nlk.exe。',
     netherlinkConnectorUpdateBadge: '更新连接器',
     netherlinkConnectorUpdateTooltip: '检测到该设备仍在使用旧版连接器，点击通过 USB 一键更新或导出新版 MCDevBench 连接器 APK',
     netherlinkRemotePcBtn: '作为远程设备接入',
     netherlinkCancelRemotePcBtn: '收起',
-    netherlinkCopyPairUriBtn: '复制远程配对链接',
-    netherlinkCopyPairUriDone: '已复制远程配对链接',
+    netherlinkCopyPairUriBtn: '复制本机的配对链接',
+    netherlinkCopyPairUriDone: '已复制本机的配对链接到剪贴板',
     netherlinkCopyPairUriTooltip: '复制后发给手机打开连接器或远程 PC 展开“作为远程设备接入”均可自动识别连接',
     netherlinkRemotePcPairHint: '复制远程配对链接后，手机连接器与远程 PC 均可自动识别',
     netherlinkAddrKindLan: '局域网',
@@ -1776,13 +1919,58 @@ export const i18n: Record<string, I18nText> = {
     builtinEmuPresetHigh: '高配机 (6核 / 6GB)',
     builtinEmuMcReadyBadge: '已安装游戏',
     builtinEmuMcMissingBadge: '待安装游戏',
+    apkTranslatorTitle: '动态转译器',
+    apkTranslatorSubtitle: 'APK Translator · ARM64 - x64 动态转译 · 免模拟器直跑',
+    apkTranslatorStateBinaryMissing: '核心缺失',
+    apkTranslatorStateNoApk: '未选择 APK',
+    apkTranslatorStateReady: '已就绪 · 未启用',
+    apkTranslatorStateConnecting: '正在连接...',
+    apkTranslatorStateOnline: '已接入 · 在线',
+    apkTranslatorStateInGame: '游戏中',
+    apkTranslatorAngleReadyBadge: 'ANGLE · D3D11',
+    apkTranslatorAngleMissingBadge: '未检测到 ANGLE',
+    apkTranslatorAngleTooltip: 'OpenGL ES 3.0 → Direct3D 11 图形转译后端已就绪',
+    apkTranslatorWglReadyBadge: 'WGL · GL3.3',
+    apkTranslatorWglReadyTooltip: 'NEMC-Dev-Runner 原生桌面 WGL OpenGL 3.3+ 图形转译后端已就绪',
+    apkTranslatorApkLabel: '开发者 APK',
+    apkTranslatorApkUnset: '尚未选择',
+    apkTranslatorSelectApkBtn: '选择 APK',
+    apkTranslatorChangeApkBtn: '更换 APK',
+    apkTranslatorSelectApkPrimaryBtn: '选择 PE 开发者 APK (ARM64)',
+    apkTranslatorDirLabel: '数据目录',
+    apkTranslatorChangeDirBtn: '更改目录',
+    apkTranslatorChangeDirTooltip: '切换转译器沙盒运行数据与 Dynarmic JIT 缓存目录',
+    apkTranslatorJitLabel: '转译引擎',
+    apkTranslatorJitLockedTooltip: '请先停止运行中的游戏后再修改转译引擎模式',
+    apkTranslatorJitDual: '双路并行',
+    apkTranslatorJitSingle: '单路兼容',
+    apkTranslatorJitNemc: '虚拟内存映射',
+    apkTranslatorJitHelpAria: '查看三种转译引擎模式说明',
+    apkTranslatorJitDualTag: '均衡通用',
+    apkTranslatorJitDualMetrics: '启动速度：较快\n兼容性：高\n游戏帧率：较高',
+    apkTranslatorJitDualDesc: '渲染与后台双通道并发，不依赖大块连续虚拟内存，适合日常通用调试。',
+    apkTranslatorJitSingleTag: '排障兜底',
+    apkTranslatorJitSingleMetrics: '启动速度：中等\n兼容性：最高\n游戏帧率：较低',
+    apkTranslatorJitSingleDesc: '单通道顺序执行以规避多线程并发竞态，适合受限环境或排查底层崩溃。',
+    apkTranslatorJitNemcTag: '高帧率',
+    apkTranslatorJitNemcMetrics: '启动速度：首次较慢 / 缓存后极快\n兼容性：良好\n游戏帧率：最高',
+    apkTranslatorJitNemcDesc: '宿主连续虚拟内存直通与多核并行，适合大型存档与重度模组高帧率运行。',
+    apkTranslatorJitHelpFooter: '三种模式共用同一沙盒与测试存档，停止游戏后可随时切换。',
+    apkTranslatorEnableBtn: '启动转译器',
+    apkTranslatorDisableBtn: '停止转译器',
+    apkTranslatorInstallGameBtn: '安装游戏',
+    apkTranslatorInstallGameTooltip: '选择或更换本地网易《我的世界》ARM64 开发者测试包 (.apk)',
+    apkTranslatorShowScreenDisabledTooltip: '启动游戏后可切换独立窗口显示或嵌入标签页',
+    apkTranslatorClearCacheBtn: '清空缓存',
+    apkTranslatorClearCacheTooltip: '清理已缓存的 JIT 指令块（更换 APK 版本出现异常时使用）',
     perfLimiterTab: '性能限制',
     perfLimiterOpenBtn: '性能限制器（低配设备模拟）',
-    perfLimiterOpenTooltip: '实时限制游戏或模拟器的 CPU 核心、GPU 算力、内存上限与磁盘 IO，模拟低端手机与 iOS 低内存环境',
-    perfLimiterProcessListTitle: '目标运行进程（PC 游戏与安卓模拟器）',
-    perfLimiterEmptyHint: '暂未检测到运行中的 Minecraft.Windows.exe 或安卓模拟器进程。',
+    perfLimiterOpenTooltip: '实时限制游戏、APK 转译器或安卓模拟器的 CPU 核心、GPU 算力、内存上限与磁盘 IO，模拟低端手机与 iOS 低内存环境',
+    perfLimiterProcessListTitle: '目标运行进程（PC 游戏、APK 动态转译器与安卓模拟器）',
+    perfLimiterEmptyHint: '暂未检测到运行中的 Minecraft.Windows.exe、APK 动态转译器或安卓模拟器进程。',
     perfLimiterKindPc: 'PC 游戏',
     perfLimiterKindEmulator: '安卓模拟器',
+    perfLimiterKindTranslator: 'APK 动态转译器',
     perfLimiterLiveMetricsTitle: '实时硬件资源占用',
     perfLimiterMemUsage: '独占内存',
     perfLimiterIoRead: '磁盘读取',
@@ -1799,6 +1987,7 @@ export const i18n: Record<string, I18nText> = {
     perfLimiterGpuHint: '通过 OpenGL SwapBuffers 帧末 QPC 精确自旋模拟移动端低算力 GPU 着色器负载。',
     perfLimiterGpuInWorldWarning: '请确保 PC 游戏已正常进入世界后再开启 GPU 限制，避免触发启动完整性校验。',
     perfLimiterGpuEmulatorNote: '安卓模拟器进程建议通过 CPU/内存限制配合“低配机 (2核/3GB)”硬件档位进行低配模拟。',
+    perfLimiterGpuTranslatorNote: 'APK 动态转译器基于 ANGLE D3D11 渲染，建议通过 CPU 可用算力比例与物理内存上限模拟低配移动设备。',
     perfLimiterGpuMissingDll: '未找到 gpu_hook.dll，GPU 算力限制暂不可用。',
     perfLimiterMemLabel: '物理内存上限',
     perfLimiterMemHint: '通过 Win32 Job Object 限制进程提交内存上限，模拟 iOS / 低配安卓内存受限场景。',

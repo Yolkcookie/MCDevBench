@@ -8,11 +8,13 @@ import {
     getMcdevSetting,
     updateMcdevSetting,
 } from '../config';
+import { PC_DEVPACK_HIDE_NOTIFICATION_SETTING_KEY } from './pcDevpackUpdateChecker';
 
 let activeSettingsPanel: vscode.WebviewPanel | undefined;
 
 interface VisualSettingsSnapshot {
     readonly embedByDefault: boolean;
+    readonly hidePcUpdateNotification: boolean;
     readonly logFilterMode: 'exclude' | 'include';
     readonly logFilterIgnoreCase: boolean;
     readonly logFilterRules: readonly LogFilterRule[];
@@ -22,6 +24,7 @@ function collectVisualSettingsSnapshot(): VisualSettingsSnapshot {
     const global = getGlobalSettings();
     return {
         embedByDefault: getMcdevSetting<boolean>('viewport.embedByDefault', true),
+        hidePcUpdateNotification: getMcdevSetting<boolean>(PC_DEVPACK_HIDE_NOTIFICATION_SETTING_KEY, false),
         logFilterMode: global.logFilter.mode,
         logFilterIgnoreCase: global.logFilter.ignoreCase,
         logFilterRules: global.logFilter.rules,
@@ -156,6 +159,9 @@ async function applyFieldChange(key: string, value: unknown): Promise<void> {
     switch (key) {
         case 'embedByDefault':
             await updateMcdevSetting('viewport.embedByDefault', Boolean(value), true);
+            break;
+        case 'hidePcUpdateNotification':
+            await updateMcdevSetting(PC_DEVPACK_HIDE_NOTIFICATION_SETTING_KEY, Boolean(value), false);
             break;
         case 'logFilterMode':
             await updateMcdevSetting('logFilter.mode', value === 'include' ? 'include' : 'exclude', 'exclude');
@@ -395,6 +401,17 @@ function buildVisualSettingsHtml(initial: VisualSettingsSnapshot): string {
     </div>
 
     <div class="section">
+      <h2>更新通知</h2>
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="setting-title">不显示更新通知</div>
+          <div class="setting-desc">开启后不再检测 PC 开发包版本更新（默认在每次启动及每隔半小时检查一次新版本，不下载版本包）</div>
+        </div>
+        <div class="setting-ctrl"><input type="checkbox" id="chk_hidePcUpdateNotification" /></div>
+      </div>
+    </div>
+
+    <div class="section">
       <h2>日志过滤规则</h2>
       <div class="setting-row">
         <div class="setting-info">
@@ -523,6 +540,10 @@ function buildVisualSettingsHtml(initial: VisualSettingsSnapshot): string {
       const embedEl = document.getElementById('chk_embedByDefault');
       embedEl.checked = Boolean(state.embedByDefault);
       embedEl.onchange = () => sendField('embedByDefault', embedEl.checked);
+
+      const hidePcUpdateEl = document.getElementById('chk_hidePcUpdateNotification');
+      hidePcUpdateEl.checked = Boolean(state.hidePcUpdateNotification);
+      hidePcUpdateEl.onchange = () => sendField('hidePcUpdateNotification', hidePcUpdateEl.checked);
 
       const ignoreEl = document.getElementById('chk_logFilterIgnoreCase');
       ignoreEl.checked = Boolean(state.logFilterIgnoreCase);

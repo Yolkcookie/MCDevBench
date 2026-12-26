@@ -27,6 +27,8 @@ if(TARGET nl_host_core)
     target_link_libraries(mod_sync_tests PRIVATE NetherLink::host_core NetherLink::agent_core)
     netherlink_add_test(pc_agent_tests pc_agent_tests.cpp)
     target_link_libraries(pc_agent_tests PRIVATE NetherLink::host_core NetherLink::agent_core)
+    netherlink_add_test(apk_agent_tests apk_agent_tests.cpp)
+    target_link_libraries(apk_agent_tests PRIVATE NetherLink::host_core NetherLink::agent_core)
 endif()
 
 if(TARGET nl_cli)

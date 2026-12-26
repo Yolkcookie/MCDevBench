@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { I18nText } from '../../i18n';
 import { PerfDevicePresetId, PerfProcessInfo, PerfScanSnapshot } from '../../types';
 import { vscode } from '../../vscode';
-import { EmulatorMobileIcon } from '../PlatformIcons';
+import { EmulatorMobileIcon, TranslatorMobileIcon } from '../PlatformIcons';
 
 interface Props {
   isActive?: boolean;
@@ -193,7 +193,13 @@ export const PerfLimiterTool: React.FC<Props> = ({ isActive = true, t }) => {
             {snapshot.processes.map((proc) => {
               const isSelected = activeProc?.pid === proc.pid;
               const isEmu = proc.kind === 'android_emulator';
+              const isTranslator = proc.kind === 'apk_translator';
               const anyLimited = proc.cpuLimited || proc.gpuLimited || proc.memLimited || proc.ioLimited;
+              const kindLabel = isTranslator
+                ? t.perfLimiterKindTranslator
+                : isEmu
+                  ? t.perfLimiterKindEmulator
+                  : t.perfLimiterKindPc;
               return (
                 <button
                   key={proc.pid}
@@ -201,14 +207,16 @@ export const PerfLimiterTool: React.FC<Props> = ({ isActive = true, t }) => {
                   className={`perf-proc-item${isSelected ? ' is-selected' : ''}`}
                   onClick={() => setSelectedPid(proc.pid)}
                 >
-                  {isEmu ? (
+                  {isTranslator ? (
+                    <TranslatorMobileIcon className="perf-proc-icon" />
+                  ) : isEmu ? (
                     <EmulatorMobileIcon className="perf-proc-icon" />
                   ) : (
                     <span className="codicon codicon-device-desktop perf-proc-icon" />
                   )}
                   <div className="perf-proc-meta">
                     <div className="perf-proc-title-row">
-                      <strong>{isEmu ? t.perfLimiterKindEmulator : t.perfLimiterKindPc}</strong>
+                      <strong>{kindLabel}</strong>
                       <code>PID {proc.pid}</code>
                     </div>
                     <small title={proc.exePath || proc.name}>
@@ -408,9 +416,11 @@ export const PerfLimiterTool: React.FC<Props> = ({ isActive = true, t }) => {
                 <small className="perf-control-hint">
                   {!snapshot.gpuHookAvailable
                     ? t.perfLimiterGpuMissingDll
-                    : activeProc.kind === 'android_emulator'
-                      ? t.perfLimiterGpuEmulatorNote
-                      : `${t.perfLimiterGpuHint} ${t.perfLimiterGpuInWorldWarning}`}
+                    : activeProc.kind === 'apk_translator'
+                      ? t.perfLimiterGpuTranslatorNote
+                      : activeProc.kind === 'android_emulator'
+                        ? t.perfLimiterGpuEmulatorNote
+                        : `${t.perfLimiterGpuHint} ${t.perfLimiterGpuInWorldWarning}`}
                 </small>
               </div>
 

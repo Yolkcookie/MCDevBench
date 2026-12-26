@@ -16,6 +16,8 @@ import {
     upgradeAndMergeBuiltinLogFilterRules
 } from './logFilterRules';
 import {
+    GLOBAL_SETTINGS_ROOT_KEY,
+    LEGACY_GLOBAL_SETTINGS_ROOT_KEY,
     LEGACY_V024_FINGERPRINT_KEY,
     compareSemver,
     evaluateVersionFingerprint,
@@ -25,7 +27,7 @@ import {
     upgradeGlobalSettingsData
 } from './versionFingerprint';
 
-export const MCDEV_ROOT_SETTING_KEY = 'mcdev-tools';
+export const MCDEV_ROOT_SETTING_KEY = GLOBAL_SETTINGS_ROOT_KEY;
 const LOG_FILTER_PREFIX = 'logFilter';
 const DEBUG_KEYBINDINGS_PREFIX = 'debugKeybindings';
 
@@ -93,10 +95,10 @@ export function resolveUserGlobalSettingsPath(context: vscode.ExtensionContext):
 }
 
 /**
- * 启动激活或配置变更时校验 VS Code 用户全局 settings.json 中的版本指纹键结构：
- * - 自动识别并彻底删除旧版 v0.2.4 数据（version_fingerprint / mcdev-tools_old / 扁平旧键）；
- * - 本魔改版版本号更新时将旧指纹键内数据升级后写入新指纹键，再删除旧指纹键；
- * - 完整保留其他魔改版的独立指纹键数据。
+ * 启动激活或配置变更时校验 VS Code 用户全局 settings.json 中的 `"mcdev-bench"` 版本指纹键结构：
+ * - 对旧 `"mcdev-tools"` 先校验是否存在本分支合法 `mcfp2` 指纹，仅在存在合法 `mcfp2` 指纹时无损迁移至 `"mcdev-bench"`；
+ * - 无指纹的原生 MCDK 配置绝不误迁移或误删；带 `mcfp1` / `version_fingerprint` / `_old` 的魔改前身旧数据直接识别清理；
+ * - 本魔改版版本号更新时将旧指纹键内数据升级后写入新指纹键，再删除旧指纹键，并完整保留其他魔改版的独立指纹块。
  */
 export async function verifyAndReconcileGlobalSettingsFingerprint(
     context?: vscode.ExtensionContext
@@ -116,7 +118,7 @@ export async function verifyAndReconcileGlobalSettingsFingerprint(
         const result = await reconcileGlobalSettingsOnDisk(boundGlobalSettingsFilePath);
         if (result.action === 'cleaned_legacy') {
             void vscode.window.showInformationMessage(
-                '[MCDevBench] 已识别并清理旧版全局配置数据，现已启用全新版本指纹隔离格式。'
+                '[MCDevBench] 已识别并清理旧版魔改全局配置数据，现已启用 mcdev-bench 版本指纹隔离格式。'
             );
             return { changed: true, previousVersion: result.previousVersion, action: result.action };
         }
@@ -126,7 +128,7 @@ export async function verifyAndReconcileGlobalSettingsFingerprint(
             action: result.action,
         };
     } catch (err) {
-        console.warn('[MCDevTools] 校验全局 settings.json 版本指纹失败:', err);
+        console.warn('[MCDevBench] 校验全局 settings.json 版本指纹失败:', err);
         return { changed: false, action: 'none' };
     } finally {
         endSelfGlobalUpdate();
@@ -134,7 +136,7 @@ export async function verifyAndReconcileGlobalSettingsFingerprint(
 }
 
 /**
- * 从给定的 "mcdev-tools" 根对象中提取当前魔改版指纹键下的子配置字典。
+ * 从给定的 "mcdev-bench"（或待迁移的旧 "mcdev-tools"）根对象中提取当前魔改版合法 mcfp2 指纹键下的子配置字典。
  */
 function extractCurrentEditionMapFromRoot(rootCandidate: unknown): Record<string, unknown> | undefined {
     if (!isPlainObject(rootCandidate)) {
@@ -170,7 +172,7 @@ function extractCurrentEditionMapFromRoot(rootCandidate: unknown): Record<string
 }
 
 /**
- * 提取全局 "mcdev-tools" 对象中属于其他后来人魔改版的合法指纹块，确保写盘时绝不覆盖其他魔改版数据。
+ * 提取全局 "mcdev-bench" 对象中属于其他后来人魔改版的合法指纹块，确保写盘时绝不覆盖其他魔改版数据。
  */
 function collectForeignEditionBlocks(): Record<string, Record<string, unknown>> {
     const foreign: Record<string, Record<string, unknown>> = {};
@@ -208,7 +210,7 @@ function collectForeignEditionBlocks(): Record<string, Record<string, unknown>> 
 }
 
 /**
- * 将 VS Code 用户全局 "mcdev-tools" 中本魔改版的配置恢复为出厂默认空对象（完整保留其他魔改版的独立指纹块）。
+ * 将 VS Code 用户全局 "mcdev-bench" 中本魔改版的配置恢复为出厂默认空对象（完整保留其他魔改版的独立指纹块）。
  */
 export async function resetGlobalMcdevSettingsToDefault(): Promise<void> {
     const expectedFp = generateVersionFingerprint();
@@ -228,7 +230,7 @@ export async function resetGlobalMcdevSettingsToDefault(): Promise<void> {
 }
 
 /**
- * 读取收纳在用户全局 `"mcdev-tools": { "<当前魔改指纹>": { ... } }` 内的合法配置字典
+ * 读取收纳在用户全局 `"mcdev-bench": { "<当前魔改指纹>": { ... } }` 内的合法配置字典
  * （application 作用域，仅读取 globalValue，避免工作区配置遮蔽导致写盘失效）。
  */
 export function getValidatedMcdevSettingsMap(): Record<string, unknown> {
@@ -245,7 +247,7 @@ export function getValidatedMcdevSettingsMap(): Record<string, unknown> {
         return copy;
     }
 
-    // 2. 若刚刚在磁盘完成旧版清理或跨版本升级、VS Code 文件监视器尚未刷新内存缓存，优先从磁盘已对齐的 settings.json 读取
+    // 2. 若刚刚在磁盘完成迁移/跨版本升级而 VS Code 文件监视器尚未刷新内存缓存，优先从磁盘已对齐的 settings.json 读取
     if (boundGlobalSettingsFilePath && fs.existsSync(boundGlobalSettingsFilePath)) {
         try {
             const raw = jsonc.parse(fs.readFileSync(boundGlobalSettingsFilePath, 'utf8'), [], {
@@ -254,6 +256,11 @@ export function getValidatedMcdevSettingsMap(): Record<string, unknown> {
             const fromDisk = extractCurrentEditionMapFromRoot(raw?.[MCDEV_ROOT_SETTING_KEY]);
             if (fromDisk) {
                 return fromDisk;
+            }
+            // 启动瞬态只读兜底：仅当旧 "mcdev-tools" 中明确存在本分支合法 mcfp2 指纹时读取（无指纹原生数据或 mcfp1 均返回 undefined）
+            const fromLegacyMcfp2 = extractCurrentEditionMapFromRoot(raw?.[LEGACY_GLOBAL_SETTINGS_ROOT_KEY]);
+            if (fromLegacyMcfp2) {
+                return fromLegacyMcfp2;
             }
         } catch {
             // ignore
@@ -281,7 +288,7 @@ export function getMcdevSetting<T>(subKey: string, defaultValue: T): T {
 }
 
 /**
- * 更新 `"mcdev-tools"` 内当前魔改版指纹块下的指定子键（保留其他魔改版指纹块不变）。
+ * 更新 `"mcdev-bench"` 内当前魔改版指纹块下的指定子键（保留其他魔改版指纹块不变）。
  * 当 value 为 undefined 或与 defaultValue 相同时自动移除该子键，保持 settings.json 精简。
  */
 export async function updateMcdevSetting(
@@ -327,7 +334,7 @@ export function isDebugKeybindingField(field: unknown): field is keyof McdevGlob
 }
 
 /**
- * 读取保存在 VS Code 用户全局 "mcdev-tools" 当前魔改指纹块中的日志过滤与调试按键配置
+ * 读取保存在 VS Code 用户全局 "mcdev-bench" 当前魔改指纹块中的日志过滤与调试按键配置
  */
 export function getGlobalSettings(): McdevGlobalSettings {
     const map = getValidatedMcdevSettingsMap();
@@ -366,7 +373,7 @@ export async function setGlobalLogFilterEnabled(enabled: boolean): Promise<void>
 }
 
 /**
- * 将单个调试重载按键或全局生效开关自动持久化到全局 "mcdev-tools" 当前魔改指纹块
+ * 将单个调试重载按键或全局生效开关自动持久化到全局 "mcdev-bench" 当前魔改指纹块
  */
 export async function setGlobalDebugKeybinding(
     field: keyof McdevGlobalDebugKeybindings,
@@ -418,7 +425,7 @@ export async function migrateLegacyProjectDebugKeybindings(
 }
 
 /**
- * 自动升级全局 "mcdev-tools" 当前魔改指纹块内保存的内置日志过滤规则快照
+ * 自动升级全局 "mcdev-bench" 当前魔改指纹块内保存的内置日志过滤规则快照
  */
 export async function migrateLegacyGlobalLogFilterRules(): Promise<boolean> {
     const map = getValidatedMcdevSettingsMap();

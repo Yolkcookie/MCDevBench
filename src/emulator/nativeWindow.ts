@@ -13,6 +13,7 @@ export interface ManageEmulatorWindowsResult {
 }
 
 const manageEmuFnCache = new WeakMap<object, any>();
+const setLoadingStatusEmuFnCache = new WeakMap<object, any>();
 const shutdownEmuFnCache = new WeakMap<object, any>();
 
 export async function manageEmulatorWindowsNative(
@@ -60,6 +61,31 @@ export async function manageEmulatorWindowsNative(
         };
     } catch {
         return null;
+    }
+}
+
+export async function setEmulatorWindowLoadingStatus(
+    extensionPath: string,
+    statusText: string
+): Promise<void> {
+    if (process.platform !== 'win32' || process.arch !== 'x64') {
+        return;
+    }
+    const libPath = path.join(extensionPath, 'bin', 'native', 'windows', 'x64', 'mcdk-api.dll');
+    if (!fs.existsSync(libPath)) {
+        return;
+    }
+    try {
+        await dynamicLibraryManager.run(libPath, library => {
+            let fn = setLoadingStatusEmuFnCache.get(library);
+            if (!fn) {
+                fn = library.func('void mcdk_api_emu_set_loading_status(const char* status_utf8)');
+                setLoadingStatusEmuFnCache.set(library, fn);
+            }
+            return invokeKoffiAsync<void>(fn, statusText || '');
+        });
+    } catch {
+        // ignore if older DLL
     }
 }
 

@@ -19,6 +19,12 @@ import {
     upgradeAndMergeBuiltinLogFilterRules,
 } from './logFilterRules';
 
+/** VS Code 全局 settings.json 中 MCDevBench 统一根配置键 */
+export const GLOBAL_SETTINGS_ROOT_KEY = 'mcdev-bench';
+
+/** 旧版全局设置根键（迁移前须校验内部是否含有合法 mcfp2 指纹，以区分原生 MCDK 与魔改前身） */
+export const LEGACY_GLOBAL_SETTINGS_ROOT_KEY = 'mcdev-tools';
+
 /** 旧版 v0.2.4 遗留的扁平版本指纹字段名（仅用于识别并彻底删除旧版数据） */
 export const LEGACY_V024_FINGERPRINT_KEY = 'version_fingerprint';
 
@@ -28,8 +34,26 @@ export const LEGACY_V024_SCHEME_PREFIX = 'mcfp1';
 /** 旧版 v0.2.4 遗留的工作区备份文件名（识别后直接删除） */
 export const LEGACY_V024_PROJECT_BACKUP_FILE = '.mcdev_old.json';
 
-/** 旧版 v0.2.4 遗留的全局设置备份键名（识别后直接删除） */
+/** 旧版遗留的全局设置备份键名（识别后直接删除） */
 export const LEGACY_V024_GLOBAL_BACKUP_KEY = 'mcdev-tools_old';
+export const LEGACY_BENCH_GLOBAL_BACKUP_KEY = 'mcdev-bench_old';
+
+/** MCDB 前身魔改版特有的全局子键前缀（无指纹时用于识别并清理旧魔改残留，不触碰原生 MCDK 通用配置项） */
+const LEGACY_MODDED_PRIVATE_PREFIX_LIST = [
+    'logFilter.',
+    'debugKeybindings.',
+    'viewport.',
+    'androidEmulator.',
+    'apkTranslator.',
+    'netherlink.',
+] as const;
+
+function isLegacyModdedPrivateSubKey(subKey: string): boolean {
+    return (
+        subKey === LEGACY_V024_FINGERPRINT_KEY ||
+        LEGACY_MODDED_PRIVATE_PREFIX_LIST.some(prefix => subKey.startsWith(prefix))
+    );
+}
 
 /** 当前魔改版标识导出别名 */
 export const MODDED_EDITION_TAG = FORK_EDITION_ID;
@@ -154,7 +178,7 @@ export function getCurrentExtensionVersion(): string {
     } catch {
         // fallback below
     }
-    return '0.3.0';
+    return '1.0.0';
 }
 
 /**
@@ -631,7 +655,7 @@ export function upgradeProjectConfigData(
 }
 
 /**
- * 将全局 "mcdev-tools" 指纹块内的设置升级至目标版本的数据结构（升级内置日志过滤规则、规范化按键码等）。
+ * 将全局 "mcdev-bench" 指纹块内的设置升级至目标版本的数据结构（升级内置日志过滤规则、规范化按键码等）。
  */
 export function upgradeGlobalSettingsData(
     oldData: Record<string, unknown>,
@@ -1115,11 +1139,14 @@ export async function reconcileProjectMcdevJsonOnDisk(
 }
 
 /**
- * 在磁盘上校验、升级与清理 VS Code 用户全局 `settings.json` 中的 `"mcdev-tools"` 配置块：
- * 1. 全新格式为 `"mcdev-tools": { "<当前魔改版指纹>": { ...设置项 } }`；
- * 2. 自动识别并彻底删除旧版 v0.2.4 数据（顶层 `"mcdev-tools_old"`、`"mcdev-tools.*"` 散落扁平键、以及 `"mcdev-tools"` 内的 `"version_fingerprint"` / `mcfp1.*` / 旧扁平子键）；
- * 3. 完整保留 `"mcdev-tools"` 内其他魔改版（不同 `<editionSegment>`）的 `mcfp2.*` 配置块，防止跨魔改覆盖冲突；
- * 4. 当本魔改版版本号更新时：先将旧指纹键内的数据升级为新数据，写进新的指纹键值里，校验成功后再删除旧的指纹键。
+ * 在磁盘上校验、升级与清理 VS Code 用户全局 `settings.json` 中的 `"mcdev-bench"` 配置块（并按指纹判别处理旧 `"mcdev-tools"`）：
+ * 1. 全新格式统一为 `"mcdev-bench": { "<当前魔改版指纹>": { ...设置项 } }`（工作区 `.mcdev.json` 保持不变）；
+ * 2. 检查旧 `"mcdev-tools"` 时严格按指纹分流：
+ *    - 仅当存在本分支合法的 `mcfp2` 指纹块（`>= 0.3.0`）时，才先将其升级写入 `"mcdev-bench"` 新指纹键并校验落位，再从 `"mcdev-tools"` 删除该指纹键（若删后 `"mcdev-tools"` 为空对象则一并移除）；
+ *    - 若存在 `version_fingerprint` / `mcfp1.*` / `"mcdev-tools_old"` 或魔改前身私有子键（`<= v0.2.4` 魔改版 MCDK），识别为旧前身直接删除，绝不迁移；
+ *    - 若 `"mcdev-tools"` 或 `"mcdev-tools.*"` 没有任何指纹且属于原生 MCDK 配置项（如 `mcdkPath`、`pythonPath` 等），绝不迁移且原样保留，互不干扰；
+ * 3. 完整保留其他衍生魔改版（不同 `<editionSegment>`）的 `mcfp2.*` 配置块，防止跨魔改覆盖冲突；
+ * 4. 当本魔改版在 `"mcdev-bench"` 内版本号更新时：先将旧指纹键内的数据升级写入新指纹键并校验落位，再删除旧指纹键。
  */
 export async function reconcileGlobalSettingsOnDisk(
     settingsFilePath: string,
@@ -1144,7 +1171,7 @@ export async function reconcileGlobalSettingsOnDisk(
         const initialContent =
             JSON.stringify(
                 {
-                    'mcdev-tools': {
+                    [GLOBAL_SETTINGS_ROOT_KEY]: {
                         [expectedFp]: {},
                     },
                 },
@@ -1155,12 +1182,12 @@ export async function reconcileGlobalSettingsOnDisk(
         return { action: 'initialized', removedLegacyKeys: [] };
     }
 
-    const parseErrors: jsonc.ParseError[] = [];
-    const root: unknown = jsonc.parse(rawText, parseErrors, {
+    const parseErrorList: jsonc.ParseError[] = [];
+    const root: unknown = jsonc.parse(rawText, parseErrorList, {
         allowTrailingComma: true,
         disallowComments: false,
     });
-    if (parseErrors.length > 0 || !isPlainObject(root)) {
+    if (parseErrorList.length > 0 || !isPlainObject(root)) {
         // 用户全局 settings.json 存在其他插件手改导致的整体语法错误时不强行覆写，避免损伤其他扩展配置
         return { action: 'none', removedLegacyKeys: [] };
     }
@@ -1169,197 +1196,351 @@ export async function reconcileGlobalSettingsOnDisk(
         formattingOptions: { tabSize: 4, insertSpaces: true },
     };
 
-    // 识别顶层所有旧版 v0.2.4 遗留键（"mcdev-tools_old"、"mcdev-tools.*" 等）
-    const topLevelLegacyKeys = Object.keys(root).filter(
-        k =>
-            k === LEGACY_V024_GLOBAL_BACKUP_KEY ||
-            k.startsWith('mcdev-tools.') ||
-            (k.startsWith('mcdev-tools_') && k !== 'mcdev-tools')
-    );
+    // 识别顶层属于魔改前身遗留或误写的散落键（保留原生 MCDK 无指纹通用点分键如 mcdev-tools.mcdkPath）
+    const topLevelObsoleteKeyList = Object.keys(root).filter(k => {
+        if (k === LEGACY_V024_GLOBAL_BACKUP_KEY || k === LEGACY_BENCH_GLOBAL_BACKUP_KEY) {
+            return true;
+        }
+        if (k.startsWith(`${GLOBAL_SETTINGS_ROOT_KEY}.`) || (k.startsWith(`${GLOBAL_SETTINGS_ROOT_KEY}_`) && k !== GLOBAL_SETTINGS_ROOT_KEY)) {
+            return true;
+        }
+        if (k.startsWith(`${LEGACY_GLOBAL_SETTINGS_ROOT_KEY}_`) && k !== LEGACY_GLOBAL_SETTINGS_ROOT_KEY) {
+            return true;
+        }
+        if (k.startsWith(`${LEGACY_GLOBAL_SETTINGS_ROOT_KEY}.`)) {
+            const sub = k.slice(LEGACY_GLOBAL_SETTINGS_ROOT_KEY.length + 1);
+            return isLegacyModdedPrivateSubKey(sub) || isLegacyV024ArtifactKeyOrValue(sub) || isMcfp2KeyStructure(sub);
+        }
+        return false;
+    });
 
-    const hasMainObjectKey = Object.prototype.hasOwnProperty.call(root, 'mcdev-tools');
-    const rawMainVal = root['mcdev-tools'];
+    const hasBenchKey = Object.prototype.hasOwnProperty.call(root, GLOBAL_SETTINGS_ROOT_KEY);
+    const rawBenchVal = root[GLOBAL_SETTINGS_ROOT_KEY];
+    const hasLegacyToolsKey = Object.prototype.hasOwnProperty.call(root, LEGACY_GLOBAL_SETTINGS_ROOT_KEY);
+    const rawLegacyToolsVal = root[LEGACY_GLOBAL_SETTINGS_ROOT_KEY];
 
-    // 全新环境：没有任何 mcdev-tools 相关键 -> 初始化全新嵌套指纹结构
-    if (!hasMainObjectKey && topLevelLegacyKeys.length === 0) {
-        const edits = jsonc.modify(rawText, ['mcdev-tools'], { [expectedFp]: {} }, fmtOpts);
-        await writeFileAtomically(settingsFilePath, jsonc.applyEdits(rawText, edits));
+    // 全新环境：既无 mcdev-bench，也无待检查的 mcdev-tools 与旧备份键 -> 直接初始化 mcdev-bench
+    if (!hasBenchKey && !hasLegacyToolsKey && topLevelObsoleteKeyList.length === 0) {
+        const editList = jsonc.modify(rawText, [GLOBAL_SETTINGS_ROOT_KEY], { [expectedFp]: {} }, fmtOpts);
+        await writeFileAtomically(settingsFilePath, jsonc.applyEdits(rawText, editList));
         return { action: 'initialized', removedLegacyKeys: [] };
     }
 
     let workingText = rawText;
-    const removedLegacyKeys: string[] = [];
+    const removedLegacyKeyList: string[] = [];
     let firstAnomalyReason: string | undefined;
 
-    // 1. 删除顶层遗留的 "mcdev-tools_old" 与散落扁平键 "mcdev-tools.*"
-    for (const topKey of topLevelLegacyKeys) {
-        removedLegacyKeys.push(topKey);
-        firstAnomalyReason ??= topKey === LEGACY_V024_GLOBAL_BACKUP_KEY ? 'legacy_v024_backup' : 'legacy_flat_keys';
+    // 1. 分析旧 "mcdev-tools" 对象：必须先检查是否存在指纹再决定迁移或清理，保护无指纹原生 MCDK 配置
+    const upgradeCandidateList: {
+        sourceRoot: string;
+        key: string;
+        version: string;
+        data: Record<string, unknown>;
+    }[] = [];
+    const legacyToolsKeyDeleteList: string[] = [];
+    let migratedFromLegacyRoot = false;
+
+    if (isPlainObject(rawLegacyToolsVal)) {
+        const legacyEntryList = Object.entries(rawLegacyToolsVal);
+        const hasMcfp1Marker = legacyEntryList.some(
+            ([sk, sv]) =>
+                isLegacyV024ArtifactKeyOrValue(sk) ||
+                (sk === LEGACY_V024_FINGERPRINT_KEY && (typeof sv === 'string' || isLegacyV024ArtifactKeyOrValue(sv)))
+        );
+
+        for (const [subKey, subVal] of legacyEntryList) {
+            if (
+                isLegacyV024ArtifactKeyOrValue(subKey) ||
+                (subKey === LEGACY_V024_FINGERPRINT_KEY && (typeof subVal === 'string' || isLegacyV024ArtifactKeyOrValue(subVal)))
+            ) {
+                legacyToolsKeyDeleteList.push(subKey);
+                removedLegacyKeyList.push(`${LEGACY_GLOBAL_SETTINGS_ROOT_KEY}.${subKey}`);
+                firstAnomalyReason ??= 'legacy_v024';
+                continue;
+            }
+
+            const ev = evaluateVersionFingerprint(subKey, currentVersion, cryptoOpts);
+            if (ev.status === 'foreign_edition') {
+                if (!isPlainObject(subVal)) {
+                    legacyToolsKeyDeleteList.push(subKey);
+                    removedLegacyKeyList.push(`${LEGACY_GLOBAL_SETTINGS_ROOT_KEY}.${subKey}`);
+                    firstAnomalyReason ??= 'malformed_foreign_value';
+                }
+                // 其他衍生魔改版的合法指纹块保留不动
+                continue;
+            }
+
+            if ((ev.status === 'current' || ev.status === 'upgraded') && ev.decoded.version) {
+                if (isPlainObject(subVal)) {
+                    upgradeCandidateList.push({
+                        sourceRoot: LEGACY_GLOBAL_SETTINGS_ROOT_KEY,
+                        key: subKey,
+                        version: ev.decoded.version,
+                        data: subVal,
+                    });
+                } else {
+                    legacyToolsKeyDeleteList.push(subKey);
+                    removedLegacyKeyList.push(`${LEGACY_GLOBAL_SETTINGS_ROOT_KEY}.${subKey}`);
+                    firstAnomalyReason ??= 'legacy_mcfp2_value_not_object';
+                }
+                continue;
+            }
+
+            if (ev.status === 'legacy_v024' || isMcfp2KeyStructure(subKey)) {
+                legacyToolsKeyDeleteList.push(subKey);
+                removedLegacyKeyList.push(`${LEGACY_GLOBAL_SETTINGS_ROOT_KEY}.${subKey}`);
+                firstAnomalyReason ??= ev.status === 'legacy_v024' ? 'legacy_v024' : (ev.anomalyReason || 'invalid_mcfp2_key');
+                continue;
+            }
+
+            // 无指纹的普通子键：严禁迁移！若属于带 mcfp1 标记的 v0.2.4 块或魔改前身私有子键则清理，否则视为原生 MCDK 配置保留不删
+            if (hasMcfp1Marker || isLegacyModdedPrivateSubKey(subKey)) {
+                legacyToolsKeyDeleteList.push(subKey);
+                removedLegacyKeyList.push(`${LEGACY_GLOBAL_SETTINGS_ROOT_KEY}.${subKey}`);
+                firstAnomalyReason ??= hasMcfp1Marker ? 'legacy_v024' : 'legacy_modded_flat_subkey';
+            }
+        }
+    }
+
+    // 2. 分析新 "mcdev-bench" 对象
+    let hasValidCurrentKey = false;
+    let currentBenchIsEmpty = true;
+    const benchInnerDeleteList: string[] = [];
+
+    if (hasBenchKey && !isPlainObject(rawBenchVal)) {
+        removedLegacyKeyList.push(GLOBAL_SETTINGS_ROOT_KEY);
+        firstAnomalyReason ??= 'not_object';
+        workingText = jsonc.applyEdits(
+            workingText,
+            jsonc.modify(workingText, [GLOBAL_SETTINGS_ROOT_KEY], {}, fmtOpts)
+        );
+    } else if (isPlainObject(rawBenchVal)) {
+        for (const [subKey, subVal] of Object.entries(rawBenchVal)) {
+            if (
+                isLegacyV024ArtifactKeyOrValue(subKey) ||
+                (subKey === LEGACY_V024_FINGERPRINT_KEY && isLegacyV024ArtifactKeyOrValue(subVal))
+            ) {
+                benchInnerDeleteList.push(subKey);
+                removedLegacyKeyList.push(`${GLOBAL_SETTINGS_ROOT_KEY}.${subKey}`);
+                firstAnomalyReason ??= 'legacy_v024';
+                continue;
+            }
+
+            const ev = evaluateVersionFingerprint(subKey, currentVersion, cryptoOpts);
+            if (ev.status === 'foreign_edition') {
+                if (!isPlainObject(subVal)) {
+                    benchInnerDeleteList.push(subKey);
+                    removedLegacyKeyList.push(`${GLOBAL_SETTINGS_ROOT_KEY}.${subKey}`);
+                    firstAnomalyReason ??= 'malformed_foreign_value';
+                }
+                continue;
+            }
+
+            if (ev.status === 'current') {
+                if (isPlainObject(subVal)) {
+                    hasValidCurrentKey = true;
+                    const cleanKeys = Object.keys(subVal).filter(k => k !== LEGACY_V024_FINGERPRINT_KEY);
+                    currentBenchIsEmpty = cleanKeys.length === 0;
+                    if (Object.prototype.hasOwnProperty.call(subVal, LEGACY_V024_FINGERPRINT_KEY)) {
+                        workingText = jsonc.applyEdits(
+                            workingText,
+                            jsonc.modify(
+                                workingText,
+                                [GLOBAL_SETTINGS_ROOT_KEY, expectedFp, LEGACY_V024_FINGERPRINT_KEY],
+                                undefined,
+                                fmtOpts
+                            )
+                        );
+                    }
+                } else {
+                    benchInnerDeleteList.push(subKey);
+                    removedLegacyKeyList.push(`${GLOBAL_SETTINGS_ROOT_KEY}.${subKey}`);
+                    firstAnomalyReason ??= 'current_value_not_object';
+                }
+                continue;
+            }
+
+            if (ev.status === 'upgraded' && ev.decoded.version) {
+                if (isPlainObject(subVal)) {
+                    upgradeCandidateList.push({
+                        sourceRoot: GLOBAL_SETTINGS_ROOT_KEY,
+                        key: subKey,
+                        version: ev.decoded.version,
+                        data: subVal,
+                    });
+                } else {
+                    benchInnerDeleteList.push(subKey);
+                    removedLegacyKeyList.push(`${GLOBAL_SETTINGS_ROOT_KEY}.${subKey}`);
+                    firstAnomalyReason ??= 'upgraded_value_not_object';
+                }
+                continue;
+            }
+
+            benchInnerDeleteList.push(subKey);
+            removedLegacyKeyList.push(`${GLOBAL_SETTINGS_ROOT_KEY}.${subKey}`);
+            firstAnomalyReason ??= ev.status === 'legacy_v024' ? 'legacy_v024' : (ev.anomalyReason || 'unfingerprinted_subkey');
+        }
+    }
+
+    let didUpgrade = false;
+    let upgradedFromVersion: string | undefined;
+
+    // 3. 原子迁移 / 跨版本升级：1) 升级合法 mcfp2 数据 -> 2) 先写入 mcdev-bench 新指纹键并校验落位 -> 3) 再删旧键
+    if (upgradeCandidateList.length > 0) {
+        // 版本号高者优先；同版本号时优先采用新根键 mcdev-bench 内数据，若新根键不存在则采用旧 mcdev-tools 内的合法 mcfp2 块
+        upgradeCandidateList.sort((a, b) => {
+            const verCmp = compareSemver(b.version, a.version) ?? 0;
+            if (verCmp !== 0) {
+                return verCmp;
+            }
+            if (a.sourceRoot !== b.sourceRoot) {
+                return a.sourceRoot === GLOBAL_SETTINGS_ROOT_KEY ? -1 : 1;
+            }
+            return 0;
+        });
+        const bestCand = upgradeCandidateList[0];
+        upgradedFromVersion = bestCand.version;
+        const upgradedSettings = upgradeGlobalSettingsData(bestCand.data, bestCand.version, currentVersion);
+
+        const shouldWriteTarget =
+            !hasValidCurrentKey ||
+            (currentBenchIsEmpty && Object.keys(upgradedSettings).length > 0);
+
+        if (shouldWriteTarget) {
+            if (!isPlainObject(rawBenchVal)) {
+                workingText = jsonc.applyEdits(
+                    workingText,
+                    jsonc.modify(
+                        workingText,
+                        [GLOBAL_SETTINGS_ROOT_KEY],
+                        { [expectedFp]: upgradedSettings },
+                        fmtOpts
+                    )
+                );
+            } else {
+                workingText = jsonc.applyEdits(
+                    workingText,
+                    jsonc.modify(
+                        workingText,
+                        [GLOBAL_SETTINGS_ROOT_KEY, expectedFp],
+                        upgradedSettings,
+                        fmtOpts
+                    )
+                );
+            }
+            // 强制校验新指纹键值已在 mcdev-bench 下落位成功，否则中止删除旧键
+            const verifyRoot = jsonc.parse(workingText, [], { allowTrailingComma: true }) as Record<string, unknown>;
+            const verifyBench = isPlainObject(verifyRoot?.[GLOBAL_SETTINGS_ROOT_KEY])
+                ? (verifyRoot[GLOBAL_SETTINGS_ROOT_KEY] as Record<string, unknown>)
+                : undefined;
+            if (!isPlainObject(verifyBench?.[expectedFp])) {
+                throw new Error('升级全局 settings.json mcdev-bench 新版本指纹键校验失败，已中止删除旧指纹键以保护配置数据');
+            }
+            hasValidCurrentKey = true;
+            didUpgrade = true;
+            if (bestCand.sourceRoot === LEGACY_GLOBAL_SETTINGS_ROOT_KEY) {
+                migratedFromLegacyRoot = true;
+            }
+        } else {
+            didUpgrade = true;
+        }
+
+        // 新指纹键确认就位后，才把已迁移的旧指纹键列入删除清单
+        for (const cand of upgradeCandidateList) {
+            if (cand.sourceRoot === LEGACY_GLOBAL_SETTINGS_ROOT_KEY) {
+                legacyToolsKeyDeleteList.push(cand.key);
+                migratedFromLegacyRoot = true;
+            } else {
+                benchInnerDeleteList.push(cand.key);
+            }
+        }
+    }
+
+    // 4. 若尚无有效 mcdev-bench 当前版本指纹键（如无指纹原生环境或清理 mcfp1 后），初始化干净的 { "<expectedFp>": {} }
+    if (!hasValidCurrentKey) {
+        if (!isPlainObject(rawBenchVal)) {
+            workingText = jsonc.applyEdits(
+                workingText,
+                jsonc.modify(workingText, [GLOBAL_SETTINGS_ROOT_KEY], { [expectedFp]: {} }, fmtOpts)
+            );
+        } else {
+            workingText = jsonc.applyEdits(
+                workingText,
+                jsonc.modify(workingText, [GLOBAL_SETTINGS_ROOT_KEY, expectedFp], {}, fmtOpts)
+            );
+        }
+        hasValidCurrentKey = true;
+    }
+
+    // 5. 删除顶层遗留备份键与魔改前身散落点分键
+    for (const topKey of topLevelObsoleteKeyList) {
+        removedLegacyKeyList.push(topKey);
+        firstAnomalyReason ??=
+            topKey === LEGACY_V024_GLOBAL_BACKUP_KEY || topKey === LEGACY_BENCH_GLOBAL_BACKUP_KEY
+                ? 'legacy_v024_backup'
+                : 'legacy_flat_keys';
         workingText = jsonc.applyEdits(
             workingText,
             jsonc.modify(workingText, [topKey], undefined, fmtOpts)
         );
     }
 
-    // 2. 若 "mcdev-tools" 不存在或不是对象 -> 直接覆盖为全新格式 { "<expectedFp>": {} }
-    if (!isPlainObject(rawMainVal)) {
-        if (hasMainObjectKey) {
-            removedLegacyKeys.push('mcdev-tools');
-            firstAnomalyReason ??= 'not_object';
-        }
-        workingText = jsonc.applyEdits(
-            workingText,
-            jsonc.modify(workingText, ['mcdev-tools'], { [expectedFp]: {} }, fmtOpts)
-        );
-        await writeFileAtomically(settingsFilePath, workingText);
-        return {
-            action: removedLegacyKeys.length > 0 ? 'cleaned_legacy' : 'initialized',
-            removedLegacyKeys,
-            anomalyReason: firstAnomalyReason,
-        };
-    }
-
-    // 3. 扫描 "mcdev-tools" 内部子键：区分当前指纹键、待升级旧指纹键、其他魔改版指纹键、以及旧版 v0.2.4 扁平数据
-    let hasValidCurrentKey = false;
-    const upgradeCandidates: { key: string; version: string; data: Record<string, unknown> }[] = [];
-    const innerKeysToDelete: string[] = [];
-
-    for (const [subKey, subVal] of Object.entries(rawMainVal)) {
-        if (
-            isLegacyV024ArtifactKeyOrValue(subKey) ||
-            (subKey === LEGACY_V024_FINGERPRINT_KEY && isLegacyV024ArtifactKeyOrValue(subVal))
-        ) {
-            innerKeysToDelete.push(subKey);
-            removedLegacyKeys.push(`mcdev-tools.${subKey}`);
-            firstAnomalyReason ??= 'legacy_v024';
-            continue;
-        }
-
-        const ev = evaluateVersionFingerprint(subKey, currentVersion, cryptoOpts);
-        if (ev.status === 'foreign_edition') {
-            if (!isPlainObject(subVal)) {
-                innerKeysToDelete.push(subKey);
-                removedLegacyKeys.push(`mcdev-tools.${subKey}`);
-                firstAnomalyReason ??= 'malformed_foreign_value';
-            }
-            // 合法的其他魔改版指纹子对象原样保留
-            continue;
-        }
-
-        if (ev.status === 'current') {
-            if (isPlainObject(subVal)) {
-                hasValidCurrentKey = true;
-                if (Object.prototype.hasOwnProperty.call(subVal, LEGACY_V024_FINGERPRINT_KEY)) {
-                    workingText = jsonc.applyEdits(
-                        workingText,
-                        jsonc.modify(
-                            workingText,
-                            ['mcdev-tools', expectedFp, LEGACY_V024_FINGERPRINT_KEY],
-                            undefined,
-                            fmtOpts
-                        )
-                    );
-                }
-            } else {
-                innerKeysToDelete.push(subKey);
-                removedLegacyKeys.push(`mcdev-tools.${subKey}`);
-                firstAnomalyReason ??= 'current_value_not_object';
-            }
-            continue;
-        }
-
-        if (ev.status === 'upgraded' && ev.decoded.version) {
-            if (isPlainObject(subVal)) {
-                upgradeCandidates.push({
-                    key: subKey,
-                    version: ev.decoded.version,
-                    data: subVal,
-                });
-            } else {
-                innerKeysToDelete.push(subKey);
-                removedLegacyKeys.push(`mcdev-tools.${subKey}`);
-                firstAnomalyReason ??= 'upgraded_value_not_object';
-            }
-            continue;
-        }
-
-        // 旧版 v0.2.4 顶层直接存放的扁平子键（如 "logFilter.enabled"）或损坏伪造指纹键 -> 全部识别并删除
-        innerKeysToDelete.push(subKey);
-        removedLegacyKeys.push(`mcdev-tools.${subKey}`);
-        firstAnomalyReason ??= ev.status === 'legacy_v024' ? 'legacy_v024' : (ev.anomalyReason || 'legacy_v024_flat_subkey');
-    }
-
-    let didUpgrade = false;
-    let upgradedFromVersion: string | undefined;
-
-    // 4. 版本号更新迁移：1) 升级旧数据 -> 2) 写进新的指纹键值里 -> 3) 校验新键就位后才删除旧指纹键
-    if (upgradeCandidates.length > 0) {
-        upgradeCandidates.sort((a, b) => compareSemver(b.version, a.version) ?? 0);
-        const newestOld = upgradeCandidates[0];
-        upgradedFromVersion = newestOld.version;
-        const upgradedSettings = upgradeGlobalSettingsData(newestOld.data, newestOld.version, currentVersion);
-
-        if (!hasValidCurrentKey) {
-            // 步骤 A：先写入新指纹键值
-            workingText = jsonc.applyEdits(
-                workingText,
-                jsonc.modify(workingText, ['mcdev-tools', expectedFp], upgradedSettings, fmtOpts)
-            );
-            // 步骤 B：校验新指纹键值已在 JSON 树中落位
-            const verifyRoot = jsonc.parse(workingText, [], { allowTrailingComma: true }) as Record<string, unknown>;
-            const verifyMcdev = isPlainObject(verifyRoot?.['mcdev-tools'])
-                ? (verifyRoot['mcdev-tools'] as Record<string, unknown>)
-                : undefined;
-            if (!isPlainObject(verifyMcdev?.[expectedFp])) {
-                throw new Error('升级全局 settings.json 新版本指纹键校验失败，已中止删除旧指纹键以保护配置数据');
-            }
-            hasValidCurrentKey = true;
-            didUpgrade = true;
-        } else {
-            didUpgrade = true;
-        }
-
-        // 步骤 C：新指纹键确认就位后，才将旧指纹键列入删除清单
-        for (const cand of upgradeCandidates) {
-            innerKeysToDelete.push(cand.key);
-        }
-    }
-
-    // 5. 删除所有旧指纹键与旧版 v0.2.4 数据
-    for (const delKey of innerKeysToDelete) {
+    // 6. 删除 mcdev-bench 内部的旧版本指纹键与异常子键
+    for (const delKey of benchInnerDeleteList) {
         if (delKey === expectedFp && hasValidCurrentKey) {
             continue;
         }
         workingText = jsonc.applyEdits(
             workingText,
-            jsonc.modify(workingText, ['mcdev-tools', delKey], undefined, fmtOpts)
+            jsonc.modify(workingText, [GLOBAL_SETTINGS_ROOT_KEY, delKey], undefined, fmtOpts)
         );
     }
 
-    // 6. 若清理完旧版 v0.2.4 数据后尚无当前版本的指纹键，补齐全新空指纹键 { "<expectedFp>": {} }
-    if (!hasValidCurrentKey) {
-        workingText = jsonc.applyEdits(
-            workingText,
-            jsonc.modify(workingText, ['mcdev-tools', expectedFp], {}, fmtOpts)
-        );
+    // 7. 删除旧 mcdev-tools 内部已迁移的本分支 mcfp2 指纹键与魔改前身旧键；若删后 mcdev-tools 为空对象则将整个 mcdev-tools 根键移除
+    if (isPlainObject(rawLegacyToolsVal)) {
+        for (const delLegacyKey of legacyToolsKeyDeleteList) {
+            workingText = jsonc.applyEdits(
+                workingText,
+                jsonc.modify(workingText, [LEGACY_GLOBAL_SETTINGS_ROOT_KEY, delLegacyKey], undefined, fmtOpts)
+            );
+        }
+        const afterLegacyCheck = jsonc.parse(workingText, [], { allowTrailingComma: true }) as Record<string, unknown>;
+        const remainLegacyObj = afterLegacyCheck?.[LEGACY_GLOBAL_SETTINGS_ROOT_KEY];
+        if (isPlainObject(remainLegacyObj) && Object.keys(remainLegacyObj).length === 0) {
+            // 若旧 mcdev-tools 原本就是空壳 {}（并非因迁移/清理变空），移除空壳但不记为旧魔改异常清理
+            if (Object.keys(rawLegacyToolsVal).length === 0 && !migratedFromLegacyRoot) {
+                workingText = jsonc.applyEdits(
+                    workingText,
+                    jsonc.modify(workingText, [LEGACY_GLOBAL_SETTINGS_ROOT_KEY], undefined, fmtOpts)
+                );
+            } else {
+                workingText = jsonc.applyEdits(
+                    workingText,
+                    jsonc.modify(workingText, [LEGACY_GLOBAL_SETTINGS_ROOT_KEY], undefined, fmtOpts)
+                );
+            }
+        }
     }
 
     if (workingText !== rawText) {
+        if (!workingText.endsWith('\n')) {
+            workingText += '\n';
+        }
         await writeFileAtomically(settingsFilePath, workingText);
     }
 
-    if (didUpgrade) {
+    if (didUpgrade || migratedFromLegacyRoot) {
         return {
             action: 'upgraded',
-            removedLegacyKeys,
+            removedLegacyKeys: removedLegacyKeyList,
             previousVersion: upgradedFromVersion,
         };
     }
 
-    if (removedLegacyKeys.length > 0) {
+    if (removedLegacyKeyList.length > 0) {
         return {
             action: 'cleaned_legacy',
-            removedLegacyKeys,
+            removedLegacyKeys: removedLegacyKeyList,
             anomalyReason: firstAnomalyReason,
         };
     }

@@ -913,6 +913,9 @@ namespace {
                 || _wcsicmp(exeName, L"qemu-system-aarch64.exe") == 0) {
                 return "android_emulator";
             }
+            if (_wcsicmp(exeName, L"nl_apk_host.exe") == 0) {
+                return "apk_translator";
+            }
             return nullptr;
         }
 

@@ -313,7 +313,10 @@ public final class SettingsActivity extends NlActivity {
                     Appearance.resetDefaults(this);
                     new Thread(() -> {
                         try {
-                            BootReceiver.setEnabled(getApplicationContext(), false);
+                            BootReceiver.setEnabled(
+                                    getApplicationContext(),
+                                    dev.netherlink.app.scan.PcFinder.isEmulator()
+                            );
                         } catch (Throwable ignored) {
                             // ignore
                         }
