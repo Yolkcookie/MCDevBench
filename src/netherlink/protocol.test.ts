@@ -167,14 +167,16 @@ describe('NetherLink protocol helpers', () => {
         assert.equal(NETHERLINK_ANDROID_PACKAGE, 'dev.mcdevbench.app');
         assert.equal(NETHERLINK_DEFAULT_PORT, 47120);
         assert.equal(NETHERLINK_PAIR_URI_PREFIX, 'mcdevbench://pair?v=1');
-        assert.equal(BUNDLED_NETHERLINK_APK_NAME, 'MCDevBench-1.0.0.apk');
-        assert.equal(BUNDLED_NETHERLINK_VERSION_CODE, 23);
-        assert.equal(BUNDLED_NETHERLINK_MIN_AGENT_VERSION, '1.0.0');
+        assert.equal(BUNDLED_NETHERLINK_APK_NAME, 'MCDevBench-1.1.0.apk');
+        assert.equal(BUNDLED_NETHERLINK_VERSION_CODE, 25);
+        assert.equal(BUNDLED_NETHERLINK_MIN_AGENT_VERSION, '1.1.0');
         assert.equal(isConnectorAgentOutdated('0.2.4'), true);
         assert.equal(isConnectorAgentOutdated('v0.1.2'), true);
         assert.equal(isConnectorAgentOutdated('0.3.0'), true);
-        assert.equal(isConnectorAgentOutdated('1.0.0'), false);
-        assert.equal(isConnectorAgentOutdated('1.0.1'), false);
+        assert.equal(isConnectorAgentOutdated('1.0.0'), true);
+        assert.equal(isConnectorAgentOutdated('1.0.1'), true);
+        assert.equal(isConnectorAgentOutdated('1.1.0'), false);
+        assert.equal(isConnectorAgentOutdated('1.1.1'), false);
         assert.equal(isConnectorAgentOutdated(''), false);
     });
 
@@ -396,5 +398,100 @@ describe('NetherLink protocol helpers', () => {
         assert.equal(decryptPairingUri(r1), 'mcdevbench://pair?v=1&ep=nl%2Btcp://192.168.1.5:47120&ot=xyz');
         assert.equal(decryptPairingUri(r2), 'mcdevbench://pair?v=1&ep=nl%2Btcp://192.168.1.5:47120&ot=xyz');
         assert.equal(decryptPairingUri(`${r1.slice(0, -1)}${r1.endsWith('A') ? 'B' : 'A'}`), null);
+    });
+
+    it('distinguishes system logs from engine/error logs in convertNlkLogRecord including single-letter levels', () => {
+        const { convertNlkLogRecord } = require('./protocol');
+        assert.equal(
+            convertNlkLogRecord({ seq: 1, level: 'E', text: '*** setCachedDeviceId(222226d3-ad8e-412a-90cd-ab8b5d203602)' }, 1).level,
+            'system'
+        );
+        assert.equal(
+            convertNlkLogRecord({ seq: 2, level: 'I', text: '[NEMC-Dev-Runner] World ready (netherlink_test)' }, 2).level,
+            'system'
+        );
+        assert.equal(
+            convertNlkLogRecord({ seq: 3, level: 'I', text: '[ApkTranslator] Game session stopped' }, 3).level,
+            'system'
+        );
+        assert.equal(
+            convertNlkLogRecord({ seq: 4, level: 'E', text: '[ApkTranslator] Fatal: crash' }, 4).level,
+            'error'
+        );
+        assert.equal(
+            convertNlkLogRecord({ seq: 5, level: 'W', text: '  File "netease_scripts_abc/Client.py", line 12, in OnTick' }, 5).level,
+            'warn'
+        );
+    });
+
+    it('evaluates emulator infinite world warning conditions across missing, wrapped, and flat .mcdev.json configs', () => {
+        const {
+            resolveProjectEffectiveWorldType,
+            shouldPromptEmulatorInfiniteWorldWarning,
+        } = require('./protocol');
+        const { wrapConfigWithFingerprintKey } = require('../config/versionFingerprint');
+
+        // 无 .mcdev.json 或空对象时默认 world_type = 2（超平坦世界）
+        assert.equal(resolveProjectEffectiveWorldType(undefined), 2);
+        assert.equal(resolveProjectEffectiveWorldType(''), 2);
+        assert.equal(resolveProjectEffectiveWorldType('{}'), 2);
+
+        // mcfp2 指纹键包裹的超平坦世界（world_type = 2）、无限世界（world_type = 1）与旧世界（world_type = 0）
+        const wrappedFlat = JSON.stringify(wrapConfigWithFingerprintKey({ world_type: 2 }));
+        const wrappedInfinite = JSON.stringify(wrapConfigWithFingerprintKey({ world_type: 1 }));
+        const wrappedOld = JSON.stringify(wrapConfigWithFingerprintKey({ world_type: 0 }));
+        assert.equal(resolveProjectEffectiveWorldType(wrappedFlat), 2);
+        assert.equal(resolveProjectEffectiveWorldType(wrappedInfinite), 1);
+        assert.equal(resolveProjectEffectiveWorldType(wrappedOld), 0);
+
+        // 默认超平坦（无配置）不弹窗；仅当 platform === 'emulator' 且显式配置为无限世界且未点过“不再提示”时弹窗
+        assert.equal(
+            shouldPromptEmulatorInfiniteWorldWarning({
+                platform: 'emulator',
+                hideWarning: false,
+                rawMcdevJsonText: undefined,
+            }),
+            false
+        );
+        assert.equal(
+            shouldPromptEmulatorInfiniteWorldWarning({
+                platform: 'emulator',
+                hideWarning: false,
+                rawMcdevJsonText: wrappedInfinite,
+            }),
+            true
+        );
+        assert.equal(
+            shouldPromptEmulatorInfiniteWorldWarning({
+                platform: 'emulator',
+                hideWarning: false,
+                rawMcdevJsonText: wrappedFlat,
+            }),
+            false
+        );
+        assert.equal(
+            shouldPromptEmulatorInfiniteWorldWarning({
+                platform: 'emulator',
+                hideWarning: true,
+                rawMcdevJsonText: wrappedInfinite,
+            }),
+            false
+        );
+        assert.equal(
+            shouldPromptEmulatorInfiniteWorldWarning({
+                platform: 'apk_translator',
+                hideWarning: false,
+                rawMcdevJsonText: undefined,
+            }),
+            false
+        );
+        assert.equal(
+            shouldPromptEmulatorInfiniteWorldWarning({
+                platform: 'phone',
+                hideWarning: false,
+                rawMcdevJsonText: undefined,
+            }),
+            false
+        );
     });
 });

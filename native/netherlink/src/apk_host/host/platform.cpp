@@ -380,17 +380,8 @@ namespace apk {
                     || n == "hasReadMediaImagesPermission" || n == "getIsRunningInBrowserStack" || n == "isTTSEnabled"
                     || n == "supportsTTSLanguage"))
                 return 0;
-            if (slot == 62 && n == "postPyErrorDump") {
-                if (logSink) {
-                    auto args  = arguments(va, 2);
-                    auto title = args[0] && strings.contains(args[0]) ? strings.at(args[0]) : string{};
-                    auto dump  = args[1] && strings.contains(args[1]) ? strings.at(args[1]) : string{};
-                    emitLog("E", dump.empty() ? title : (title + "\n" + dump));
-                }
-                return 0;
-            }
             if (slot == 62
-                && (n == "setCachedDeviceId" || n == "initEnvSDK" || n == "setVolume"
+                && (n == "postPyErrorDump" || n == "setCachedDeviceId" || n == "initEnvSDK" || n == "setVolume"
                     || n == "setKeepScreenOnFlag"))
                 return 0;
             if (slot == 62 && n == "tick" && sig == "()V") return tick();

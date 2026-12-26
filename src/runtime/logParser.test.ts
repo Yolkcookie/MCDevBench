@@ -28,12 +28,30 @@ test('parseRawLogLine classifies all MCDK/HotReload/IPCSystem/engine startup lin
         '[Python] [Script] netease_scripts_db1c1006.modMain',
         '[MCDK] [Game] 已结束进程',
         '[Plugin] CustomPlugin 已加载',
+        '[ApkTranslator] World ready (netherlink_test)',
+        '[ApkTranslator] Game session stopped',
+        '[NEMC-Dev-Runner] World ready (netherlink_test)',
+        '*** setCachedDeviceId(222226d3-ad8e-412a-90cd-ab8b5d203602)',
+        '[MCPE] *** setCachedDeviceId(5aae15ca-f825-400a-a081-d34a50c8da7a)',
+        '[GameActivity] GameActivity_register',
+        '[GameActivity] SDK version: 0',
+        "[Minecraft] android_main starting. internalDataPath is '/data/files', externalDataPath is '/sdcard/obb'",
+        '[Minecraft] Entering JNI_OnLoad 0x1',
+        '[Minecraft] JNI_OnLoad completed',
+        '[Engine] Python runtime is ready',
     ];
 
     for (const sample of systemSamples) {
         const parsed = parseRawLogLine(sample, 'stdout', 1, '21:37:22');
         assert.equal(parsed.level, 'system', `Expected system classification for: ${sample}`);
     }
+
+    // 宿主/转译器真实故障必须保留为 error 而非被吞入 system，网易引擎内部日志不混入 system
+    assert.equal(parseRawLogLine('[ApkTranslator] Fatal: guest crash', 'stderr', 10, '21:37:23').level, 'error');
+    assert.equal(parseRawLogLine('[NEMC-Dev-Runner] Boot failed: bad apk', 'stderr', 11, '21:37:23').level, 'error');
+    assert.notEqual(parseRawLogLine('PostProcessOperations Call', 'stdout', 12, '21:37:23').level, 'system');
+    assert.notEqual(parseRawLogLine('launch game time:7394.71ms json speed time:11.712ms', 'stdout', 13, '21:37:23').level, 'system');
+    assert.notEqual(parseRawLogLine('[2026-12-27 00:12:18,744] [INFO] cpp Call: event:updateResolution()', 'stdout', 14, '21:37:23').level, 'system');
 
     const modSuccess = parseRawLogLine('[Python] [suc][AddonTemplate] 服务端加载完成', 'stdout', 2, '21:37:37');
     assert.equal(modSuccess.level, 'success');

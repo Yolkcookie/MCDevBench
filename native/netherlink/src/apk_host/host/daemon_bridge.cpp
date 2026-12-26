@@ -50,8 +50,9 @@ constexpr auto kSceneQuery =
 constexpr auto kHudQuery = "[__import__('clientlevel').get_level_id(), "
                            "__import__('mod.client.extraClientApi',fromlist=['GetTopUI']).GetTopUI()]";
 constexpr auto kTopUiQuery =
+    "[__import__('clientlevel').get_level_id(), "
     "(lambda s: s[-1] if s else __import__('mod.client.extraClientApi',fromlist=['GetTopUI']).GetTopUI())"
-    "(__import__('_gui').get_all_screen_fullnames())";
+    "(__import__('_gui').get_all_screen_fullnames())]";
 
 struct MappedKeyPair {
     int androidCode = 0;
@@ -585,7 +586,24 @@ public:
 
         if (topUiPollActive_) {
             topUiPollActive_ = false;
-            if (ret.is_string()) {
+            if (ret.is_array() && ret.size() == 2) {
+                if (ret[1].is_string()) {
+                    h.updateTopScreen(ret[1].get<string>());
+                }
+                const auto& lvl = ret[0];
+                const bool leftWorld = lvl.is_null()
+                    || (lvl.is_number_integer() && lvl.get<int64_t>() == -1)
+                    || (lvl.is_string() && (lvl.get<string>().empty() || lvl.get<string>() == "-1"));
+                if (bootStage_ == BootStage::inWorld && !activeCmd_) {
+                    if (leftWorld) {
+                        if (++leftWorldPollCount_ >= 2) {
+                            stopRequested_.store(true, std::memory_order_release);
+                        }
+                    } else {
+                        leftWorldPollCount_ = 0;
+                    }
+                }
+            } else if (ret.is_string()) {
                 h.updateTopScreen(ret.get<string>());
             }
             return true;
@@ -843,6 +861,7 @@ private:
             h.enterRealtimeMode();
             bootStage_        = BootStage::inWorld;
             bootAttempts_     = 0;
+            leftWorldPollCount_ = 0;
             nextRetryNs_      = 0;
             nextTopUiCheckNs_ = h.nowGameNs() + 280'000'000ULL;
             {
@@ -1380,6 +1399,7 @@ private:
     BootStage bootStage_           = BootStage::bootstrapBridge;
     bool      reloadRefreshAddons_ = false;
     bool      topUiPollActive_     = false;
+    int       leftWorldPollCount_  = 0;
     unsigned  bootAttempts_        = 0;
     Addr      activeCallback_      = 0;
     uint64_t  nextRetryNs_         = 0;

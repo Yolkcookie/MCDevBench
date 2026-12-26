@@ -21,6 +21,7 @@ export interface NlkEnvelope<T = Record<string, unknown>> {
 
 export interface NlkDeviceGameSummary {
     readonly phase: string;
+    readonly stage?: string;
     readonly boot_stage?: string;
     readonly session?: string | null;
     readonly pid?: number;

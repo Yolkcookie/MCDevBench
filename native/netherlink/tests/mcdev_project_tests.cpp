@@ -61,13 +61,17 @@ void mcdkDefaults() {
     CHECK(project.modDirs.size() == 1 && project.modDirs[0] == fs::weakly_canonical(fixture.project())); // 默认 ["./"]
     CHECK(project.worldId == "MC_DEV_WORLD");
     CHECK(project.worldSettings["name"] == "MC_DEV_WORLD");
-    CHECK(project.worldSettings["type"] == "infinite");  // mcdk 默认 world_type 1
+    CHECK(project.worldSettings["type"] == "flat");  // 默认 world_type 2（超平坦）
     CHECK(project.worldSettings["game_mode"] == "creative");
     CHECK(project.worldSettings["cheats"] == true && project.worldSettings["keep_inventory"] == true);
     CHECK(project.worldSettings["weather_cycle"] == true && project.worldSettings["daylight_cycle"] == true);
     CHECK(!project.worldSettings.contains("seed")); // world_seed 为空：随机
-    CHECK(!project.resetWorld);
+    CHECK(project.resetWorld);
     CHECK(project.ignored.empty() && project.unsupported.empty() && project.unknown.empty());
+
+    fixture.write(R"({"reset_world": false})");
+    auto noReset = nl::host::loadMcdevProject(fixture.options());
+    CHECK(noReset.ok() && noReset.value().has_value() && !noReset.value()->resetWorld);
 }
 
 void fullConfig() {
@@ -81,7 +85,7 @@ void fullConfig() {
         "reset_world": true,
         "world_name": "冒烟测试",
         "world_folder_name": "smoke_world",
-        "world_type": 2,
+        "world_type": 1,
         "game_mode": 0,
         "enable_cheats": false,
         "keep_inventory": false,
@@ -101,7 +105,7 @@ void fullConfig() {
     CHECK(project.modDirs[1] == fs::weakly_canonical(fixture.root / "shared")); // 相对路径以工程目录为基准
     CHECK(project.worldId == "smoke_world");
     CHECK(project.worldSettings["name"] == "冒烟测试");
-    CHECK(project.worldSettings["type"] == "flat" && project.worldSettings["game_mode"] == "survival");
+    CHECK(project.worldSettings["type"] == "infinite" && project.worldSettings["game_mode"] == "survival");
     CHECK(project.worldSettings["seed"] == "12345");
     CHECK(project.worldSettings["cheats"] == false && project.worldSettings["keep_inventory"] == false);
     CHECK(project.worldSettings["weather_cycle"] == false && project.worldSettings["daylight_cycle"] == true);

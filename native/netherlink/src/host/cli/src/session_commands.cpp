@@ -673,11 +673,17 @@ Result<CommandOutcome> runLaunch(const ParsedArgs& args, Context& context) {
     }
     std::optional<std::string> world = args.value("world");
     bool                       fresh = args.has("fresh");
+    const bool                 implicitWorkspaceSync =
+        !project.value() && !args.has("world") && !args.has("no-sync")
+        && host::hasModManifestCandidate(std::filesystem::path("."));
     if (project.value()) {
         if (!world) {
             world = project.value()->worldId;
         }
         fresh = fresh || project.value()->resetWorld;
+    } else if (implicitWorkspaceSync) {
+        // 未放置 .mcdev.json 的隐式 Mod 目录启动与默认工程配置一致：默认每次启动重置存档
+        fresh = fresh || true;
     }
     auto daemon = ensureDaemon(context);
     if (!daemon) {
@@ -697,7 +703,7 @@ Result<CommandOutcome> runLaunch(const ParsedArgs& args, Context& context) {
         return failed(online, commandLine("launch", args));
     }
 
-    // reset_world 与 --reuse：游戏已经在这个存档里时直接复用（与 mcdk run --reuse 相同），否则重建
+    // reset_world 与 --reuse：游戏已经在这个存档里时直接复用（除非后续发现世界类型配置发生变更需重建）
     if (fresh && !args.has("fresh") && args.has("reuse")) {
         const auto state = callDaemon(daemon.value(), "device.state", {{"device", device}}, 10s);
         if (const auto game = currentWorld(state); game.first && game.second == world.value_or(kDefaultWorld)) {
@@ -706,14 +712,18 @@ Result<CommandOutcome> runLaunch(const ParsedArgs& args, Context& context) {
     }
     json syncData = nullptr;
     int  syncExit = 0;
-    if (project.value() && !args.has("no-sync")) {
+    if ((project.value() || implicitWorkspaceSync) && !args.has("no-sync")) {
         SyncRequest request;
-        request.dirs    = project.value()->modDirs;
+        if (project.value()) {
+            request.dirs    = project.value()->modDirs;
+            request.project = &*project.value();
+        } else {
+            request.dirs.push_back(std::filesystem::path("."));
+        }
         request.world   = world;
         request.mode    = fresh ? "none" : "auto"; // 要重建存档时不必先重载
         request.timeout = timeout.value();
         request.rerun   = commandLine("launch", args);
-        request.project = &*project.value();
         auto synced     = syncToDevice(context, device, request);
         if (!synced) {
             return std::move(synced).error();
@@ -723,6 +733,10 @@ Result<CommandOutcome> runLaunch(const ParsedArgs& args, Context& context) {
         }
         syncData = std::move(synced.value().data);
         syncExit = synced.value().exitCode; // 有模块热更失败（6）时照常启动，退出码保留
+        if (syncData.is_object() && syncData.value("world_recreate_required", false)) {
+            // 地形生成器类型已变更（例如无限世界切换为超平坦）：强制退出旧会话并重建存档
+            fresh = true;
+        }
     }
 
     if (fresh) {
@@ -1521,14 +1535,23 @@ Result<CommandOutcome> syncToDevice(Context& context, const std::string& device,
     const auto world = request.world.value_or(game.first && !game.second.empty() ? game.second : std::string(kDefaultWorld));
 
     json data = json::object();
-    if (request.project != nullptr && !request.dryRun) {
-        auto settings  = request.project->worldSettings;
-        settings["id"] = world;
-        const auto configured = deviceCall(daemon.value(), device, "world.configure", settings, 30s);
-        if (!configured.ok) {
-            return failed(configured, request.rerun);
+    if (!request.dryRun) {
+        if (request.project != nullptr) {
+            auto settings  = request.project->worldSettings;
+            settings["id"] = world;
+            const auto configured = deviceCall(daemon.value(), device, "world.configure", settings, 30s);
+            if (!configured.ok) {
+                return failed(configured, request.rerun);
+            }
+            data["world_created"]           = configured.result.value("created", false);
+            data["world_recreate_required"] = configured.result.value("recreate_required", false);
+        } else {
+            // 无 .mcdev.json 的隐式同步：仅确保目标存档配置已初始化（不覆盖已存在的自定义选项）
+            const auto configured = deviceCall(daemon.value(), device, "world.configure", {{"id", world}}, 30s);
+            if (configured.ok) {
+                data["world_created"] = configured.result.value("created", false);
+            }
         }
-        data["world_created"] = configured.result.value("created", false);
     }
 
     // 清单按页取：文件多时一次回复放不下（单帧 1 MiB）。旧版 agent 不认识分页参数，第一页就是全部

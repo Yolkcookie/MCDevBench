@@ -41,21 +41,31 @@ export function stripAnsiCodes(raw: string): string {
         .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '');
 }
 
-function isSystemLogLine(cleanText: string): boolean {
+export function isSystemLogLine(cleanText: string): boolean {
     const trimmed = cleanText.trim();
     if (!trimmed) {
         return false;
     }
 
-    // 1. MCDB / MCDK / HotReload / Plugin 宿主顶层系统提示（排除真正的错误/警告）
-    if (/^\[(?:MCDB|MCDK|HotReload|Plugin)\]/i.test(trimmed)) {
-        if (/\[ERROR\]|\[WARN/i.test(trimmed)) {
+    // 1. MCDB / MCDK / HotReload / Plugin / 动态转译器 / 跨端桥接宿主顶层系统提示（排除真正的错误/警告）
+    if (/^\[(?:MCDB|MCDK|HotReload|Plugin|ApkTranslator|NEMC-Dev-Runner|NetherLink)\]/i.test(trimmed)) {
+        if (/\[ERROR\]|\[WARN|\bFatal:|\bfailed\b|\berror:/i.test(trimmed)) {
             return false;
         }
         return true;
     }
 
-    // 2. [MCDK] Addons 与 [HotReload] Watchers 的两空格缩进明细子行
+    // 2. Android / Bionic / GameActivity / JNI 系统宿主与运行时环境初始化日志（系统底层沙盒产生，非网易业务或用户模组日志）
+    if (
+        /^(?:\[MCPE\]\s*)?\*\*\*\s*setCachedDeviceId\(/.test(trimmed) ||
+        /^\[GameActivity\]\s/.test(trimmed) ||
+        /^\[Minecraft\]\s+(?:Entering JNI_OnLoad\b|JNI_OnLoad completed\b|android_main starting\.)/.test(trimmed) ||
+        /^\[Engine\]\s+Python runtime is ready$/.test(trimmed)
+    ) {
+        return true;
+    }
+
+    // 3. [MCDK] Addons 与 [HotReload] Watchers 的两空格缩进明细子行
     if (/^\s{2,}(?:Debug|Behavior|Resource|World)\s+.*UUID=/.test(cleanText)) {
         return true;
     }
@@ -63,7 +73,7 @@ function isSystemLogLine(cleanText: string): boolean {
         return true;
     }
 
-    // 3. mcdk 世界初始化与部署系统提示（兼容旧版无前缀文本）
+    // 4. mcdk 世界初始化与部署系统提示（兼容旧版无前缀文本）
     if (
         trimmed === '世界已重置，正在创建新世界...' ||
         trimmed === '已删除旧世界数据，正在创建新世界...' ||
@@ -73,16 +83,13 @@ function isSystemLogLine(cleanText: string): boolean {
         return true;
     }
 
-    // 4. Python 侧调试桥与引擎脚本加载/分辨率刷新系统提示
+    // 5. 调试桥注入的脚本加载、整局重载与 IPC 通信通道系统提示（网易游戏引擎内部日志统一交由 logFilterRules 处理）
     const withoutPyPrefix = trimmed.replace(/^\[Python\]\s*/, '');
     if (
         withoutPyPrefix.startsWith('[Script] ') ||
         withoutPyPrefix.startsWith('[RELOAD_GAME]') ||
         withoutPyPrefix.startsWith('LoadWindowsAddonPy:') ||
-        withoutPyPrefix.startsWith('[IPCSystem]') ||
-        /^launch game time:\s*\d/i.test(withoutPyPrefix) ||
-        withoutPyPrefix.includes('[INFO] cpp Call: event:updateResolution()') ||
-        withoutPyPrefix === 'PostProcessOperations Call'
+        withoutPyPrefix.startsWith('[IPCSystem]')
     ) {
         return true;
     }

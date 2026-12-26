@@ -129,7 +129,7 @@ export const DEFAULT_GLOBAL_LOG_FILTER_RULES: readonly LogFilterRule[] = Object.
     },
     {
         type: 'keyword',
-        pattern: '[INFO] [mcs_log] [MCSSafaia][on_get_nick_name]'
+        pattern: '[INFO] [mcs_log] [MCSSafaia]'
     },
     {
         type: 'regex',
@@ -145,7 +145,7 @@ export const DEFAULT_GLOBAL_LOG_FILTER_RULES: readonly LogFilterRule[] = Object.
     },
     {
         type: 'regex',
-        pattern: '^(?:\\[Python\\]\\s*)?PostProcessOperations Call$'
+        pattern: '^(?:\\[Python\\]\\s*)?(?:PostProcessOperations|BlockTexture) Call$'
     },
     {
         type: 'regex',
@@ -157,19 +157,27 @@ export const DEFAULT_GLOBAL_LOG_FILTER_RULES: readonly LogFilterRule[] = Object.
     },
     {
         type: 'regex',
-        pattern: '^(?:\\[Python\\]\\s*)?\\[(?:py_memory_preload|skin_perf)\\]'
+        pattern: '^\\s*(?:\\[Python\\]\\s*)?\\[(?:py_memory_preload|skin_perf)\\]'
     },
     {
         type: 'keyword',
         pattern: '当前屏幕是否为横屏：'
     },
     {
-        type: 'keyword',
-        pattern: "Error get try on info  exception: 'NoneType' object has no attribute 'lottery_mgr_old'"
+        type: 'regex',
+        pattern: "(?:Error get try on info\\s+exception:|PlayerVipMgr _getTryOnInfo failed:)\\s*'NoneType' object has no attribute 'lottery_mgr_old'"
     },
     {
         type: 'regex',
-        pattern: '^(?:\\[Python\\]\\s*)?main_type:\\s*(?:jank|fps)\\b'
+        pattern: '^(?:\\[Python\\]\\s*)?common_str\\d+:\\s*'
+    },
+    {
+        type: 'regex',
+        pattern: '^(?:\\[Python\\]\\s*)?main_type:\\s*(?:jank|fps|performance_opt)\\b'
+    },
+    {
+        type: 'regex',
+        pattern: '^(?:\\[Python\\]\\s*)?sub_type:\\s*launch_game\\b'
     },
     {
         type: 'regex',
@@ -177,7 +185,7 @@ export const DEFAULT_GLOBAL_LOG_FILTER_RULES: readonly LogFilterRule[] = Object.
     },
     {
         type: 'regex',
-        pattern: '^(?:\\[Python\\]\\s*)?operate_type:\\s*py_event\\b'
+        pattern: '^(?:\\[Python\\]\\s*)?operate_type:\\s*(?:py_event|switch)\\b'
     },
     {
         type: 'regex',
@@ -186,6 +194,62 @@ export const DEFAULT_GLOBAL_LOG_FILTER_RULES: readonly LogFilterRule[] = Object.
     {
         type: 'keyword',
         pattern: 'WriteSinglePlayerModeSensitiveLog device is offline!'
+    },
+    {
+        type: 'regex',
+        pattern: '^(?:\\[Python\\]\\s*)?\\[red_point\\]\\s+WARNING:\\s+func_id=\\d+\\s+重复注册'
+    },
+    {
+        type: 'keyword',
+        pattern: '[WARNING][Engine] _ShowPetToast skipped, ui_mgr is None'
+    },
+    {
+        type: 'keyword',
+        pattern: "[ERROR][Developer] uimanager _node_remove except :  'NoneType' object has no attribute 'remove'"
+    },
+    {
+        type: 'regex',
+        pattern: '^(?:\\[Python\\]\\s*)?GetGameTipConfig Failure$'
+    },
+    {
+        type: 'keyword',
+        pattern: '[INFO] init_graphics_default_level cacheLevel '
+    },
+    {
+        type: 'keyword',
+        pattern: '[INFO] [init_graphics_default_level]graphics_default_level:'
+    },
+    {
+        type: 'keyword',
+        pattern: '[INFO] send_event_to_js:setGraphicsLevel('
+    },
+    {
+        type: 'keyword',
+        pattern: '[INFO] ClientChunk:Server Set Client Chunk Open State :'
+    },
+    {
+        type: 'regex',
+        pattern: '^(?:\\[Python\\]\\s*)?construct shareables definition$'
+    },
+    {
+        type: 'regex',
+        pattern: '^(?:\\[Python\\]\\s*)?entity type str server entity not exists$'
+    },
+    {
+        type: 'keyword',
+        pattern: '[MinecraftPE] [-----NativeJSCall-----]'
+    },
+    {
+        type: 'keyword',
+        pattern: '[Minecraft] NO LOG FILE! - '
+    },
+    {
+        type: 'keyword',
+        pattern: '[Minecraft] MinecraftGame::init && MinecraftGame::setSize!'
+    },
+    {
+        type: 'keyword',
+        pattern: 'record_offline_login No JSON object could be decoded Error!'
     }
 ]);
 
@@ -238,6 +302,48 @@ const LEGACY_BUILTIN_RULE_UPGRADES: ReadonlyMap<string, LogFilterRule> = new Map
         {
             type: 'regex',
             pattern: '\\[(?:INFO|DEBUG)\\]\\[Engine\\](?!\\s*\\[(?:warning|error|WARNING|ERROR|Shader Compile Error)\\])',
+        },
+    ],
+    [
+        'keyword:[INFO] [mcs_log] [MCSSafaia][on_get_nick_name]',
+        {
+            type: 'keyword',
+            pattern: '[INFO] [mcs_log] [MCSSafaia]',
+        },
+    ],
+    [
+        'regex:^(?:\\[Python\\]\\s*)?PostProcessOperations Call$',
+        {
+            type: 'regex',
+            pattern: '^(?:\\[Python\\]\\s*)?(?:PostProcessOperations|BlockTexture) Call$',
+        },
+    ],
+    [
+        "keyword:Error get try on info  exception: 'NoneType' object has no attribute 'lottery_mgr_old'",
+        {
+            type: 'regex',
+            pattern: "(?:Error get try on info\\s+exception:|PlayerVipMgr _getTryOnInfo failed:)\\s*'NoneType' object has no attribute 'lottery_mgr_old'",
+        },
+    ],
+    [
+        'regex:^(?:\\[Python\\]\\s*)?main_type:\\s*(?:jank|fps)\\b',
+        {
+            type: 'regex',
+            pattern: '^(?:\\[Python\\]\\s*)?main_type:\\s*(?:jank|fps|performance_opt)\\b',
+        },
+    ],
+    [
+        'regex:^(?:\\[Python\\]\\s*)?operate_type:\\s*py_event\\b',
+        {
+            type: 'regex',
+            pattern: '^(?:\\[Python\\]\\s*)?operate_type:\\s*(?:py_event|switch)\\b',
+        },
+    ],
+    [
+        'regex:^(?:\\[Python\\]\\s*)?\\[(?:py_memory_preload|skin_perf)\\]',
+        {
+            type: 'regex',
+            pattern: '^\\s*(?:\\[Python\\]\\s*)?\\[(?:py_memory_preload|skin_perf)\\]',
         },
     ],
 ]);
@@ -515,10 +621,38 @@ const KNOWN_ENGINE_OFFLINE_PSEUDO_MODULES = [
     'mod/client/gameChatExtension/chatExtensionClose.py',
     'mod/server/appmgr/playerVipMgr.py',
     'mod/server/appmgr/vipLogic/',
+    'framework/engine_notify_handler.py',
+    'framework/log_mgr.py',
 ] as const;
 
 const TRACEBACK_FILE_FRAME_RE = /^\s+File\s+"([^"]+)"/;
-const MAX_BUFFERED_TRACEBACK_LINES = 32;
+const CPP_PY_ERROR_DUMP_FRAME_RE = /^\s*error\s*:\s*filename\s*=\s*([^:\s]+):/;
+const MAX_BUFFERED_TRACEBACK_LINES = 36;
+
+const INTERNAL_BRIDGE_HOOK_FILENAMES = [
+    'nemc_plain_py_loader.py',
+    'nemc_runtime_hooks.py',
+    'nemc_reveal_world.py',
+    'nl_apk_bridge.py',
+    'nl_runtime.py',
+    'nl_automation.py',
+    '_netherlink.py',
+] as const;
+
+function isBuiltinEngineFramePath(filePath: string): boolean {
+    if (
+        filePath.startsWith('mod/') ||
+        filePath.startsWith('minecraft/') ||
+        filePath.startsWith('framework/') ||
+        filePath === 'ogc_api.py' ||
+        filePath.endsWith('/ogc_api.py')
+    ) {
+        return true;
+    }
+    return INTERNAL_BRIDGE_HOOK_FILENAMES.some(
+        hookName => filePath === hookName || filePath.endsWith(`/${hookName}`)
+    );
+}
 
 /**
  * 剥离 PC 端日志行首的 `[Python]` 标签及其后至多 1 个分隔空格，必须保留堆栈帧原有的 2 空格缩进
@@ -534,6 +668,14 @@ function isTracebackChainSeparatorLine(trimmedLine: string): boolean {
     );
 }
 
+function isPostPyErrorDumpOpenLine(trimmedLine: string): boolean {
+    return trimmedLine.startsWith('postPyErrorDump [') && !trimmedLine.includes(']: ');
+}
+
+function isPostPyErrorDumpCloseLine(trimmedLine: string): boolean {
+    return trimmedLine.startsWith(']: ');
+}
+
 /**
  * 检测日志批次末尾是否存在尚未闭合（未收到异常结尾行）的 Python Traceback 起始索引；若已闭合或无 Traceback 则返回 -1
  */
@@ -542,12 +684,24 @@ export function findTrailingIncompleteTracebackStart<T>(
     getText: (item: T) => string
 ): number {
     let activeStart = -1;
+    let inDumpWrapper = false;
     for (let idx = 0; idx < items.length; idx++) {
         const raw = stripLeadingPythonPrefix(getText(items[idx]));
         const trimmed = raw.trim();
         if (activeStart === -1) {
-            if (trimmed === 'Traceback (most recent call last):') {
+            if (isPostPyErrorDumpOpenLine(trimmed)) {
                 activeStart = idx;
+                inDumpWrapper = true;
+            } else if (trimmed === 'Traceback (most recent call last):') {
+                activeStart = idx;
+                inDumpWrapper = false;
+            }
+            continue;
+        }
+        if (inDumpWrapper) {
+            if (isPostPyErrorDumpCloseLine(trimmed) || idx - activeStart + 1 >= MAX_BUFFERED_TRACEBACK_LINES) {
+                activeStart = -1;
+                inDumpWrapper = false;
             }
             continue;
         }
@@ -563,7 +717,7 @@ export function findTrailingIncompleteTracebackStart<T>(
 }
 
 /**
- * 判断完整缓冲的一段 Python Traceback 是否 100% 属于网易内置大厅/宠物/会员组件在离线测试模式下的无害伪错误：
+ * 判断完整缓冲的一段 Python Traceback（或 postPyErrorDump 转储块）是否 100% 属于网易内置大厅/宠物/会员/统计组件在离线测试模式下的无害伪错误：
  * 只要堆栈中出现任何一帧非引擎内置路径（用户模组代码）或不属于已知离线伪错误模块，一律返回 false 完整保留
  */
 export function isEngineOfflinePseudoTraceback(lines: readonly string[]): boolean {
@@ -572,7 +726,7 @@ export function isEngineOfflinePseudoTraceback(lines: readonly string[]): boolea
 
     for (const rawLine of lines) {
         const clean = stripLeadingPythonPrefix(rawLine);
-        const match = TRACEBACK_FILE_FRAME_RE.exec(clean);
+        const match = TRACEBACK_FILE_FRAME_RE.exec(clean) ?? CPP_PY_ERROR_DUMP_FRAME_RE.exec(clean);
         if (!match) {
             continue;
         }
@@ -587,14 +741,15 @@ export function isEngineOfflinePseudoTraceback(lines: readonly string[]): boolea
         return false;
     }
 
-    return frameFiles.every(filePath => filePath.startsWith('mod/') || filePath.startsWith('minecraft/'));
+    return frameFiles.every(isBuiltinEngineFramePath);
 }
 
 /**
- * 流式整块过滤引擎内置组件的离线伪 Traceback，完整保留用户模组引发的任何真实异常堆栈
+ * 流式整块过滤引擎内置组件的离线伪 Traceback 与 postPyErrorDump 转储块，完整保留用户模组引发的任何真实异常堆栈
  */
 export class EnginePseudoTracebackFilter<T> {
     private buffer: T[] = [];
+    private inDumpWrapper = false;
 
     constructor(private readonly getText: (item: T) => string) {}
 
@@ -604,15 +759,39 @@ export class EnginePseudoTracebackFilter<T> {
 
     public push(item: T): T[] {
         const raw = stripLeadingPythonPrefix(this.getText(item));
+        const trimmed = raw.trim();
         if (this.buffer.length === 0) {
-            if (raw.trim() === 'Traceback (most recent call last):') {
+            if (isPostPyErrorDumpOpenLine(trimmed)) {
+                this.inDumpWrapper = true;
+                this.buffer.push(item);
+                return [];
+            }
+            if (trimmed === 'Traceback (most recent call last):') {
+                this.inDumpWrapper = false;
                 this.buffer.push(item);
                 return [];
             }
             return [item];
         }
 
-        if (/^[ \t]/.test(raw) || isTracebackChainSeparatorLine(raw.trim())) {
+        if (this.inDumpWrapper) {
+            this.buffer.push(item);
+            if (isPostPyErrorDumpCloseLine(trimmed)) {
+                const block = this.buffer;
+                this.buffer = [];
+                this.inDumpWrapper = false;
+                if (isEngineOfflinePseudoTraceback(block.map(entry => this.getText(entry)))) {
+                    return [];
+                }
+                return block;
+            }
+            if (this.buffer.length >= MAX_BUFFERED_TRACEBACK_LINES) {
+                return this.flush();
+            }
+            return [];
+        }
+
+        if (/^[ \t]/.test(raw) || isTracebackChainSeparatorLine(trimmed)) {
             this.buffer.push(item);
             if (this.buffer.length >= MAX_BUFFERED_TRACEBACK_LINES) {
                 return this.flush();
@@ -622,7 +801,7 @@ export class EnginePseudoTracebackFilter<T> {
 
         // 遇到非缩进的异常结尾行（如 AttributeError: ...）或下一条普通日志
         const looksLikeExceptionTail = /^[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Warning|Interrupt|Exit)\b/.test(
-            raw.trim()
+            trimmed
         );
         if (looksLikeExceptionTail) {
             this.buffer.push(item);
@@ -635,7 +814,13 @@ export class EnginePseudoTracebackFilter<T> {
         }
 
         const flushed = this.flush();
-        if (raw.trim() === 'Traceback (most recent call last):') {
+        if (isPostPyErrorDumpOpenLine(trimmed)) {
+            this.inDumpWrapper = true;
+            this.buffer.push(item);
+            return flushed;
+        }
+        if (trimmed === 'Traceback (most recent call last):') {
+            this.inDumpWrapper = false;
             this.buffer.push(item);
             return flushed;
         }
@@ -660,6 +845,7 @@ export class EnginePseudoTracebackFilter<T> {
         }
         const pending = this.buffer;
         this.buffer = [];
+        this.inDumpWrapper = false;
         if (isEngineOfflinePseudoTraceback(pending.map(entry => this.getText(entry)))) {
             return [];
         }
@@ -668,6 +854,7 @@ export class EnginePseudoTracebackFilter<T> {
 
     public reset(): void {
         this.buffer = [];
+        this.inDumpWrapper = false;
     }
 }
 

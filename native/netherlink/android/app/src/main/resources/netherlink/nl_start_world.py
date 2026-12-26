@@ -12,11 +12,13 @@
 # 已存在且健康时写入配置里的游戏规则。每次执行都重新读取配置，所以同步 Mod 后重进存档就会带上新的包列表。
 import json
 import os
+import struct
 import traceback
 
 _GENERATOR = {'old': 0, 'infinite': 1, 'flat': 2}
 _GAME_MODE = {'survival': 0, 'creative': 1, 'adventure': 2}
 _DIFFICULTY = {'peaceful': 0, 'easy': 1, 'normal': 2, 'hard': 3}
+_GEN_NBT_KEY = '\x03\x09\x00Generator'
 
 
 def _utf8(text):
@@ -30,6 +32,59 @@ def _load_world_config(level_id):
     with open(path, 'rb') as f:
         config = json.load(f)
     return config if isinstance(config, dict) else {}
+
+
+def _save_world_config_state(level_id, config, created_type):
+    if not isinstance(config, dict):
+        return
+    path = os.path.join(WORLDS_DIR, level_id + '.json')
+    if not os.path.isfile(path):
+        return
+    changed = False
+    if config.pop('_pending_reset', None) is not None:
+        changed = True
+    if config.get('_created_type') != created_type:
+        config['_created_type'] = created_type
+        changed = True
+    if not changed:
+        return
+    tmp = path + '.tmp'
+    try:
+        raw = json.dumps(config, indent=2, ensure_ascii=False)
+        if isinstance(raw, unicode):
+            raw = raw.encode('utf-8')
+        with open(tmp, 'wb') as f:
+            f.write(raw)
+        try:
+            os.replace(tmp, path)
+        except AttributeError:
+            if os.path.exists(path):
+                os.remove(path)
+            os.rename(tmp, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+
+
+def _read_level_generator(world_dir):
+    """读取现有 level.dat 二进制小端 NBT 中的 Generator 整型字段（0=old, 1=infinite, 2=flat）。"""
+    try:
+        level_dat = os.path.join(world_dir, 'level.dat')
+        if not os.path.isfile(level_dat):
+            return None
+        with open(level_dat, 'rb') as lf:
+            data = lf.read(65536)
+        if isinstance(data, unicode):
+            data = data.encode('latin1')
+        pos = data.find(_GEN_NBT_KEY)
+        if pos < 0 or pos + len(_GEN_NBT_KEY) + 4 > len(data):
+            return None
+        return struct.unpack('<i', data[pos + len(_GEN_NBT_KEY):pos + len(_GEN_NBT_KEY) + 4])[0]
+    except Exception:
+        return None
 
 
 def _remove_tree(target):
@@ -107,7 +162,7 @@ try:
 
     _level_name = _utf8(_opt('name', None) or _cfg['world_name'])
 
-    # 优先纳入引擎实际读写的存档目录（如 world.get_worlds_path()），确保跨转译引擎切换时准确匹配当前引擎的存档槽位
+    # 优先纳入引擎实际读写的存档目录（如 world.get_worlds_path()），并覆盖各常见子目录布局
     _engine_worlds_dir = None
     if hasattr(world, 'get_worlds_path'):
         try:
@@ -117,14 +172,34 @@ try:
         except Exception:
             _engine_worlds_dir = None
 
-    _cand_world_bases = [os.path.join(_utf8(r), 'minecraftWorlds') for r in DATA_ROOTS]
-    if _engine_worlds_dir and _engine_worlds_dir not in _cand_world_bases:
-        _cand_world_bases.insert(0, _engine_worlds_dir)
+    _cand_world_bases = []
+    if _engine_worlds_dir:
+        _cand_world_bases.append(_engine_worlds_dir)
+    for _r in DATA_ROOTS:
+        _ru = _utf8(_r).rstrip('/\\')
+        for _sub in (
+            os.path.join(_ru, 'minecraftWorlds'),
+            os.path.join(_ru, 'games', 'com.netease', 'minecraftWorlds'),
+            os.path.join(_ru, 'sharing', 'minecraftWorlds'),
+        ):
+            if _sub not in _cand_world_bases:
+                _cand_world_bases.append(_sub)
 
-    # 启动前检查各候选存档目录下的同名世界：若要求强制重建或 LevelDB 元数据已损坏（如 0 字节 CURRENT/MANIFEST），先清理以便干净重建
+    _want_type = _utf8(_opt('type', 'flat'))
+    _want_gen = _GENERATOR.get(_want_type, 2)
+    _pending_reset = bool(_world.get('_pending_reset', False))
+    _created_type = _world.get('_created_type')
+    _meta_mismatch = (_created_type is not None and _utf8(_created_type) != _want_type)
+
+    # 启动前检查各候选存档目录下的同名世界：
+    # 若要求强制重建、收到重置标记、配置的地形生成器类型与现有 level.dat 不一致、或 LevelDB 元数据已损坏，先清理以便干净重建
     for _wbase in _cand_world_bases:
         _wdir = os.path.join(_wbase, _level_id)
-        if os.path.exists(_wdir) and (_force_recreate or not _is_world_healthy(_wdir)):
+        if not os.path.exists(_wdir):
+            continue
+        _disk_gen = _read_level_generator(_wdir)
+        _gen_mismatch = (_disk_gen is not None and _disk_gen != _want_gen)
+        if _force_recreate or _pending_reset or _meta_mismatch or _gen_mismatch or not _is_world_healthy(_wdir):
             _remove_tree(_wdir)
 
     # 若引擎暴露了精确的 get_worlds_path()，以该目录下是否存在健康存档为准，避免其他子目录同名存档导致 play_world 找不到存档
@@ -156,18 +231,33 @@ try:
     }
     if not _exists:
         # 种子与地形类型只在生成存档时生效
-        if world.create_world(_level_id, _GENERATOR.get(_opt('type', 'flat'), 2), False, False,
+        if world.create_world(_level_id, _want_gen, False, False,
                               _utf8(_opt('seed', '20261216'))):
             world.set_world_info(_level_id, _rules)
     elif _world:
         # 有存档配置时每次进入都写入游戏规则（与 MCDevTool 每次启动更新 level.dat 相同）；
         # set_world_info 只改给出的字段，其他设置保留
         world.set_world_info(_level_id, _rules)
+    _save_world_config_state(_level_id, _world, _want_type)
     application.instance.InitOfflinePlayer(0, 'NetherLink')
     engine_notify_handler.instance.set_offline_start('1')
     # 启用的包：NL_CONFIG 里固定的 + 这个存档配置里的（按包名在 games/com.netease 的行为包 / 资源包目录里找）
     _bps = [_utf8(p) for p in list(_cfg['behavior_packs']) + list(_opt('behavior_packs', []))]
     _rps = [_utf8(p) for p in list(_cfg['resource_packs']) + list(_opt('resource_packs', []))]
+    # 确保已启用的行为包均包含 entities 目录（移动端基岩引擎要求行为包具备该目录以完整触发行为包加载）
+    for _r in DATA_ROOTS:
+        _bp_root = os.path.join(_utf8(_r), 'games', 'com.netease', 'behavior_packs')
+        if not os.path.isdir(_bp_root):
+            continue
+        for _bp_item in _bps:
+            _bp_dir = os.path.join(_bp_root, _bp_item)
+            if os.path.isdir(_bp_dir):
+                _ent_dir = os.path.join(_bp_dir, 'entities')
+                if not os.path.exists(_ent_dir):
+                    try:
+                        os.makedirs(_ent_dir)
+                    except OSError:
+                        pass
     _played = world.play_world(_level_id, _level_name, _rps, _bps,
                                {'user_name': 'NetherLink', 'user_id': '0'}, None, {'multiplayer_game_type': 0}, None)
     if not _played:

@@ -30,9 +30,12 @@ import { shutdownEmulatorWindowsNative } from './emulator/nativeWindow';
 import { McpDeployManager } from './mcp/mcpDeployManager';
 import { shutdownNativePerfLimiter } from './perfLimiter';
 import {
+    BRAND_MIGRATION_NOTIFIED_KEY,
     checkAndNotifyLegacyUpgradeOnActivate,
     openGearMenuQuickPick,
 } from './update/aboutAndSettings';
+import { checkAndAutoOpenChangelogOnActivate, openChangelogPanel } from './update/changelogPanel';
+import { ExtensionUpdateManager } from './update/extensionUpdateManager';
 import { PcDevpackUpdateManager } from './update/pcDevpackUpdateManager';
 import { 
     McDevToolsDebugConfigurationProvider,
@@ -51,6 +54,7 @@ let netherLinkManager: NetherLinkManager | undefined;
 let builtinEmulatorManager: BuiltinEmulatorManager | undefined;
 let apkTranslatorManager: ApkTranslatorManager | undefined;
 let mcpDeployManager: McpDeployManager | undefined;
+let extensionUpdateManager: ExtensionUpdateManager | undefined;
 let pcDevpackUpdateManager: PcDevpackUpdateManager | undefined;
 let activeSidebarProvider: McDevToolsSidebarProvider | undefined;
 let pcLaunchChain: Promise<void> = Promise.resolve();
@@ -75,6 +79,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     builtinEmulatorManager = new BuiltinEmulatorManager(context);
     apkTranslatorManager = new ApkTranslatorManager(context);
     mcpDeployManager = new McpDeployManager(context);
+    extensionUpdateManager = new ExtensionUpdateManager(context);
     pcDevpackUpdateManager = new PcDevpackUpdateManager(mcdevConfigStore);
     netherLinkManager = new NetherLinkManager(context, mcdkProcessManager);
     netherLinkManager.attachBuiltinEmulator(builtinEmulatorManager);
@@ -93,6 +98,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         builtinEmulatorManager,
         apkTranslatorManager,
         mcpDeployManager,
+        extensionUpdateManager,
         pcDevpackUpdateManager,
         netherLinkManager,
         gameViewportPanel
@@ -185,8 +191,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     // 监听调试会话结束事件
     registerDebugSessionListener(context);
 
-    // 启动 PC 开发包版本检查（每次启动 + 每隔 30 分钟轮询，不下载版本包；若已开启“不显示更新通知”则永不检测）
+    // 启动 MCDevBench 扩展自身与 PC 开发包版本检查（每次启动 + 每隔 30 分钟 ETag 条件轮询，发现扩展新版本时弹出 VS Code 通知）
+    extensionUpdateManager.start();
     pcDevpackUpdateManager.start();
+
+    // 检测是否刚完成新版本更新（若已升级至更高版本且未关闭自动展示，则在 VS Code 中自动打开更新日志页面）
+    const previousBrandNotifiedVersion = context.globalState.get<string>(BRAND_MIGRATION_NOTIFIED_KEY, '');
+    void checkAndAutoOpenChangelogOnActivate({
+        context,
+        globalReconcile,
+        previousBrandNotifiedVersion,
+    });
 
     // 检测旧版升级或冲突扩展并提示更新至新版 MCDevBench
     void checkAndNotifyLegacyUpgradeOnActivate({
@@ -207,6 +222,10 @@ function registerCommands(context: vscode.ExtensionContext): void {
 
     const openPluginSettingsCmd = vscode.commands.registerCommand('mcdev-tools.openPluginSettings', async () => {
         await openGearMenuQuickPick(context, mcdevConfigStore, netherLinkManager);
+    });
+
+    const openChangelogCmd = vscode.commands.registerCommand('mcdev-tools.openChangelog', () => {
+        openChangelogPanel(context);
     });
 
     const clearTempCacheCmd = vscode.commands.registerCommand('mcdev-tools.clearTempCache', async () => {
@@ -263,6 +282,7 @@ function registerCommands(context: vscode.ExtensionContext): void {
     context.subscriptions.push(
         runCmd,
         openPluginSettingsCmd,
+        openChangelogCmd,
         clearTempCacheCmd
     );
 }
@@ -468,6 +488,8 @@ export async function deactivate(): Promise<void> {
     const procManager = mcdkProcessManager;
     const bridgeManager = hostBridgeManager;
     const configStore = mcdevConfigStore;
+    extensionUpdateManager = undefined;
+    pcDevpackUpdateManager = undefined;
     activeSidebarProvider = undefined;
     gameDebuggerPanel = undefined;
     gameViewportPanel = undefined;

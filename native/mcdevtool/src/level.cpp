@@ -157,6 +157,40 @@ namespace MCDevTool::Level {
         outputFile.close();
     }
 
+    // 读取现有 level.dat 中的地形生成器类型
+    std::optional<int32_t> tryReadLevelDatGeneratorInFile(const std::filesystem::path& filePath) {
+        try {
+            std::error_code ec;
+            if (!std::filesystem::is_regular_file(filePath, ec)) {
+                return std::nullopt;
+            }
+            std::ifstream inputFile(filePath, std::ios::binary);
+            if (!inputFile) {
+                return std::nullopt;
+            }
+            std::vector<uint8_t> fileData(
+                (std::istreambuf_iterator<char>(inputFile)),
+                std::istreambuf_iterator<char>()
+            );
+            inputFile.close();
+            if (fileData.size() <= 8) {
+                return std::nullopt;
+            }
+            auto content = std::string_view{reinterpret_cast<const char*>(fileData.data()), fileData.size()};
+            auto compoundTagOpt = nbt::io::parseFromContent(content);
+            if (!compoundTagOpt.has_value()) {
+                return std::nullopt;
+            }
+            const auto& compoundTag = compoundTagOpt.value();
+            if (!compoundTag.items().contains("Generator")) {
+                return std::nullopt;
+            }
+            return static_cast<int32_t>(compoundTag.at("Generator").as<nbt::IntTag>().storage());
+        } catch (...) {
+            return std::nullopt;
+        }
+    }
+
     // 获取level.dat模板
     std::vector<uint8_t>& getLevelDatTemplate() {
         static std::vector<uint8_t> levelDatTemplate{

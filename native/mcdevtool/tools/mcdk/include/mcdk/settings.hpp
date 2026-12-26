@@ -50,7 +50,7 @@ namespace mcdk {
         std::string                    name       = "MC_DEV_WORLD";
         std::string                    folderName = "MC_DEV_WORLD";
         WorldSourceConfig              source;
-        bool                           reset    = false;
+        bool                           reset    = true;
         bool                           autoJoin = true;
         MCDevTool::Level::LevelOptions level;
     };

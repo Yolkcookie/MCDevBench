@@ -262,9 +262,9 @@ Result<std::optional<McdevProject>> loadMcdevProject(const McdevProjectOptions& 
     // ---- 存档 ----
     auto folder = optionalValue<std::string>(root, "world_folder_name", "MC_DEV_WORLD", configFile);
     auto name   = optionalValue<std::string>(root, "world_name", "MC_DEV_WORLD", configFile);
-    auto type   = optionalValue<int>(root, "world_type", 1, configFile);
+    auto type   = optionalValue<int>(root, "world_type", 2, configFile);
     auto mode   = optionalValue<int>(root, "game_mode", 1, configFile);
-    auto reset  = optionalValue<bool>(root, "reset_world", false, configFile);
+    auto reset  = optionalValue<bool>(root, "reset_world", true, configFile);
     auto join   = optionalValue<bool>(root, "auto_join_game", true, configFile);
     for (auto* result : {&folder, &name}) {
         if (!*result) {

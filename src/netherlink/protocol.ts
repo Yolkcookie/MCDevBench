@@ -1,6 +1,7 @@
 import * as crypto from 'crypto';
-import { compareSemver } from '../config/versionFingerprint';
-import { formatShortTime, LogLevel, ParsedLogLine, parseRawLogLine } from '../runtime/logParser';
+import * as jsonc from 'jsonc-parser';
+import { compareSemver, stripFingerprintWrapperOrField } from '../config/versionFingerprint';
+import { formatShortTime, isSystemLogLine, LogLevel, ParsedLogLine, parseRawLogLine } from '../runtime/logParser';
 import {
     NetherLinkPairingAddressItem,
     NetherLinkPairingOffer,
@@ -547,19 +548,24 @@ export function convertNlkLogRecord(record: NlkLogRecord, nextSeq: number): Pars
         ? formatShortTime(new Date(record.t))
         : formatShortTime();
     const rawLevel = (record.level ?? '').toLowerCase();
-    const stream: 'stdout' | 'stderr' = rawLevel === 'error' ? 'stderr' : 'stdout';
-    const sourceText = rawLevel === 'system'
+    const isRawError = rawLevel === 'error' || rawLevel === 'e';
+    const isRawWarn = rawLevel === 'warning' || rawLevel === 'warn' || rawLevel === 'w';
+    const isRawSystem = rawLevel === 'system';
+    const stream: 'stdout' | 'stderr' = isRawError ? 'stderr' : 'stdout';
+    const sourceText = isRawSystem
         ? normalizeNlkSystemLogText(record.text ?? '')
         : (record.text ?? '');
     const parsed = parseRawLogLine(sourceText, stream, nextSeq, time);
 
     let level: LogLevel = parsed.level;
-    if (rawLevel === 'error') {
-        level = 'error';
-    } else if (rawLevel === 'warning' || rawLevel === 'warn') {
-        level = level === 'error' ? 'error' : 'warn';
-    } else if (rawLevel === 'system') {
+    if (isRawSystem || isSystemLogLine(parsed.text)) {
         level = 'system';
+    } else if (isRawError) {
+        level = 'error';
+    } else if (isRawWarn) {
+        level = level === 'error' ? 'error' : 'warn';
+    } else if ((rawLevel === 'debug' || rawLevel === 'd') && level === 'info') {
+        level = 'debug';
     }
 
     return {
@@ -790,13 +796,13 @@ export const NETHERLINK_PAIR_URI_PREFIX = 'mcdevbench://pair?v=1';
 export const NETHERLINK_DEFAULT_PORT = 47120;
 
 /** 插件随附定制版连接器 APK 文件名 */
-export const BUNDLED_NETHERLINK_APK_NAME = 'MCDevBench-1.0.0.apk';
+export const BUNDLED_NETHERLINK_APK_NAME = 'MCDevBench-1.1.0.apk';
 
-/** 插件随附定制版 MCDevBench 连接器 APK 的 Android versionCode（1.0.0 模拟器开机自启 + 后台静默配对 + 测试存档损坏校验自愈 + 优雅退出刷盘 -> 23） */
-export const BUNDLED_NETHERLINK_VERSION_CODE = 23;
+/** 插件随附定制版 MCDevBench 连接器 APK 的 Android versionCode（1.1.0 世界重置地形核验 + 服务端明文脚本加载 + 离线暂停保护 -> 25） */
+export const BUNDLED_NETHERLINK_VERSION_CODE = 25;
 
 /** 当前桌面端配套的最新手机端连接器语义化版本号（低于此版本时提示更新至新版 MCDevBench 连接器） */
-export const BUNDLED_NETHERLINK_MIN_AGENT_VERSION = '1.0.0';
+export const BUNDLED_NETHERLINK_MIN_AGENT_VERSION = '1.1.0';
 
 /**
  * 判断设备上报的 agent_version 是否为旧版连接器（例如 v0.2.4 NetherLink MCDK）。
@@ -918,6 +924,53 @@ export function parseRemotePcAgentStatus(
         captureAvailable: typeof data.capture_available === 'boolean' ? data.capture_available : undefined,
         lastError,
     };
+}
+
+/** 安卓模拟器运行无限世界时隐藏卡顿提示弹窗的全局配置子键 */
+export const EMULATOR_HIDE_INFINITE_WORLD_WARNING_SETTING_KEY =
+    'androidEmulator.hideInfiniteWorldWarning';
+
+/**
+ * 解析工作区 `.mcdev.json` 原始文本对应的生效 `world_type`（0=旧世界, 1=无限世界, 2=超平坦世界；缺省为 2 超平坦世界）。
+ */
+export function resolveProjectEffectiveWorldType(
+    rawMcdevJsonText: string | undefined | null
+): number {
+    if (typeof rawMcdevJsonText !== 'string' || !rawMcdevJsonText.trim()) {
+        return 2;
+    }
+    try {
+        const parsed = jsonc.parse(rawMcdevJsonText, [], { allowTrailingComma: true }) as unknown;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            return 2;
+        }
+        const business = stripFingerprintWrapperOrField(parsed as Record<string, unknown>);
+        const rawType = business.world_type;
+        if (typeof rawType === 'number' && (rawType === 0 || rawType === 1 || rawType === 2)) {
+            return rawType;
+        }
+        if (typeof rawType === 'string' && /^[012]$/.test(rawType.trim())) {
+            return Number(rawType.trim());
+        }
+        return 2;
+    } catch {
+        return 2;
+    }
+}
+
+/**
+ * 判断跨端运行游戏时是否应当弹出安卓模拟器无限世界卡顿提示窗口。
+ */
+export function shouldPromptEmulatorInfiniteWorldWarning(options: {
+    readonly platform: string;
+    readonly hideWarning: boolean;
+    readonly rawMcdevJsonText?: string | null;
+    readonly promptInFlight?: boolean;
+}): boolean {
+    if (options.platform !== 'emulator' || options.hideWarning || options.promptInFlight) {
+        return false;
+    }
+    return resolveProjectEffectiveWorldType(options.rawMcdevJsonText) === 1;
 }
 
 /**

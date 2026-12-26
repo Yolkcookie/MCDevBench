@@ -293,6 +293,20 @@ def _nemc_notify_safaia_play_world(lid):
             except TypeError: _sf.on_play_world(lid)
             log.append('safaia_on_play_world=True')
     except Exception: pass
+def _read_level_generator(wdir):
+    if not wdir: return None
+    p = os.path.join(wdir, 'level.dat')
+    try:
+        with open(p, 'rb') as f:
+            data = f.read()
+        tag = '\x03\x09\x00Generator'
+        idx = data.find(tag)
+        if idx >= 0 and idx + len(tag) + 4 <= len(data):
+            import struct
+            return struct.unpack('<i', data[idx + len(tag):idx + len(tag) + 4])[0]
+    except Exception:
+        pass
+    return None
 def _nemc_enter_world():
     if _enter_state['done']: return
     _enter_state['done'] = True
@@ -301,13 +315,21 @@ def _nemc_enter_world():
         if hasattr(_rnmodule, 'closeRN'): _rnmodule.closeRN()
     except Exception: pass
     try:
-        import world
+        import world, shutil
         player_info = {'user_name': ')py"
             << PyEscapeSingle(world_config.player_info.user_name)
             << "', 'user_id': '"
             << PyEscapeSingle(world_config.player_info.user_id)
             << R"py('}
         matched_id, matched_name, matched_dir = _find_existing_world(target_wid)
+        if matched_id and matched_dir:
+            want_gen = 0 if wtype_name == 'old' else (2 if is_flat else 1)
+            actual_gen = _read_level_generator(matched_dir)
+            if actual_gen is not None and actual_gen != want_gen:
+                try: shutil.rmtree(matched_dir, True)
+                except Exception: pass
+                log.append('recreate_mismatch_gen=' + str(actual_gen) + '->' + str(want_gen))
+                matched_id, matched_name, matched_dir = None, None, None
         if matched_id:
             eff_rp = rp_names if rp_names is not None else _resolve_saved_packs(matched_dir, 'netease_world_resource_packs.json', 'resource_packs')
             eff_bp = bp_names if bp_names is not None else _resolve_saved_packs(matched_dir, 'netease_world_behavior_packs.json', 'behavior_packs')

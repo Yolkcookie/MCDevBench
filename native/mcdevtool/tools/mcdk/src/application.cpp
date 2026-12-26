@@ -156,24 +156,37 @@ mcdk::GameRunResult mcdk::startGame(const UserConfig& userConfig) {
         if (deployed) {
             std::cout << "[MCDK] [Game] 已从玩法地图源码部署运行时世界数据...\n";
         }
-    } else if (!std::filesystem::is_directory(worldsPath) || resetWorld) {
-        MCDevTool::removeAllNoFollow(worldsPath);
-        if (resetWorld) {
-            std::cout << "[MCDK] [Game] 世界已重置，正在创建新世界...\n";
-        }
-        std::filesystem::create_directories(worldsPath);
-        std::ofstream levelFile(worldsPath / "level.dat", std::ios::binary);
-        auto          levelDat = mcdk::createUserLevel(config.world);
-        levelFile.write(reinterpret_cast<const char*>(levelDat.data()), levelDat.size());
-        levelFile.close();
     } else {
-        // 更新level.dat的配置数据
-        if (mcdk::getEnvIsPluginEnv()) {
-            // 插件环境每次启动都要覆盖配置
-            MCDevTool::Level::updateLevelDatWorldDataInFile(worldsPath / "level.dat", std::nullopt, config.world.level);
+        const bool dirExists = std::filesystem::is_directory(worldsPath);
+        bool       generatorChanged = false;
+        if (dirExists && !resetWorld) {
+            const auto existingGen = MCDevTool::Level::tryReadLevelDatGeneratorInFile(worldsPath / "level.dat");
+            if (!existingGen.has_value()
+                || *existingGen != static_cast<int32_t>(config.world.level.worldType)) {
+                generatorChanged = true;
+            }
+        }
+        if (!dirExists || resetWorld || generatorChanged) {
+            MCDevTool::removeAllNoFollow(worldsPath);
+            if (resetWorld) {
+                std::cout << "[MCDK] [Game] 世界已重置，正在创建新世界...\n";
+            } else if (generatorChanged) {
+                std::cout << "[MCDK] [Game] 检测到世界类型变更，正在重新创建世界...\n";
+            }
+            std::filesystem::create_directories(worldsPath);
+            std::ofstream levelFile(worldsPath / "level.dat", std::ios::binary);
+            auto          levelDat = mcdk::createUserLevel(config.world);
+            levelFile.write(reinterpret_cast<const char*>(levelDat.data()), levelDat.size());
+            levelFile.close();
         } else {
-            // 非插件环境只更新时间戳
-            MCDevTool::Level::updateLevelDatLastPlayedInFile(worldsPath / "level.dat");
+            // 更新level.dat的配置数据
+            if (mcdk::getEnvIsPluginEnv()) {
+                // 插件环境每次启动都要覆盖配置
+                MCDevTool::Level::updateLevelDatWorldDataInFile(worldsPath / "level.dat", std::nullopt, config.world.level);
+            } else {
+                // 非插件环境只更新时间戳
+                MCDevTool::Level::updateLevelDatLastPlayedInFile(worldsPath / "level.dat");
+            }
         }
     }
 

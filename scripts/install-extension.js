@@ -67,7 +67,7 @@ function releaseInstalledExtensionLocks() {
     });
 }
 
-async function buildPackageAndInstall() {
+async function buildPackageAndInstall(skipInstall = false) {
     const pkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf8'));
     const baseLabel = String(pkg.displayName || 'MCDevBench').replace(/[^A-Za-z0-9._-]+/g, '') || 'MCDevBench';
     const vsixName = `${baseLabel}-${pkg.version}.vsix`;
@@ -79,10 +79,13 @@ async function buildPackageAndInstall() {
         IS_WIN ? 'vsce.cmd' : 'vsce'
     );
 
-    // 自动清理根目录下旧命名的 mcdev-tools-*.vsix 构建产物
+    // 自动清理根目录下旧命名的 mcdev-tools-*.vsix 与旧版本 MCDevBench-*.vsix 构建产物
     try {
         for (const entry of fs.readdirSync(ROOT_DIR)) {
-            if (/^mcdev-tools-.*\.vsix$/i.test(entry)) {
+            if (
+                /^mcdev-tools-.*\.vsix$/i.test(entry) ||
+                (/^mcdevbench-.*\.vsix$/i.test(entry) && entry.toLowerCase() !== vsixName.toLowerCase())
+            ) {
                 fs.rmSync(path.join(ROOT_DIR, entry), { force: true });
             }
         }
@@ -97,6 +100,11 @@ async function buildPackageAndInstall() {
     } else {
         const npxCmd = IS_WIN ? 'npx.cmd' : 'npx';
         await runCommand(npxCmd, ['@vscode/vsce', 'package', '--out', `"${vsixPath}"`]);
+    }
+
+    if (skipInstall) {
+        console.log(`[MCDevBench] 已完成打包（跳过本地 VS Code 覆盖安装）: ${vsixName}`);
+        return;
     }
 
     const codeCli = resolveCodeCli();
@@ -185,10 +193,11 @@ function startWatchMode() {
 
 async function main() {
     const isWatch = process.argv.includes('--watch');
+    const skipInstall = process.argv.includes('--no-install') || process.argv.includes('--package-only');
     if (isWatch) {
         startWatchMode();
     } else {
-        await buildPackageAndInstall();
+        await buildPackageAndInstall(skipInstall);
     }
 }
 

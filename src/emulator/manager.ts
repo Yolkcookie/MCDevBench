@@ -35,7 +35,6 @@ import {
     NETHERLINK_ADB_CONTROL_RECEIVER_COMPONENT,
     NETHERLINK_ADB_WAKE_ACTION,
     NETHERLINK_ANDROID_PACKAGE,
-    NETHERLINK_BOOT_RECEIVER_COMPONENT,
     isApkSignatureConflictError,
     parseDumpsysPackageVersionCode,
 } from '../netherlink/protocol';
@@ -1689,33 +1688,46 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
     }
 
     /**
-     * 无损修复因 QEMU 异常强杀导致的 `/data/system/environ/classpath` SELinux 上下文退化与 `BOOTCLASSPATH` 缺失问题（完整保留已安装游戏与用户数据）。
+     * 无损修复因 QEMU 异常强杀导致的 `/data/system/environ/classpath` SELinux 上下文退化、`BOOTCLASSPATH` 缺失
+     * 或 `/data/misc/apexdata/com.android.permission/access.abx` 二进制权限缓存截断损坏问题（完整保留已安装游戏与用户数据）。
      */
     private async tryRepairCorruptedClasspathEnviron(adbExe: string, serial: string): Promise<boolean> {
         const checkOut = await this.execCommand(
             adbExe,
-            ['-s', serial, 'logcat', '-b', 'crash', '-d', '-t', '30'],
+            ['-s', serial, 'logcat', '-b', 'crash', '-d', '-t', '40'],
             5000
         ).catch(() => null);
         const crashLog = checkOut ? checkOut.stdout : '';
-        if (!/BOOTCLASSPATH/i.test(crashLog)) {
+        const hasClasspathIssue = /BOOTCLASSPATH/i.test(crashLog);
+        const hasAccessAbxIssue = /com\.android\.permission\/access\.abx/i.test(crashLog);
+        if (!hasClasspathIssue && !hasAccessAbxIssue) {
             return false;
         }
         this.lastMessage = this.isZh
-            ? '检测到上次异常关闭遗留的系统环境变量索引损坏，正在自动无损修复...'
-            : 'Repairing Android boot classpath metadata after unclean shutdown...';
+            ? '检测到上次异常关闭遗留的系统启动索引损坏，正在自动无损修复...'
+            : 'Repairing Android boot metadata after unclean shutdown...';
         this.emitState();
 
-        await this.execCommand(adbExe, ['-s', serial, 'root'], 6000).catch(() => null);
-        await sleep(500);
-        const fixCmd = [
-            'rm -f /data/system/environ/classpath /data/system/environ/classpath.tmp',
-            'restorecon -RF /data/system/environ',
-            '/apex/com.android.sdkext/bin/derive_classpath',
-            'restorecon -RF /data/system/environ',
-            'sync',
-        ].join('; ');
-        const fixRes = await this.execCommand(adbExe, ['-s', serial, 'shell', fixCmd], 8000).catch(() => null);
+        await this.execCommand(adbExe, ['-s', serial, 'root'], 8000).catch(() => null);
+        await sleep(1500);
+        await this.execCommand(adbExe, ['-s', serial, 'wait-for-device'], 15_000).catch(() => null);
+        const steps: string[] = [];
+        if (hasClasspathIssue) {
+            steps.push(
+                'rm -f /data/system/environ/classpath /data/system/environ/classpath.tmp',
+                'restorecon -RF /data/system/environ',
+                '/apex/com.android.sdkext/bin/derive_classpath',
+                'restorecon -RF /data/system/environ'
+            );
+        }
+        if (hasAccessAbxIssue) {
+            steps.push(
+                'rm -f /data/misc/apexdata/com.android.permission/access.abx /data/misc/apexdata/com.android.permission/access.abx.reservecopy',
+                'restorecon -RF /data/misc/apexdata/com.android.permission'
+            );
+        }
+        steps.push('sync');
+        const fixRes = await this.execCommand(adbExe, ['-s', serial, 'shell', steps.join('; ')], 10_000).catch(() => null);
         if (!fixRes || fixRes.exitCode !== 0) {
             return false;
         }
@@ -1832,16 +1844,16 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
     }
 
     /**
-     * 在安卓模拟器中自动将连接器配置为开机自启、授予后台常驻白名单权限，并通过无界面后台广播拉起 :agent 前台服务（零屏幕闪烁）。
+     * 在安卓模拟器中自动解锁屏幕、授予悬浮窗与后台启动权限，并通过无界面后台广播拉起 :agent 前台服务（零屏幕闪烁）。
      */
     private async configureAndWakeConnectorInEmulator(adbExe: string, serial: string): Promise<void> {
         const shellCmd = [
+            `wm dismiss-keyguard 2>/dev/null || true`,
             `appops set ${NETHERLINK_PACKAGE} SYSTEM_ALERT_WINDOW allow`,
-            `appops set ${NETHERLINK_PACKAGE} POST_NOTIFICATIONS allow`,
+            `pm grant ${NETHERLINK_PACKAGE} android.permission.POST_NOTIFICATIONS 2>/dev/null || true`,
             `appops set ${NETHERLINK_PACKAGE} RUN_ANY_IN_BACKGROUND allow`,
             `dumpsys deviceidle whitelist +${NETHERLINK_PACKAGE}`,
             `cmd deviceidle tempwhitelist -d 60000 ${NETHERLINK_PACKAGE}`,
-            `pm enable ${NETHERLINK_BOOT_RECEIVER_COMPONENT}`,
             `am broadcast -a ${NETHERLINK_ADB_WAKE_ACTION} -n ${NETHERLINK_ADB_CONTROL_RECEIVER_COMPONENT} --include-stopped-packages`,
         ].join('; ');
         await this.execCommand(adbExe, ['-s', serial, 'shell', shellCmd], 10_000).catch(() => undefined);

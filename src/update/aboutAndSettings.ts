@@ -9,15 +9,17 @@ import {
     resetGlobalMcdevSettingsToDefault,
 } from '../config';
 import { BUNDLED_NETHERLINK_APK_NAME, NetherLinkManager, hasPairedNlkDevices } from '../netherlink';
+import { openChangelogPanel } from './changelogPanel';
 import { openVisualSettingsPanel } from './settingsPanel';
 import {
     MCDEVBENCH_GITHUB_URL,
     MCDEVBENCH_RELEASES_URL,
+    SKIPPED_EXTENSION_UPDATE_VERSION_KEY,
     UpdateCheckResult,
     checkLatestGithubRelease,
 } from './updateChecker';
 
-const BRAND_MIGRATION_NOTIFIED_KEY = 'mcdevbench.brandMigrationNotifiedVersion';
+export const BRAND_MIGRATION_NOTIFIED_KEY = 'mcdevbench.brandMigrationNotifiedVersion';
 const REBRAND_MILESTONE_VERSION = '0.3.0';
 
 let activeAboutPanel: vscode.WebviewPanel | undefined;
@@ -183,7 +185,8 @@ export async function runInteractiveCheckForUpdates(): Promise<UpdateCheckResult
  * 交互式恢复默认设置（带模态二次确认，支持仅重置全局设置或同时重置当前工作区 .mcdev.json）。
  */
 export async function runInteractiveResetDefaultSettings(
-    configStore?: McdevConfigStore
+    configStore?: McdevConfigStore,
+    context?: vscode.ExtensionContext
 ): Promise<void> {
     const isZh = vscode.env.language.toLowerCase().startsWith('zh');
     const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
@@ -211,6 +214,9 @@ export async function runInteractiveResetDefaultSettings(
     }
 
     await resetGlobalMcdevSettingsToDefault();
+    if (context) {
+        await context.globalState.update(SKIPPED_EXTENSION_UPDATE_VERSION_KEY, undefined);
+    }
 
     if (picked === resetBothLabel && workspaceFolder) {
         const cfgPath = path.join(workspaceFolder.uri.fsPath, '.mcdev.json');
@@ -279,6 +285,14 @@ export async function openGearMenuQuickPick(
                 : 'Check GitHub Releases for newer builds',
         },
         {
+            actionId: 'changelog',
+            label: isZh ? '$(book) 更新日志' : '$(book) Changelog',
+            description: `v${ver}`,
+            detail: isZh
+                ? '查看 MCDevBench 各版本功能更新与改进说明'
+                : 'View release notes and version history',
+        },
+        {
             actionId: 'reset',
             label: isZh ? '$(discard) 恢复默认设置' : '$(discard) Restore Default Settings',
             detail: isZh
@@ -313,8 +327,11 @@ export async function openGearMenuQuickPick(
         case 'update':
             await runInteractiveCheckForUpdates();
             break;
+        case 'changelog':
+            openChangelogPanel(context);
+            break;
         case 'reset':
-            await runInteractiveResetDefaultSettings(configStore);
+            await runInteractiveResetDefaultSettings(configStore, context);
             break;
         case 'about':
             openAboutAndLicensesPanel(context, 'about', configStore, netherLinkManager);
@@ -387,6 +404,9 @@ export function openAboutAndLicensesPanel(
                 void panel.webview.postMessage({ type: 'updateResult', result: res });
                 break;
             }
+            case 'openChangelog':
+                openChangelogPanel(context);
+                break;
             case 'openGithub':
                 void vscode.env.openExternal(vscode.Uri.parse(MCDEVBENCH_GITHUB_URL));
                 break;
@@ -587,6 +607,7 @@ function buildSimpleAboutAndLicenseHtml(params: {
         <p>网易《我的世界》ModSDK 多平台一体化 VS Code 研发工作台 —— 集成本地 PC 免启动器运行、PE 真机投屏、Win64 APK 动态转译器、安卓模拟器、远程 PC 联调、双端热重载、UI / Python / 原生性能剖析、低配机模拟与 AI MCP 调试桥。</p>
         <div class="actions">
           <button id="btnCheckUpdate">检查更新</button>
+          <button class="secondary" id="btnOpenChangelog">更新日志</button>
           <button class="secondary" id="btnOpenGithub">GitHub 仓库</button>
         </div>
       </div>
@@ -610,6 +631,9 @@ function buildSimpleAboutAndLicenseHtml(params: {
     const vscode = acquireVsCodeApi();
     document.getElementById('btnCheckUpdate').addEventListener('click', () => {
       vscode.postMessage({ action: 'checkUpdate' });
+    });
+    document.getElementById('btnOpenChangelog').addEventListener('click', () => {
+      vscode.postMessage({ action: 'openChangelog' });
     });
     document.getElementById('btnOpenGithub').addEventListener('click', () => {
       vscode.postMessage({ action: 'openGithub' });

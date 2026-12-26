@@ -41,13 +41,24 @@ bool isUuid(const std::string& text) {
     return true;
 }
 
+bool isStandardPackContainerName(std::string_view name) {
+    return name == "behavior_packs" || name == "resource_packs"
+        || name == "development_behavior_packs" || name == "development_resource_packs";
+}
+
 // manifest.json → 包类型与 uuid
 Result<std::pair<std::string, std::string>> readManifest(const fs::path& manifest) {
     std::ifstream in(manifest, std::ios::binary);
     if (!in) {
         return makeError(ErrorCode::invalid_argument, "Cannot read " + pathToUtf8(manifest));
     }
-    const auto document = json::parse(in, nullptr, false, true); // 网易的 manifest 有时带注释
+    std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::string_view body(raw);
+    if (body.size() >= 3 && static_cast<unsigned char>(body[0]) == 0xEF
+        && static_cast<unsigned char>(body[1]) == 0xBB && static_cast<unsigned char>(body[2]) == 0xBF) {
+        body.remove_prefix(3);
+    }
+    const auto document = json::parse(body.begin(), body.end(), nullptr, false, true); // 网易的 manifest 有时带注释或 BOM
     if (!document.is_object() || !document.contains("modules") || !document["modules"].is_array()) {
         return makeError(ErrorCode::invalid_argument, pathToUtf8(manifest) + " is not a pack manifest (no modules array)");
     }
@@ -109,9 +120,23 @@ Result<std::vector<ModPack>> scanModDir(const fs::path& input, HashCache* cache)
     }
     std::vector<fs::path> children;
     for (const auto& entry : fs::directory_iterator(dir, error)) {
-        if (entry.is_directory(error) && fs::is_regular_file(entry.path() / "manifest.json", error)
-            && !skipEntry({}, pathToUtf8(entry.path().filename()), true)) {
+        if (!entry.is_directory(error)) {
+            continue;
+        }
+        const auto childName = pathToUtf8(entry.path().filename());
+        if (skipEntry({}, childName, true)) {
+            continue;
+        }
+        if (fs::is_regular_file(entry.path() / "manifest.json", error)) {
             children.push_back(entry.path());
+        } else if (isStandardPackContainerName(childName)) {
+            for (const auto& nested : fs::directory_iterator(entry.path(), error)) {
+                if (nested.is_directory(error)
+                    && fs::is_regular_file(nested.path() / "manifest.json", error)
+                    && !skipEntry({}, pathToUtf8(nested.path().filename()), true)) {
+                    children.push_back(nested.path());
+                }
+            }
         }
     }
     std::sort(children.begin(), children.end());
@@ -132,6 +157,39 @@ Result<std::vector<ModPack>> scanModDir(const fs::path& input, HashCache* cache)
                          "Point nlk sync at a pack directory (with manifest.json) or at a directory whose subdirectories are packs");
     }
     return packs;
+}
+
+bool hasModManifestCandidate(const fs::path& input) {
+    std::error_code error;
+    const auto      dir = fs::weakly_canonical(input, error);
+    if (error || !fs::is_directory(dir, error)) {
+        return false;
+    }
+    if (fs::is_regular_file(dir / "manifest.json", error)) {
+        return true;
+    }
+    for (const auto& entry : fs::directory_iterator(dir, error)) {
+        if (!entry.is_directory(error)) {
+            continue;
+        }
+        const auto childName = pathToUtf8(entry.path().filename());
+        if (skipEntry({}, childName, true)) {
+            continue;
+        }
+        if (fs::is_regular_file(entry.path() / "manifest.json", error)) {
+            return true;
+        }
+        if (isStandardPackContainerName(childName)) {
+            for (const auto& nested : fs::directory_iterator(entry.path(), error)) {
+                if (nested.is_directory(error)
+                    && fs::is_regular_file(nested.path() / "manifest.json", error)
+                    && !skipEntry({}, pathToUtf8(nested.path().filename()), true)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
 }
 
 Result<std::vector<ModPack>> scanModDirs(const std::vector<fs::path>& dirs, HashCache* cache) {

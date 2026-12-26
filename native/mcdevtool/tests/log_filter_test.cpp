@@ -65,11 +65,53 @@ namespace {
             "launch game time"
         );
         require(filter.shouldHide("[Python] OperationHistoryFactory Reset", false), "OperationHistoryFactory Reset");
-        require(
-            filter.shouldHide("[Python] [2026-12-23 22:35:06,894] [INFO] cpp Call: event:updateResolution()", false),
-            "updateResolution"
-        );
+        require(filter.shouldHide("[Python] [2026-12-23 22:35:06,894] [INFO] cpp Call: event:updateResolution()", false), "updateResolution");
         require(filter.shouldHide("[Python] PostProcessOperations Call", false), "PostProcessOperations Call");
+        require(filter.shouldHide("BlockTexture Call", false), "BlockTexture Call");
+        require(filter.shouldHide("common_str1: 1", false), "salog common_str1");
+        require(filter.shouldHide("main_type: performance_opt", false), "salog performance_opt");
+        require(filter.shouldHide("sub_type: launch_game", false), "salog launch_game");
+        require(filter.shouldHide("operate_type: switch", false), "salog operate_type switch");
+        require(
+            filter.shouldHide(
+                "[2026-12-27 00:08:28,829] [WARNING][Engine] PlayerVipMgr _getTryOnInfo failed: 'NoneType' object has no attribute 'lottery_mgr_old'",
+                false
+            ),
+            "pe vip lottery_mgr_old warning"
+        );
+        require(filter.shouldHide("[red_point] WARNING: func_id=107 重复注册", false), "red_point duplicate register");
+        require(
+            filter.shouldHide("[2026-12-27 00:09:21,332] [WARNING][Engine] _ShowPetToast skipped, ui_mgr is None, msg: test", false),
+            "pet toast skipped offline warning"
+        );
+        require(
+            filter.shouldHide(
+                "[2026-12-27 00:13:22,111] [ERROR][Developer] uimanager _node_remove except :  'NoneType' object has no attribute 'remove'",
+                true
+            ),
+            "offline uimanager _node_remove pseudo error"
+        );
+        require(filter.shouldHide("GetGameTipConfig Failure", false), "offline GetGameTipConfig Failure");
+        require(
+            filter.shouldHide("[2026-12-27 00:06:00,244] [INFO] [mcs_log] [MCSSafaia] on_world_prepared error 'NoneType' object has no attribute 'send'", false),
+            "MCSSafaia offline log"
+        );
+        require(
+            filter.shouldHide("[Python] [2026-12-27 00:06:49,434] [INFO] init_graphics_default_level cacheLevel 2, cur user level 3", false),
+            "init_graphics_default_level"
+        );
+        require(
+            filter.shouldHide("[Python] [2026-12-27 00:06:49,450] [INFO] ClientChunk:Server Set Client Chunk Open State : True", false),
+            "ClientChunk Open State"
+        );
+        require(filter.shouldHide("construct shareables definition", false), "construct shareables definition");
+        require(filter.shouldHide("entity type str server entity not exists", false), "entity type str server entity not exists");
+        require(
+            filter.shouldHide("[MinecraftPE] [-----NativeJSCall-----] Python Return !!!! {\"ret\": \"hud.hud_screen\"}", false),
+            "NativeJSCall noise"
+        );
+        require(filter.shouldHide("[Minecraft] NO LOG FILE! - DBStorage - Compaction Starting...", false), "Bedrock NO LOG FILE noise");
+        require(filter.shouldHide("[Minecraft] MinecraftGame::init && MinecraftGame::setSize!", false), "MinecraftGame init size noise");
 
         // 模组业务日志、[INFO][Developer] 下的真实 UI 警告/错误与 Python 异常堆栈必须完整保留
         require(

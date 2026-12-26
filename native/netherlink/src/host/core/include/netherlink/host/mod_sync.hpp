@@ -22,9 +22,12 @@ struct ModPack {
     std::vector<FileEntry> files; // 不含隐藏文件、__pycache__、*.pyc / *.pyo
 };
 
-// dir 本身是一个包（有 manifest.json），或者它的直接子目录是包（例如 MCDK 工程的 behavior_pack_x、resource_pack_x）。
+// dir 本身是一个包（有 manifest.json），或者它的直接子目录/标准容器子目录是包（例如 behavior_pack_x、behavior_packs/*）。
 // cache 非空时用它跳过大小与修改时间都没变的文件。
 [[nodiscard]] Result<std::vector<ModPack>> scanModDir(const std::filesystem::path& dir, HashCache* cache = nullptr);
+
+// 快速检查目录下是否存在候选模组包 manifest.json（用于无 .mcdev.json 工作区启动时的隐式模组自动发现）。
+[[nodiscard]] bool hasModManifestCandidate(const std::filesystem::path& dir);
 
 // 多个 Mod 目录（与 MCDevTool 的 included_mod_dirs 相同）：各自按 scanModDir 扫描后合并。
 // 同一个目录给了两次只算一次；不同目录里出现同一个 uuid 的包时报错（否则一个会覆盖另一个）。

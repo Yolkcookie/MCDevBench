@@ -1029,7 +1029,8 @@ private:
                          {"agent_version", record.link.value("agent_version", "")},
                          {"remote", record.link.value("remote", "")}, {"rtt_ms", record.link.value("rtt_ms", json(nullptr))},
                          {"route", record.online ? record.link.value("route", json(nullptr)) : json(nullptr)},
-                         {"game", {{"phase", game.value("phase", "none")}, {"session", game.value("session", json(nullptr))},
+                         {"game", {{"phase", game.value("phase", "none")}, {"stage", game.value("stage", "")},
+                                   {"session", game.value("session", json(nullptr))},
                                    {"world_id", game.value("world_id", json(nullptr))}, {"world_epoch", game.value("world_epoch", 0)}}}};
             if (!record.platform.empty()) {
                 item["platform"] = record.platform;

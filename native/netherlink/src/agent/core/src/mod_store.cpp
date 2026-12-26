@@ -310,22 +310,48 @@ public:
     }
 
     // 有则更新、无则创建存档配置（MCDevTool 工程的 .mcdev.json 每次都会下发）：只改给出的选项，保留启用的包。
-    // 种子与地形类型只在第一次生成存档数据时生效；游戏规则每次进入存档时由进世界脚本写入。
+    // 种子与地形类型只在第一次生成存档数据时生效；若已有存档的地形类型发生变化则自动标记需重建。
     Result<json> configureWorld(const json& params) {
         const auto id = params.value("id", "");
         if (!isWorldId(id)) {
             return makeError(ErrorCode::invalid_argument, "World id must be 1-64 letters, digits, '_', '-' or '.': " + id);
         }
         std::error_code error;
-        const bool      existed = fs::exists(worldConfigFile(id), error);
-        auto            config  = readWorld(id);
+        const bool      existed      = fs::exists(worldConfigFile(id), error);
+        const bool      hadWorldData = !worldDirs(id).empty();
+        const auto      rawOld       = existed ? readJsonFile(worldConfigFile(id)) : json();
+        auto            config       = readWorld(id);
         if (auto applied = applyWorldOptions(config, params); !applied) {
             return std::move(applied).error();
+        }
+        bool recreateRequired = false;
+        const std::string newType = config.value("type", std::string("flat"));
+        if (rawOld.is_object()) {
+            const std::string prevCreatedType =
+                rawOld.contains("_created_type") && rawOld["_created_type"].is_string()
+                    ? rawOld["_created_type"].get<std::string>()
+                    : std::string();
+            const std::string prevConfiguredType =
+                rawOld.contains("type") && rawOld["type"].is_string()
+                    ? rawOld["type"].get<std::string>()
+                    : std::string();
+            if ((!prevCreatedType.empty() && prevCreatedType != newType)
+                || (prevCreatedType.empty() && !prevConfiguredType.empty() && prevConfiguredType != newType)) {
+                config["_pending_reset"] = true;
+                recreateRequired         = true;
+            }
+        } else if (hadWorldData && params.contains("type")) {
+            // 磁盘上已有未受配置跟踪的旧存档目录，下发显式地形类型时交由启动脚本核验或由上层重建
+            recreateRequired = true;
         }
         if (auto saved = writeJsonFile(worldConfigFile(id), config); !saved) {
             return std::move(saved).error();
         }
-        return json{{"world", std::move(config)}, {"created", !existed}};
+        return json{
+            {"world", std::move(config)},
+            {"created", !existed},
+            {"recreate_required", recreateRequired},
+        };
     }
 
     static Result<void> applyWorldOptions(json& config, const json& params) {
@@ -384,7 +410,16 @@ public:
         if (!id) {
             return std::move(id).error();
         }
-        return json{{"id", id.value()}, {"removed_paths", deleteWorldData(id.value())}};
+        auto            removed = deleteWorldData(id.value());
+        std::error_code error;
+        const auto      cfgFile = worldConfigFile(id.value());
+        if (fs::is_regular_file(cfgFile, error)) {
+            auto config = readWorld(id.value());
+            config["_pending_reset"] = true;
+            config.erase("_created_type");
+            (void)writeJsonFile(cfgFile, config);
+        }
+        return json{{"id", id.value()}, {"removed_paths", std::move(removed)}};
     }
 
 private:
@@ -401,11 +436,23 @@ private:
 
     std::vector<fs::path> worldDirs(const std::string& id) const {
         std::vector<fs::path> dirs;
+        std::set<std::string> seen;
         std::error_code       error;
+        const auto            leaf = pathFromUtf8(id);
         for (const auto& root : options_.worldRoots) {
-            auto dir = root / "minecraftWorlds" / pathFromUtf8(id);
-            if (fs::is_directory(dir, error)) {
-                dirs.push_back(std::move(dir));
+            const fs::path candidates[] = {
+                root / "minecraftWorlds" / leaf,
+                root / "games" / "com.netease" / "minecraftWorlds" / leaf,
+                root / "sharing" / "minecraftWorlds" / leaf,
+            };
+            for (const auto& dir : candidates) {
+                if (fs::is_directory(dir, error)) {
+                    const auto canon = pathToUtf8(fs::weakly_canonical(dir, error));
+                    if (seen.insert(canon.empty() ? pathToUtf8(dir) : canon).second) {
+                        dirs.push_back(dir);
+                    }
+                }
+                error.clear();
             }
         }
         return dirs;

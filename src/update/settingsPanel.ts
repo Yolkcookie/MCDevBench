@@ -8,13 +8,19 @@ import {
     getMcdevSetting,
     updateMcdevSetting,
 } from '../config';
+import { HIDE_CHANGELOG_ON_UPDATE_SETTING_KEY } from './changelogCore';
+import { EMULATOR_HIDE_INFINITE_WORLD_WARNING_SETTING_KEY } from '../netherlink/protocol';
 import { PC_DEVPACK_HIDE_NOTIFICATION_SETTING_KEY } from './pcDevpackUpdateChecker';
+import { EXTENSION_HIDE_UPDATE_NOTIFICATION_SETTING_KEY } from './updateChecker';
 
 let activeSettingsPanel: vscode.WebviewPanel | undefined;
 
 interface VisualSettingsSnapshot {
     readonly embedByDefault: boolean;
+    readonly hideChangelogOnUpdate: boolean;
+    readonly hideExtensionUpdateNotification: boolean;
     readonly hidePcUpdateNotification: boolean;
+    readonly hideEmulatorInfiniteWorldWarning: boolean;
     readonly logFilterMode: 'exclude' | 'include';
     readonly logFilterIgnoreCase: boolean;
     readonly logFilterRules: readonly LogFilterRule[];
@@ -24,7 +30,16 @@ function collectVisualSettingsSnapshot(): VisualSettingsSnapshot {
     const global = getGlobalSettings();
     return {
         embedByDefault: getMcdevSetting<boolean>('viewport.embedByDefault', true),
+        hideChangelogOnUpdate: getMcdevSetting<boolean>(HIDE_CHANGELOG_ON_UPDATE_SETTING_KEY, false),
+        hideExtensionUpdateNotification: getMcdevSetting<boolean>(
+            EXTENSION_HIDE_UPDATE_NOTIFICATION_SETTING_KEY,
+            false
+        ),
         hidePcUpdateNotification: getMcdevSetting<boolean>(PC_DEVPACK_HIDE_NOTIFICATION_SETTING_KEY, false),
+        hideEmulatorInfiniteWorldWarning: getMcdevSetting<boolean>(
+            EMULATOR_HIDE_INFINITE_WORLD_WARNING_SETTING_KEY,
+            false
+        ),
         logFilterMode: global.logFilter.mode,
         logFilterIgnoreCase: global.logFilter.ignoreCase,
         logFilterRules: global.logFilter.rules,
@@ -160,8 +175,17 @@ async function applyFieldChange(key: string, value: unknown): Promise<void> {
         case 'embedByDefault':
             await updateMcdevSetting('viewport.embedByDefault', Boolean(value), true);
             break;
+        case 'hideChangelogOnUpdate':
+            await updateMcdevSetting(HIDE_CHANGELOG_ON_UPDATE_SETTING_KEY, Boolean(value), false);
+            break;
+        case 'hideExtensionUpdateNotification':
+            await updateMcdevSetting(EXTENSION_HIDE_UPDATE_NOTIFICATION_SETTING_KEY, Boolean(value), false);
+            break;
         case 'hidePcUpdateNotification':
             await updateMcdevSetting(PC_DEVPACK_HIDE_NOTIFICATION_SETTING_KEY, Boolean(value), false);
+            break;
+        case 'hideEmulatorInfiniteWorldWarning':
+            await updateMcdevSetting(EMULATOR_HIDE_INFINITE_WORLD_WARNING_SETTING_KEY, Boolean(value), false);
             break;
         case 'logFilterMode':
             await updateMcdevSetting('logFilter.mode', value === 'include' ? 'include' : 'exclude', 'exclude');
@@ -401,13 +425,34 @@ function buildVisualSettingsHtml(initial: VisualSettingsSnapshot): string {
     </div>
 
     <div class="section">
-      <h2>更新通知</h2>
+      <h2>更新通知与日志</h2>
       <div class="setting-row">
         <div class="setting-info">
-          <div class="setting-title">不显示更新通知</div>
+          <div class="setting-title">更新后不自动打开更新日志</div>
+          <div class="setting-desc">开启后每次扩展更新至新版本时不再自动打开更新日志页面（仍可在右上角设置菜单或关于页手动查看）</div>
+        </div>
+        <div class="setting-ctrl"><input type="checkbox" id="chk_hideChangelogOnUpdate" /></div>
+      </div>
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="setting-title">不显示扩展更新通知</div>
+          <div class="setting-desc">开启后不再自动检测 MCDevBench 扩展版本更新（默认在每次启动及每隔半小时检查一次 GitHub 新版本）</div>
+        </div>
+        <div class="setting-ctrl"><input type="checkbox" id="chk_hideExtensionUpdateNotification" /></div>
+      </div>
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="setting-title">不显示 PC 开发包更新通知</div>
           <div class="setting-desc">开启后不再检测 PC 开发包版本更新（默认在每次启动及每隔半小时检查一次新版本，不下载版本包）</div>
         </div>
         <div class="setting-ctrl"><input type="checkbox" id="chk_hidePcUpdateNotification" /></div>
+      </div>
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="setting-title">不显示安卓模拟器无限世界卡顿提示</div>
+          <div class="setting-desc">开启后使用安卓模拟器运行无限世界时不再弹出卡顿提示窗口</div>
+        </div>
+        <div class="setting-ctrl"><input type="checkbox" id="chk_hideEmulatorInfiniteWorldWarning" /></div>
       </div>
     </div>
 
@@ -541,9 +586,21 @@ function buildVisualSettingsHtml(initial: VisualSettingsSnapshot): string {
       embedEl.checked = Boolean(state.embedByDefault);
       embedEl.onchange = () => sendField('embedByDefault', embedEl.checked);
 
+      const hideChangelogEl = document.getElementById('chk_hideChangelogOnUpdate');
+      hideChangelogEl.checked = Boolean(state.hideChangelogOnUpdate);
+      hideChangelogEl.onchange = () => sendField('hideChangelogOnUpdate', hideChangelogEl.checked);
+
+      const hideExtUpdateEl = document.getElementById('chk_hideExtensionUpdateNotification');
+      hideExtUpdateEl.checked = Boolean(state.hideExtensionUpdateNotification);
+      hideExtUpdateEl.onchange = () => sendField('hideExtensionUpdateNotification', hideExtUpdateEl.checked);
+
       const hidePcUpdateEl = document.getElementById('chk_hidePcUpdateNotification');
       hidePcUpdateEl.checked = Boolean(state.hidePcUpdateNotification);
       hidePcUpdateEl.onchange = () => sendField('hidePcUpdateNotification', hidePcUpdateEl.checked);
+
+      const hideEmuInfWarnEl = document.getElementById('chk_hideEmulatorInfiniteWorldWarning');
+      hideEmuInfWarnEl.checked = Boolean(state.hideEmulatorInfiniteWorldWarning);
+      hideEmuInfWarnEl.onchange = () => sendField('hideEmulatorInfiniteWorldWarning', hideEmuInfWarnEl.checked);
 
       const ignoreEl = document.getElementById('chk_logFilterIgnoreCase');
       ignoreEl.checked = Boolean(state.logFilterIgnoreCase);

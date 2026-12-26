@@ -57,7 +57,7 @@ namespace {
     namespace fs = std::filesystem;
 
     constexpr const char* BridgeName               = "MCDevBench Jump-Host MCP Bridge (MCDB)";
-    constexpr const char* BridgeVersion            = "1.0.0";
+    constexpr const char* BridgeVersion            = "1.1.0";
     constexpr const char* DefaultHost              = "localhost";
     constexpr int         DefaultPort              = 19133;
     constexpr int         DefaultHostDaemonPort    = 19134;

@@ -167,6 +167,8 @@ export function buildEffectiveRuntimeConfig(
         included_mod_dirs: resolvedModDirs,
         world_name: effectiveWorldName,
         world_folder_name: effectiveWorldFolder,
+        world_type: typeof userConfig.world_type === 'number' ? userConfig.world_type : 2,
+        game_mode: typeof userConfig.game_mode === 'number' ? userConfig.game_mode : 1,
         reset_world: userConfig.reset_world ?? true,
         auto_join_game: userConfig.auto_join_game ?? true,
         include_debug_mod: userConfig.include_debug_mod ?? true,
@@ -362,5 +364,67 @@ export async function resolveMcdkLaunchArgs(
     }
     return args;
 }
+
+export interface NlkRuntimeConfigSnapshot {
+    readonly configPath: string;
+    readonly effectiveResetWorld: boolean;
+    readonly worldFolderName: string;
+}
+
+/**
+ * 为跨端 CLI (nlk launch / nlk sync) 生成合成默认项后的外部运行时配置：
+ * 确保工作区无 .mcdev.json 或被精简裁剪默认值后，PE 端（安卓模拟器、真机、转译器、远程 PC）
+ * 获得的存档名、地形类型（默认超平坦）、每次启动重置世界（默认 true）与侧边栏 UI 及 PC 端完全一致。
+ */
+export async function writeNlkRuntimeConfig(
+    workspacePath: string,
+    fallbackWorkspaceName?: string
+): Promise<NlkRuntimeConfigSnapshot> {
+    let config: McdevConfig = {};
+    try {
+        const reconciled = await reconcileProjectMcdevJsonOnDisk(workspacePath);
+        if (reconciled.configExists && reconciled.rawText) {
+            const report = inspectMcdevJsonCompatibility(reconciled.rawText, workspacePath);
+            if (!report.hasSyntaxError) {
+                config = report.config;
+            }
+        }
+    } catch {
+        // 配置文件不存在或已被清理时按默认配置合成
+    }
+
+    const folderLabel = fallbackWorkspaceName || path.basename(workspacePath);
+    const runtimeConfig = buildEffectiveRuntimeConfig(config, folderLabel, false);
+    const cleanedPlugins = stripLegacyLogFilterPlugin(runtimeConfig.plugins);
+    if (cleanedPlugins && cleanedPlugins.length > 0) {
+        runtimeConfig.plugins = cleanedPlugins;
+    } else {
+        delete runtimeConfig.plugins;
+    }
+
+    const runtimeDir = resolveMcdkRuntimeConfigDir();
+    await fs.promises.mkdir(runtimeDir, { recursive: true });
+    void pruneExpiredRuntimeConfigs(runtimeDir);
+
+    const workspaceHash = crypto
+        .createHash('sha1')
+        .update(process.platform === 'win32' ? path.resolve(workspacePath).toLowerCase() : path.resolve(workspacePath))
+        .digest('hex')
+        .slice(0, 12);
+    runtimeConfigSeq += 1;
+    const uniqueSuffix = `${process.pid}-${Date.now().toString(36)}-${runtimeConfigSeq}`;
+    const runtimeConfigPath = path.join(runtimeDir, `nlk-runtime-${workspaceHash}-${uniqueSuffix}.json`);
+    await fs.promises.writeFile(runtimeConfigPath, JSON.stringify(runtimeConfig, null, 4), 'utf8');
+
+    return {
+        configPath: runtimeConfigPath,
+        effectiveResetWorld: runtimeConfig.reset_world !== false,
+        worldFolderName:
+            typeof runtimeConfig.world_folder_name === 'string' && runtimeConfig.world_folder_name.trim()
+                ? runtimeConfig.world_folder_name.trim()
+                : sanitizeWorldFolderName(folderLabel),
+    };
+}
+
 
 const notifiedLegacyMcdkPaths = new Set<string>();

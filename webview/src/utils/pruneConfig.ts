@@ -6,7 +6,7 @@ import { McdevData, McdevGameRules } from '../types';
 const TOP_LEVEL_SCALAR_DEFAULTS: Record<string, unknown> = {
   log_protocol: 0,
   world_seed: null,
-  world_type: 1,
+  world_type: 2,
   game_mode: 1,
   reset_world: true,
   auto_join_game: true,

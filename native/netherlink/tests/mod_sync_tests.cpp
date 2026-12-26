@@ -199,10 +199,24 @@ void scanFindsPacks() {
     // 直接指向一个包也可以
     auto single = nl::host::scanModDir(fixture.mod / "RP");
     CHECK(single.ok() && single.value().size() == 1 && single.value()[0].type == "resource");
+    CHECK(nl::host::hasModManifestCandidate(fixture.mod));
+    CHECK(nl::host::hasModManifestCandidate(fixture.mod / "RP"));
+
+    // 二级标准容器目录（behavior_packs/* + resource_packs/*）与 UTF-8 BOM manifest.json
+    const auto containerDir = fixture.root / "container_layout";
+    writeFile(containerDir / "behavior_packs" / "bp_one" / "manifest.json", std::string("\xEF\xBB\xBF") + manifest(kBpUuid, "data"));
+    writeFile(containerDir / "resource_packs" / "rp_one" / "manifest.json", std::string("\xEF\xBB\xBF") + manifest(kRpUuid, "resources"));
+    CHECK(nl::host::hasModManifestCandidate(containerDir));
+    auto containerPacks = nl::host::scanModDir(containerDir);
+    CHECK(containerPacks.ok() && containerPacks.value().size() == 2);
+    CHECK(containerPacks.value()[0].type == "behavior" && containerPacks.value()[0].name == kBp);
+    CHECK(containerPacks.value()[1].type == "resource" && containerPacks.value()[1].name == kRp);
 
     CHECK(!nl::host::scanModDir(fixture.root / "missing").ok());
+    CHECK(!nl::host::hasModManifestCandidate(fixture.root / "missing"));
     fs::create_directories(fixture.root / "empty");
     CHECK(!nl::host::scanModDir(fixture.root / "empty").ok());
+    CHECK(!nl::host::hasModManifestCandidate(fixture.root / "empty"));
 
     // 没有 uuid、两个包 uuid 相同：报错
     writeFile(fixture.root / "nouuid" / "manifest.json", R"({"modules":[{"type":"data"}]})");
@@ -365,13 +379,18 @@ void packsBelongToWorlds() {
     // 另一个存档也启用同一个行为包；删掉 titan 时包还在用，不删
     fixture.sync("other", nullptr, fixture.mod / "BP");
     writeFile(fixture.external / "minecraftWorlds" / "titan" / "level.dat", "x");
+    writeFile(fixture.external / "games" / "com.netease" / "minecraftWorlds" / "titan" / "level.dat", "x");
+    writeFile(fixture.external / "sharing" / "minecraftWorlds" / "titan" / "level.dat", "x");
     fixture.phone->setGame({{"phase", "in_world"}, {"world_id", "titan"}});
     CHECK(!fixture.call("world.remove", {{"id", "titan"}}).ok()); // 正在使用
     CHECK(!fixture.call("world.reset", {{"id", "titan"}}).ok());
     fixture.phone->setGame({{"phase", "exited"}, {"world_id", "titan"}});
     CHECK(fixture.call("world.reset", {{"id", "titan"}}).ok());
     CHECK(!fs::exists(fixture.external / "minecraftWorlds" / "titan"));
-    CHECK(fs::exists(fixture.phoneDir / "nl" / "worlds" / "titan.json")); // reset 保留配置
+    CHECK(!fs::exists(fixture.external / "games" / "com.netease" / "minecraftWorlds" / "titan"));
+    CHECK(!fs::exists(fixture.external / "sharing" / "minecraftWorlds" / "titan"));
+    CHECK(fs::exists(fixture.phoneDir / "nl" / "worlds" / "titan.json")); // reset 保留配置并标记待重置
+    CHECK(fixture.worldConfig("titan").value("_pending_reset", false) == true);
     const auto removed = fixture.call("world.remove", {{"id", "titan"}});
     CHECK(removed.ok());
     CHECK(removed.value()["removed_packs"].size() == 1); // 资源包只有 titan 用
@@ -531,10 +550,14 @@ void configureWorlds() {
     // 已启用的包保留，只改给出的选项
     fixture.sync("MC_DEV_WORLD");
     auto second = fixture.call("world.configure", {{"id", "MC_DEV_WORLD"}, {"game_mode", "creative"}});
-    CHECK(second.ok() && second.value()["created"] == false);
+    CHECK(second.ok() && second.value()["created"] == false && second.value().value("recreate_required", false) == false);
     const auto config = fixture.worldConfig("MC_DEV_WORLD");
     CHECK(config["game_mode"] == "creative" && config["type"] == "infinite" && config["seed"] == "42" && config["name"] == "Dev");
     CHECK(config["behavior_packs"] == json::array({kBp}));
+    // 切换地形生成器类型（infinite -> flat）应自动标记需重建存档
+    auto typeChanged = fixture.call("world.configure", {{"id", "MC_DEV_WORLD"}, {"type", "flat"}});
+    CHECK(typeChanged.ok() && typeChanged.value().value("recreate_required", false) == true);
+    CHECK(fixture.worldConfig("MC_DEV_WORLD").value("_pending_reset", false) == true);
     CHECK(!fixture.call("world.configure", {{"id", "bad id"}}).ok());
     CHECK(!fixture.call("world.configure", {{"id", "x"}, {"type", "cube"}}).ok());
 }

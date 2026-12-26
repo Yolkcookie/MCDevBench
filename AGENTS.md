@@ -8,7 +8,7 @@
 - `native/netherlink/`：跨端联机与远程 PC 调试桥 `nlk.exe`（C++20）、Win64 ARM64→x64 APK 动态转译器 `nl_apk_host.exe` / `nl_guest_dynarmic.dll` 及手机端连接器 `MCDevBench`（Android / JNI）源码。
 - `native/nemc-dev-runner/`：动态转译器「虚拟内存映射」引擎 `nemc-dev-runner.exe`（C++20）源码。
 - `native/tracy-bridge/`：Tracy 原生性能采样桥接组件源码。
-- `bin/`：随 VSIX 打包分发的编译后产物（`bin/native/windows/x64/mcdk.exe`、`mcdk-api.dll`、`gpu_hook.dll`、`nlk.exe`、`nl_apk_host.exe`、`nl_guest_dynarmic.dll`、`nemc-dev-runner.exe` 及 `bin/android/MCDevBench-1.0.0.apk` 等）。
+- `bin/`：随 VSIX 打包分发的编译后产物（`bin/native/windows/x64/mcdk.exe`、`mcdk-api.dll`、`gpu_hook.dll`、`nlk.exe`、`nl_apk_host.exe`、`nl_guest_dynarmic.dll`、`nemc-dev-runner.exe` 及 `bin/android/MCDevBench-1.1.0.apk` 等）。
 
 ## UI 与术语硬性约束（强制）
 
@@ -45,3 +45,4 @@
    （Windows PowerShell 5.1 下请调用 `npm.cmd` 而非 `npm`，避免 `.ps1` 执行策略拦截。）
 3. 若修改涉及后端逻辑或测试代码，一并执行 `npm.cmd run test:host-bridge` 确保所有单元测试通过。
 4. 在最终回复中明确告知用户扩展已重新编译打包并覆盖安装到 VS Code（提醒在 VS Code 中执行 `Developer: Reload Window` / 重载窗口即可生效）。
+5. **推送 Git 时的例外约定**：每次向 Git 远端推送（或升级版本打包推送）时，**仅编译打包生成最新 `.vsix` 与连接器 `.apk`，无需自动覆盖安装到本地 VS Code**，以便本地保留旧版本直接测试扩展的在线检查更新与升级后自动打开更新日志机制。

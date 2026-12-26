@@ -272,7 +272,11 @@ for _pm_name in ('mod.client.appmgr.pauseScreenMgr', 'client.appmgr.pauseScreenM
             if callable(_orig_create_ps):
                 def _mk_ps(_orig):
                     def _nemc_create_ps(self, *a, **kw):
-                        _r = _orig(self, *a, **kw)
+                        try:
+                            _r = _orig(self, *a, **kw)
+                        except AttributeError as _ae:
+                            if 'local_game_mgr' in str(_ae): return None
+                            raise
                         try:
                             _nd = getattr(self, 'mNode', None)
                             if _nd is not None:

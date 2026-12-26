@@ -12,6 +12,7 @@ import {
     updateMcdevSetting,
 } from '../config';
 import { McdkProcessManager, ParsedLogLine } from '../runtime';
+import { writeNlkRuntimeConfig } from '../utils';
 import {
     capturePcMinecraftWindowFrame,
     postPcMinecraftWindowInput,
@@ -20,12 +21,12 @@ import {
     BUNDLED_NETHERLINK_APK_NAME,
     BUNDLED_NETHERLINK_MIN_AGENT_VERSION,
     BUNDLED_NETHERLINK_VERSION_CODE,
+    EMULATOR_HIDE_INFINITE_WORLD_WARNING_SETTING_KEY,
     LEGACY_MCDK_ANDROID_PACKAGE,
     NETHERLINK_ADB_CONTROL_RECEIVER_COMPONENT,
     NETHERLINK_ADB_PAIR_ACTION,
     NETHERLINK_ADB_WAKE_ACTION,
     NETHERLINK_ANDROID_PACKAGE,
-    NETHERLINK_BOOT_RECEIVER_COMPONENT,
     NETHERLINK_DEFAULT_PORT,
     NETHERLINK_LAUNCHER_COMPONENT,
     NETHERLINK_PAIR_URI_PREFIX,
@@ -50,6 +51,7 @@ import {
     pickSyncTargetDevices,
     pickTargetDevice,
     resolvePairingCompletion,
+    shouldPromptEmulatorInfiniteWorldWarning,
     summarizeSyncResult,
 } from './protocol';
 import {
@@ -154,6 +156,7 @@ export class NetherLinkManager implements vscode.Disposable {
     private readonly notifiedLegacyVanillaSerials = new Set<string>();
     private readonly busyByDevice = new Map<string, string>();
     private readonly stoppingDeviceIds = new Set<string>();
+    private readonly enteredWorldDeviceIds = new Set<string>();
     private pairingBaselineOnlineIds = new Set<string>();
     private readonly daemonControl = new DaemonControlClient();
     private readonly cancelControl = new DaemonControlClient();
@@ -178,6 +181,7 @@ export class NetherLinkManager implements vscode.Disposable {
     private statusRefreshPromise?: Promise<NetherLinkStateSnapshot>;
     private logPollInFlight = false;
     private autoPairScanInFlight = false;
+    private infiniteWorldPromptInFlight = false;
     private lastAutoPairScanAtMs = 0;
     private disposed = false;
 
@@ -617,7 +621,7 @@ export class NetherLinkManager implements vscode.Disposable {
         readonly revealMode?: CrossPlatformRevealMode;
         readonly message?: string;
     }> {
-        this.requireWorkspacePath();
+        const workspacePath = this.requireWorkspacePath();
 
         if (this.apkTranslator) {
             await this.apkTranslator.refreshEnvironment().catch(() => undefined);
@@ -832,6 +836,7 @@ export class NetherLinkManager implements vscode.Disposable {
                     deviceId: curDeviceId,
                     startedAtMs,
                     preserveWindowMode: true,
+                    skipInfiniteWorldPrompt: true,
                 });
                 return { launched: true };
             } catch (err) {
@@ -889,6 +894,8 @@ export class NetherLinkManager implements vscode.Disposable {
                 }
                 return { launched: true };
             }
+
+            void this.maybePromptEmulatorInfiniteWorldWarning(workspacePath);
 
             let aborted = false;
             const startedAtMs = Date.now();
@@ -1100,6 +1107,7 @@ export class NetherLinkManager implements vscode.Disposable {
                     deviceId: curDeviceId,
                     startedAtMs,
                     preserveWindowMode: true,
+                    skipInfiniteWorldPrompt: true,
                 });
                 return { launched: true };
             } catch (err) {
@@ -2049,11 +2057,66 @@ export class NetherLinkManager implements vscode.Disposable {
         });
     }
 
+    private async maybePromptEmulatorInfiniteWorldWarning(workspacePath: string): Promise<void> {
+        const hideWarning =
+            getMcdevSetting<boolean>(EMULATOR_HIDE_INFINITE_WORLD_WARNING_SETTING_KEY, false) === true;
+        if (hideWarning || this.infiniteWorldPromptInFlight) {
+            return;
+        }
+
+        let rawMcdevJsonText: string | null = null;
+        const configPath = path.join(workspacePath, '.mcdev.json');
+        try {
+            rawMcdevJsonText = await fs.promises.readFile(configPath, 'utf8');
+        } catch {
+            rawMcdevJsonText = null;
+        }
+
+        if (
+            !shouldPromptEmulatorInfiniteWorldWarning({
+                platform: 'emulator',
+                hideWarning:
+                    getMcdevSetting<boolean>(
+                        EMULATOR_HIDE_INFINITE_WORLD_WARNING_SETTING_KEY,
+                        false
+                    ) === true,
+                rawMcdevJsonText,
+                promptInFlight: this.infiniteWorldPromptInFlight,
+            })
+        ) {
+            return;
+        }
+
+        this.infiniteWorldPromptInFlight = true;
+        try {
+            const closeBtn = this.isZh ? '关闭' : 'Close';
+            const dontShowAgainBtn = this.isZh ? '不再提示' : "Don't Show Again";
+            const message = this.isZh
+                ? '当前使用安卓模拟器生成「无限世界」，地形持续生成可能会导致运行卡顿，建议在「世界设置」中切换为「超平坦世界」。'
+                : 'Generating an "Infinity" world on the Android emulator may cause performance lag. Switching to a "Flat" world in World Settings is recommended.';
+            const picked = await vscode.window.showWarningMessage(
+                message,
+                closeBtn,
+                dontShowAgainBtn
+            );
+            if (picked === dontShowAgainBtn) {
+                await updateMcdevSetting(
+                    EMULATOR_HIDE_INFINITE_WORLD_WARNING_SETTING_KEY,
+                    true,
+                    false
+                );
+            }
+        } finally {
+            this.infiniteWorldPromptInFlight = false;
+        }
+    }
+
     public async launchGame(options?: {
         fresh?: boolean;
         deviceId?: string;
         startedAtMs?: number;
         preserveWindowMode?: boolean;
+        skipInfiniteWorldPrompt?: boolean;
     }): Promise<void> {
         const targetCandidate = options?.deviceId
             ? this.devices.find(d => d.id === options.deviceId || d.name === options.deviceId)
@@ -2075,6 +2138,9 @@ export class NetherLinkManager implements vscode.Disposable {
                   : isManagedEmu || devObj?.isEmulator
                     ? 'emulator'
                     : 'phone';
+            if (!options?.skipInfiniteWorldPrompt && platform === 'emulator') {
+                void this.maybePromptEmulatorInfiniteWorldWarning(workspacePath);
+            }
             const sessionId = `netherlink-${resolvedDeviceId}`;
             const startedAtMs =
                 options?.startedAtMs ??
@@ -2093,6 +2159,7 @@ export class NetherLinkManager implements vscode.Disposable {
             }
 
             // 预建会话并推送初始“同步模组与世界配置”阶段进度，使内嵌页面 / 独立窗口立刻打开并显示清晰步骤
+            this.enteredWorldDeviceIds.delete(resolvedDeviceId);
             this.pendingLaunchSessions.add(sessionId);
             this.activeExternalSessions.add(sessionId);
             if (this.processManager) {
@@ -2140,8 +2207,17 @@ export class NetherLinkManager implements vscode.Disposable {
                 })
             );
 
-            const args = ['launch', '--timeout', '150'];
-            if (options?.fresh) {
+            const nlkConfig = await writeNlkRuntimeConfig(workspacePath);
+            const args = [
+                'launch',
+                '--timeout',
+                '150',
+                '--project',
+                workspacePath,
+                '--config',
+                nlkConfig.configPath,
+            ];
+            if (options?.fresh || (!options?.preserveWindowMode && nlkConfig.effectiveResetWorld)) {
                 args.push('--fresh');
             } else {
                 args.push('--reuse');
@@ -2300,6 +2376,7 @@ export class NetherLinkManager implements vscode.Disposable {
         this.lastError = undefined;
         const workspacePath = this.requireWorkspacePath();
         await reconcileProjectMcdevJsonOnDisk(workspacePath).catch(() => undefined);
+        const nlkConfig = await writeNlkRuntimeConfig(workspacePath);
 
         const rawTargets = pickSyncTargetDevices(this.devices, this.selectedDeviceId, deviceIdOverride);
         const targets = deviceIdOverride
@@ -2324,12 +2401,23 @@ export class NetherLinkManager implements vscode.Disposable {
             targets.map(async target => {
                 try {
                     const singleSummary = await this.runForDevice(target.id, 'sync', async resolvedDeviceId => {
-                        const res = await this.runNlk<Record<string, unknown>>(['sync', '--reload', reloadMode], {
-                            cwd: workspacePath,
-                            timeoutMs: 120_000,
-                            includeDeviceSelector: false,
-                            deviceIdOverride: resolvedDeviceId,
-                        });
+                        const res = await this.runNlk<Record<string, unknown>>(
+                            [
+                                'sync',
+                                '--reload',
+                                reloadMode,
+                                '--project',
+                                workspacePath,
+                                '--config',
+                                nlkConfig.configPath,
+                            ],
+                            {
+                                cwd: workspacePath,
+                                timeoutMs: 120_000,
+                                includeDeviceSelector: false,
+                                deviceIdOverride: resolvedDeviceId,
+                            }
+                        );
                         if (!res.envelope?.ok) {
                             throw new Error(
                                 res.envelope?.error?.message || res.stderr.trim() || 'Failed to sync mods to Android'
@@ -2370,6 +2458,11 @@ export class NetherLinkManager implements vscode.Disposable {
 
     public async reloadGame(kind: 'python' | 'addons' | 'world', deviceIdOverride?: string): Promise<void> {
         this.lastError = undefined;
+        // 打开了模组工作区时，重载世界/附加包先下发最新世界配置与变更模组文件（若切换了地形类型则重进时自动重建新地形）
+        if ((kind === 'world' || kind === 'addons') && vscode.workspace.workspaceFolders?.[0]) {
+            await this.syncMods(kind, deviceIdOverride);
+            return;
+        }
         const targets = deviceIdOverride
             ? pickSyncTargetDevices(this.devices, this.selectedDeviceId, deviceIdOverride)
             : this.devices.filter(d => d.online && isNlkGamePhaseLive(d.game?.phase));
@@ -2858,12 +2951,12 @@ export class NetherLinkManager implements vscode.Disposable {
 
         if (installedVer === null || installedVer >= BUNDLED_NETHERLINK_VERSION_CODE) {
             const shellParts = [
+                ...(isEmu ? [`wm dismiss-keyguard 2>/dev/null || true`] : []),
                 `appops set ${NETHERLINK_ANDROID_PACKAGE} SYSTEM_ALERT_WINDOW allow`,
-                `appops set ${NETHERLINK_ANDROID_PACKAGE} POST_NOTIFICATIONS allow`,
+                `pm grant ${NETHERLINK_ANDROID_PACKAGE} android.permission.POST_NOTIFICATIONS 2>/dev/null || true`,
                 `appops set ${NETHERLINK_ANDROID_PACKAGE} RUN_ANY_IN_BACKGROUND allow`,
                 `dumpsys deviceidle whitelist +${NETHERLINK_ANDROID_PACKAGE}`,
                 `cmd deviceidle tempwhitelist -d 60000 ${NETHERLINK_ANDROID_PACKAGE}`,
-                ...(isEmu ? [`pm enable ${NETHERLINK_BOOT_RECEIVER_COMPONENT}`] : []),
                 `am broadcast -a ${NETHERLINK_ADB_WAKE_ACTION} -n ${NETHERLINK_ADB_CONTROL_RECEIVER_COMPONENT} --include-stopped-packages`,
             ];
             const bcRes = await this.execBinary(
@@ -3275,7 +3368,42 @@ export class NetherLinkManager implements vscode.Disposable {
         const translatorWindowShown = this.apkTranslator?.getSnapshot().windowVisible === true;
         for (const device of this.devices) {
             const sessionId = `netherlink-${device.id}`;
-            if (device.online && isNlkGamePhaseLive(device.game?.phase)) {
+            if (device.online && device.game?.phase === 'in_world') {
+                this.enteredWorldDeviceIds.add(device.id);
+            }
+
+            // 用户在游戏内点击「保存并退出」离开存档（非启动/重载/同步期间从 in_world 退回 loading）：
+            // 立即标记会话退出以关闭右侧标签页（避免停留在“正在加载”界面），并后台结束残余空壳游戏进程
+            const hasEnteredBefore =
+                this.enteredWorldDeviceIds.has(device.id) ||
+                ((device.game?.world_epoch ?? 0) >= 1 && device.game?.stage === 'world_left');
+            const leftWorldInGame =
+                device.online &&
+                device.game?.phase === 'loading' &&
+                hasEnteredBefore &&
+                !this.pendingLaunchSessions.has(sessionId) &&
+                !this.busyByDevice.has(device.id) &&
+                !this.stoppingDeviceIds.has(device.id);
+
+            if (leftWorldInGame) {
+                this.enteredWorldDeviceIds.delete(device.id);
+                if (this.activeExternalSessions.has(sessionId)) {
+                    this.activeExternalSessions.delete(sessionId);
+                    this.sessionLabelsByDevice.delete(device.id);
+                    this.logCursors.delete(device.id);
+                    this.cachedRotations.delete(device.id);
+                    this.clearSessionLaunchProgress(sessionId);
+                    this.processManager.markExternalSessionExited(sessionId, 0);
+                }
+                void this.stopGame(device.id).catch(() => undefined);
+                continue;
+            }
+
+            if (
+                device.online &&
+                !this.stoppingDeviceIds.has(device.id) &&
+                isNlkGamePhaseLive(device.game?.phase)
+            ) {
                 seenLiveIds.add(sessionId);
                 this.activeExternalSessions.add(sessionId);
                 let assignedLabel = this.sessionLabelsByDevice.get(device.id);
@@ -3313,6 +3441,7 @@ export class NetherLinkManager implements vscode.Disposable {
             } else if (this.pendingLaunchSessions.has(sessionId)) {
                 seenLiveIds.add(sessionId);
             } else if (this.activeExternalSessions.has(sessionId)) {
+                this.enteredWorldDeviceIds.delete(device.id);
                 this.activeExternalSessions.delete(sessionId);
                 this.sessionLabelsByDevice.delete(device.id);
                 this.logCursors.delete(device.id);
@@ -3327,6 +3456,7 @@ export class NetherLinkManager implements vscode.Disposable {
                 this.activeExternalSessions.delete(oldId);
                 const devId = oldId.startsWith('netherlink-') ? oldId.slice('netherlink-'.length) : '';
                 if (devId) {
+                    this.enteredWorldDeviceIds.delete(devId);
                     this.sessionLabelsByDevice.delete(devId);
                 }
                 this.clearSessionLaunchProgress(oldId);
@@ -3428,6 +3558,19 @@ export class NetherLinkManager implements vscode.Disposable {
                         const converted = payload.lines.map((item, idx) => convertNlkLogRecord(item, idx + 1));
                         const annotated = annotateBatchWithLogFilter(converted, logFilter);
                         pm.appendExternalParsedLogs(`netherlink-${device.id}`, annotated);
+                        if (
+                            payload.connected === false ||
+                            converted.some(
+                                line =>
+                                    line.text.includes('游戏连接已断开') ||
+                                    line.text.includes('客户端结束进程') ||
+                                    line.text.includes('玩家退出客户端')
+                            )
+                        ) {
+                            void this.refreshStatus(false);
+                        }
+                    } else if (payload.connected === false) {
+                        void this.refreshStatus(false);
                     }
                 })
             );
@@ -4250,12 +4393,12 @@ export class NetherLinkManager implements vscode.Disposable {
 
         const isEmu = Boolean(this.builtinEmulator && serial === this.builtinEmulator.serial);
         const permParts = [
+            ...(isEmu ? [`wm dismiss-keyguard 2>/dev/null || true`] : []),
             `appops set ${NETHERLINK_ANDROID_PACKAGE} SYSTEM_ALERT_WINDOW allow`,
-            `appops set ${NETHERLINK_ANDROID_PACKAGE} POST_NOTIFICATIONS allow`,
+            `pm grant ${NETHERLINK_ANDROID_PACKAGE} android.permission.POST_NOTIFICATIONS 2>/dev/null || true`,
             `appops set ${NETHERLINK_ANDROID_PACKAGE} RUN_ANY_IN_BACKGROUND allow`,
             `dumpsys deviceidle whitelist +${NETHERLINK_ANDROID_PACKAGE}`,
             `cmd deviceidle tempwhitelist -d 60000 ${NETHERLINK_ANDROID_PACKAGE}`,
-            ...(isEmu ? [`pm enable ${NETHERLINK_BOOT_RECEIVER_COMPONENT}`] : []),
         ];
         // 预先通过 ADB 静默授予连接器悬浮窗、通知、后台运行与省电白名单权限（模拟器同步开启开机自启）
         await this.execBinary(adbPath, ['-s', serial, 'shell', permParts.join('; ')], 8000).catch(() => undefined);

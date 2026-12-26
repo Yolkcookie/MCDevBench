@@ -1344,9 +1344,9 @@ private:
         const std::string worldId      = params.value("world", std::string(agent::kDefaultWorldId));
         const std::string reqWorldName = params.value("world_name", worldId);
         const bool        wantReuse    = params.value("reuse", false);
-        const bool        needReset    = resetWorldSet_.erase(worldId) > 0;
-
         const json        worldCfg  = readJsonFile(filesDir() / "nl" / "worlds" / (worldId + ".json"));
+        const bool        needReset = resetWorldSet_.erase(worldId) > 0
+                                   || (worldCfg.is_object() && worldCfg.value("_pending_reset", false));
         const std::string worldName = worldCfg.is_object() && worldCfg.contains("name") && worldCfg["name"].is_string()
                                         ? worldCfg["name"].get<std::string>()
                                         : reqWorldName;
@@ -1375,13 +1375,6 @@ private:
                 });
             });
             return;
-        }
-
-        if (needReset) {
-            std::error_code ec;
-            fs::remove_all(sdcardFilesDir() / "minecraftWorlds" / pathFromUtf8(worldId), ec);
-            fs::remove_all(sdcardFilesDir() / "sharing" / "minecraftWorlds" / pathFromUtf8(worldId), ec);
-            fs::remove_all(filesDir() / "minecraftWorlds" / pathFromUtf8(worldId), ec);
         }
 
         const auto        oldPid  = curPid;
@@ -1415,13 +1408,18 @@ private:
         const fs::path homePath   = options_.home;
         const fs::path cachePath  = jitCacheDir();
         const fs::path recPath    = hostRecordPath();
-        const bool     dualJit    = (jitMode_ == "dual");
-        const bool     hideWin    = !windowVisible_;
+        const fs::path sdFiles   = sdcardFilesDir();
+        const fs::path intFiles  = filesDir();
+        const bool     dualJit   = (jitMode_ == "dual");
+        const bool     hideWin   = !windowVisible_;
 
         runOffIo([this,
                   oldPid,
                   oldPort,
                   oldTok,
+                  needReset,
+                  sdFiles,
+                  intFiles,
                   exeBin,
                   hostExeLabel,
                   apkFile,
@@ -1440,6 +1438,14 @@ private:
                 stopApkHostBlocking(oldPid, oldPort, oldTok);
             }
             std::error_code ec;
+            if (needReset) {
+                const fs::path wLeaf = pathFromUtf8(worldId);
+                for (const auto& base : {sdFiles, intFiles}) {
+                    fs::remove_all(base / "minecraftWorlds" / wLeaf, ec);
+                    fs::remove_all(base / "games" / "com.netease" / "minecraftWorlds" / wLeaf, ec);
+                    fs::remove_all(base / "sharing" / "minecraftWorlds" / wLeaf, ec);
+                }
+            }
             fs::remove(recPath, ec);
 
             std::vector<std::wstring> args = {

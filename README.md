@@ -88,7 +88,7 @@ npm.cmd run build:install
 - `native/netherlink/`：跨端联机与远程 PC 调试桥 `nlk.exe`、Win64 APK 动态转译宿主 `nl_apk_host.exe`（C++20）及安卓连接器 `MCDevBench`（Android / JNI）源码
 - `native/nemc-dev-runner/`：动态转译器「虚拟内存映射」引擎 `nemc-dev-runner.exe`（C++20）源码
 - `native/tracy-bridge/`：Tracy 原生性能采样桥接组件源码
-- `bin/`：随 VSIX 打包分发的编译产物（`bin/native/windows/x64/` 原生组件与 `bin/android/MCDevBench-1.0.0.apk`）
+- `bin/`：随 VSIX 打包分发的编译产物（`bin/native/windows/x64/` 原生组件与 `bin/android/MCDevBench-1.1.0.apk`）
 
 ---
 

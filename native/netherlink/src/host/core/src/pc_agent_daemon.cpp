@@ -549,7 +549,7 @@ private:
             {"params",
              {{"protocolVersion", "2025-03-26"},
               {"capabilities", json::object()},
-              {"clientInfo", {{"name", "nlk-pc-agent"}, {"version", "1.0.0"}}}}}
+              {"clientInfo", {{"name", "nlk-pc-agent"}, {"version", "1.1.0"}}}}}
         };
         auto res = rawPostLocked(initReq.dump(), timeout);
         if (!res) {

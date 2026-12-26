@@ -2,7 +2,7 @@
     "name": "mcdevbench",
     "displayName": "MCDevBench",
     "description": "网易《我的世界》ModSDK 多平台一体化 VS Code 研发工作台：集成本地 PC 启动、PE 真机投屏、Win64 APK 动态转译器、安卓模拟器、远程 PC 联调、双端热重载、UI/Python/原生性能调试、低配机模拟与 AI MCP 调试桥。",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "license": "MIT AND BSD-3-Clause",
     "author": "Yolkcookie",
     "publisher": "Yolkcookie",
@@ -61,6 +61,11 @@
                 "command": "mcdev-tools.openPluginSettings",
                 "title": "设置与关于",
                 "icon": "$(settings-gear)"
+            },
+            {
+                "command": "mcdev-tools.openChangelog",
+                "title": "MCDevBench: 查看更新日志",
+                "icon": "$(book)"
             }
         ],
         "debuggers": [
@@ -262,6 +267,16 @@
                             "default": true,
                             "description": "运行或调试游戏时默认将 Minecraft 窗口无边框内嵌到 VS Code 编辑器标签页中（可在运行日志工具栏随时切换为独立窗口）"
                         },
+                        "update.hideChangelogOnUpdate": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "新版本更新完成后不自动打开更新日志页面（开启后仅在设置与关于菜单中手动查看）"
+                        },
+                        "update.hideExtensionUpdateNotification": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "不显示 MCDB 扩展更新通知（开启后永不自动检测 MCDevBench 扩展版本更新）"
+                        },
                         "pcDevpack.hideUpdateNotification": {
                             "type": "boolean",
                             "default": false,
@@ -301,6 +316,11 @@
                             "type": "string",
                             "default": "",
                             "description": "安卓模拟器与系统镜像存放目录（留空使用 %LOCALAPPDATA%\\MCDevBench\\android-runtime，或指向已有 Android SDK 目录零下载复用）"
+                        },
+                        "androidEmulator.hideInfiniteWorldWarning": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "安卓模拟器运行无限世界时不弹出卡顿提示窗口"
                         },
                         "apkTranslator.runtimeDir": {
                             "type": "string",
@@ -445,7 +465,7 @@
                         },
                         {
                             "type": "keyword",
-                            "pattern": "[INFO] [mcs_log] [MCSSafaia][on_get_nick_name]"
+                            "pattern": "[INFO] [mcs_log] [MCSSafaia]"
                         },
                         {
                             "type": "regex",
@@ -461,7 +481,7 @@
                         },
                         {
                             "type": "regex",
-                            "pattern": "^(?:\\[Python\\]\\s*)?PostProcessOperations Call$"
+                            "pattern": "^(?:\\[Python\\]\\s*)?(?:PostProcessOperations|BlockTexture) Call$"
                         },
                         {
                             "type": "regex",
@@ -473,19 +493,27 @@
                         },
                         {
                             "type": "regex",
-                            "pattern": "^(?:\\[Python\\]\\s*)?\\[(?:py_memory_preload|skin_perf)\\]"
+                            "pattern": "^\\s*(?:\\[Python\\]\\s*)?\\[(?:py_memory_preload|skin_perf)\\]"
                         },
                         {
                             "type": "keyword",
                             "pattern": "当前屏幕是否为横屏："
                         },
                         {
-                            "type": "keyword",
-                            "pattern": "Error get try on info  exception: 'NoneType' object has no attribute 'lottery_mgr_old'"
+                            "type": "regex",
+                            "pattern": "(?:Error get try on info\\s+exception:|PlayerVipMgr _getTryOnInfo failed:)\\s*'NoneType' object has no attribute 'lottery_mgr_old'"
                         },
                         {
                             "type": "regex",
-                            "pattern": "^(?:\\[Python\\]\\s*)?main_type:\\s*(?:jank|fps)\\b"
+                            "pattern": "^(?:\\[Python\\]\\s*)?common_str\\d+:\\s*"
+                        },
+                        {
+                            "type": "regex",
+                            "pattern": "^(?:\\[Python\\]\\s*)?main_type:\\s*(?:jank|fps|performance_opt)\\b"
+                        },
+                        {
+                            "type": "regex",
+                            "pattern": "^(?:\\[Python\\]\\s*)?sub_type:\\s*launch_game\\b"
                         },
                         {
                             "type": "regex",
@@ -493,7 +521,7 @@
                         },
                         {
                             "type": "regex",
-                            "pattern": "^(?:\\[Python\\]\\s*)?operate_type:\\s*py_event\\b"
+                            "pattern": "^(?:\\[Python\\]\\s*)?operate_type:\\s*(?:py_event|switch)\\b"
                         },
                         {
                             "type": "regex",
@@ -502,6 +530,62 @@
                         {
                             "type": "keyword",
                             "pattern": "WriteSinglePlayerModeSensitiveLog device is offline!"
+                        },
+                        {
+                            "type": "regex",
+                            "pattern": "^(?:\\[Python\\]\\s*)?\\[red_point\\]\\s+WARNING:\\s+func_id=\\d+\\s+重复注册"
+                        },
+                        {
+                            "type": "keyword",
+                            "pattern": "[WARNING][Engine] _ShowPetToast skipped, ui_mgr is None"
+                        },
+                        {
+                            "type": "keyword",
+                            "pattern": "[ERROR][Developer] uimanager _node_remove except :  'NoneType' object has no attribute 'remove'"
+                        },
+                        {
+                            "type": "regex",
+                            "pattern": "^(?:\\[Python\\]\\s*)?GetGameTipConfig Failure$"
+                        },
+                        {
+                            "type": "keyword",
+                            "pattern": "[INFO] init_graphics_default_level cacheLevel "
+                        },
+                        {
+                            "type": "keyword",
+                            "pattern": "[INFO] [init_graphics_default_level]graphics_default_level:"
+                        },
+                        {
+                            "type": "keyword",
+                            "pattern": "[INFO] send_event_to_js:setGraphicsLevel("
+                        },
+                        {
+                            "type": "keyword",
+                            "pattern": "[INFO] ClientChunk:Server Set Client Chunk Open State :"
+                        },
+                        {
+                            "type": "regex",
+                            "pattern": "^(?:\\[Python\\]\\s*)?construct shareables definition$"
+                        },
+                        {
+                            "type": "regex",
+                            "pattern": "^(?:\\[Python\\]\\s*)?entity type str server entity not exists$"
+                        },
+                        {
+                            "type": "keyword",
+                            "pattern": "[MinecraftPE] [-----NativeJSCall-----]"
+                        },
+                        {
+                            "type": "keyword",
+                            "pattern": "[Minecraft] NO LOG FILE! - "
+                        },
+                        {
+                            "type": "keyword",
+                            "pattern": "[Minecraft] MinecraftGame::init && MinecraftGame::setSize!"
+                        },
+                        {
+                            "type": "keyword",
+                            "pattern": "record_offline_login No JSON object could be decoded Error!"
                         }
                     ],
                     "items": {
@@ -607,7 +691,7 @@
         "native:build": "cmake --build native/tracy-bridge/build/x64-msvc-release",
         "native:test": "ctest --test-dir native/tracy-bridge/build/x64-msvc-release --output-on-failure",
         "native:install": "cmake --install native/tracy-bridge/build/x64-msvc-release",
-        "test:host-bridge": "npm run compile && node --test out/debugFunctions/parser.test.js out/hostBridge/protocol.test.js out/hostBridge/uiDebugger.test.js out/hostBridge/latestOperationQueue.test.js out/hostBridge/pythonProfiler.test.js out/hostBridge/pythonProfilerReport.test.js out/hostBridge/pythonMemoryProfiler.test.js out/hostBridge/pythonMemoryProfilerReport.test.js out/hostBridge/nativeProfilerPortDiscovery.test.js out/hostBridge/nativeProfilerCapture.test.js out/hostBridge/nativeProfilerReport.test.js out/debugger/ptvsd/buildIdentity.test.js out/debugger/ptvsd/processDetector.test.js out/utils/mcdevDirectory.test.js out/utils/tempCacheCleaner.test.js out/utils/remoteUri.test.js out/world/levelDatGameRules.test.js out/config/logFilterRules.test.js out/config/mcdevCompatibility.test.js out/config/versionFingerprint.test.js out/runtime/logParser.test.js out/netherlink/protocol.test.js out/netherlink/launchProgress.test.js out/netherlink/streamServer.test.js out/emulator/emulatorCore.test.js out/translator/translatorCore.test.js out/perfLimiter/perfLimiter.test.js out/update/updateChecker.test.js out/update/pcDevpackUpdateChecker.test.js out/mcp/mcpDeployManager.test.js",
+        "test:host-bridge": "npm run compile && node --test out/debugFunctions/parser.test.js out/hostBridge/protocol.test.js out/hostBridge/uiDebugger.test.js out/hostBridge/latestOperationQueue.test.js out/hostBridge/pythonProfiler.test.js out/hostBridge/pythonProfilerReport.test.js out/hostBridge/pythonMemoryProfiler.test.js out/hostBridge/pythonMemoryProfilerReport.test.js out/hostBridge/nativeProfilerPortDiscovery.test.js out/hostBridge/nativeProfilerCapture.test.js out/hostBridge/nativeProfilerReport.test.js out/debugger/ptvsd/buildIdentity.test.js out/debugger/ptvsd/processDetector.test.js out/utils/mcdevDirectory.test.js out/utils/tempCacheCleaner.test.js out/utils/remoteUri.test.js out/world/levelDatGameRules.test.js out/config/logFilterRules.test.js out/config/mcdevCompatibility.test.js out/config/versionFingerprint.test.js out/runtime/logParser.test.js out/netherlink/protocol.test.js out/netherlink/launchProgress.test.js out/netherlink/streamServer.test.js out/emulator/emulatorCore.test.js out/translator/translatorCore.test.js out/perfLimiter/perfLimiter.test.js out/update/updateChecker.test.js out/update/changelogCore.test.js out/update/pcDevpackUpdateChecker.test.js out/mcp/mcpDeployManager.test.js",
         "lint": "eslint src --ext ts"
     },
     "dependencies": {

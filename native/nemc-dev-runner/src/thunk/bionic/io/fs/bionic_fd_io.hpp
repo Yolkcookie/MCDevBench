@@ -13,7 +13,9 @@
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <vector>
 
 namespace nemc::thunk::bionic::detail {
 
@@ -23,6 +25,20 @@ inline void RegisterPosixFdAndPipeIo(const std::shared_ptr<BionicContext>& ctx) 
     auto hub = GetOrCreateFdHub(ctx->thunks);
     auto socks = GetOrCreateSocketTable(ctx->thunks);
     auto ep = GetOrCreateEpollHub(ctx->thunks);
+    struct GuestStdLineBuffer {
+        std::mutex mu;
+        std::string out_buf, err_buf;
+        ~GuestStdLineBuffer() {
+            auto flush_rem = [](std::string& b, log::Level lvl) {
+                if (!b.empty() && b.back() == '\r') b.pop_back();
+                if (!b.empty()) log::Write(lvl, "GuestFd", b);
+                b.clear();
+            };
+            flush_rem(out_buf, log::Level::Info);
+            flush_rem(err_buf, log::Level::Warn);
+        }
+    };
+    auto std_bufs = std::make_shared<GuestStdLineBuffer>();
 
     auto do_pipe = [ctx, hub](GuestCpuState& st, std::uint64_t flags) {
         int fds[2]{-1, -1};
@@ -115,13 +131,34 @@ inline void RegisterPosixFdAndPipeIo(const std::shared_ptr<BionicContext>& ctx) 
     (void)t.Register("pread64", "libc.so", [do_read](GuestCpuState& st) { do_read(st, true); }, false);
     (void)t.Register("__pread64_chk", "libc.so", [do_read](GuestCpuState& st) { do_read(st, true); }, false);
 
-    auto do_write = [ctx, vfds, hub, socks, ep](GuestCpuState& st, bool is_pwrite) {
+    auto do_write = [ctx, vfds, hub, socks, ep, std_bufs](GuestCpuState& st, bool is_pwrite) {
         const int fd = static_cast<int>(st.x[0]);
         const std::size_t count = static_cast<std::size_t>(st.x[2]);
         if ((fd == 1 || fd == 2) && count > 0 && ctx->arena.Contains(st.x[1], count)) {
-            const std::size_t preview = std::min<std::size_t>(count, 2048);
-            std::string s(reinterpret_cast<const char*>(ctx->arena.HostPtr(st.x[1])), preview);
-            log::Write(fd == 2 ? log::Level::Warn : log::Level::Info, "GuestFd", s);
+            const std::size_t chunk_len = std::min<std::size_t>(count, 65536);
+            const char* src = reinterpret_cast<const char*>(ctx->arena.HostPtr(st.x[1]));
+            const log::Level lvl = (fd == 2) ? log::Level::Warn : log::Level::Info;
+            std::vector<std::string> lines;
+            {
+                std::lock_guard<std::mutex> lk(std_bufs->mu);
+                std::string& buf = (fd == 2) ? std_bufs->err_buf : std_bufs->out_buf;
+                buf.append(src, chunk_len);
+                std::size_t start_pos = 0;
+                for (;;) {
+                    const std::size_t nl = buf.find('\n', start_pos);
+                    if (nl == std::string::npos) break;
+                    std::string line(buf.data() + start_pos, nl - start_pos);
+                    if (!line.empty() && line.back() == '\r') line.pop_back();
+                    if (!line.empty()) lines.push_back(std::move(line));
+                    start_pos = nl + 1;
+                }
+                if (start_pos > 0) buf.erase(0, start_pos);
+                if (buf.size() > 65536) {
+                    lines.push_back(std::move(buf));
+                    buf.clear();
+                }
+            }
+            for (const auto& line : lines) log::Write(lvl, "GuestFd", line);
             st.x[0] = count;
             return;
         }

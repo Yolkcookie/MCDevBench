@@ -93,7 +93,7 @@ interface Props {
 
 const STATIC_DEFAULTS: Partial<McdevData> = {
   world_seed: null,
-  world_type: 1,
+  world_type: 2,
   game_mode: 1,
   reset_world: true,
   auto_join_game: true,
@@ -185,10 +185,10 @@ export const WorldSettings: React.FC<Props> = ({
           <label htmlFor="world_type">{t.worldType}</label>
           <NumberSelect
             id="world_type"
-            value={data.world_type ?? STATIC_DEFAULTS.world_type ?? 1}
+            value={data.world_type ?? STATIC_DEFAULTS.world_type ?? 2}
             options={[
-              { value: 1, label: t.infinity },
               { value: 2, label: t.flat },
+              { value: 1, label: t.infinity },
               { value: 0, label: t.old },
             ]}
             onChange={(value) => onDataChange('world_type', value)}

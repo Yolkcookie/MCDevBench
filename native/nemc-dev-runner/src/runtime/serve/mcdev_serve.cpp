@@ -77,7 +77,7 @@ int RuntimeEngine::RunMcdevServe(const McdevServeOptions& serve_opts) {
 
     struct LogSinkGuard { ~LogSinkGuard() { log::SetLogSink({}); } } sink_guard;
     log::SetLogSink([&server](log::Level lvl, std::string_view tag, std::string_view msg) {
-        if (tag == "GuestFd" || tag == "GuestPy" || lvl >= log::Level::Error) {
+        if (tag == "GuestFd" || (tag == "GuestPy" && lvl >= log::Level::Warn) || lvl >= log::Level::Error) {
             const std::string_view lstr = (lvl >= log::Level::Error) ? "E" : (lvl == log::Level::Warn ? "W" : "I");
             server.PushLog(lstr, msg);
         }
@@ -205,7 +205,10 @@ int RuntimeEngine::RunMcdevServe(const McdevServeOptions& serve_opts) {
     ServeBootStage boot_stage = ServeBootStage::PlainPyHook;
     bool reload_refresh_addons = false;
     std::uint64_t boot_cb = 0;
+    std::uint64_t idle_world_cb = 0;
+    int left_world_polls = 0;
     auto next_boot_tp = engine_ready_tp;
+    auto next_idle_world_tp = engine_ready_tp;
     std::shared_ptr<PendingRpcCmd> active_cmd;
 
     auto set_boot_ui = [&](const char* key, const wchar_t* badge, const wchar_t* title,
@@ -323,6 +326,8 @@ int RuntimeEngine::RunMcdevServe(const McdevServeOptions& serve_opts) {
                                     (void)EnqueueMcdevJsCall(*jvm_, plan.native_js_call, env, session.activity_obj, "__builtin__", "execfile", Json::array({std::string(kGuestHookPy), Json::object()}));
                                 }
                                 server.MarkEnteredWorld();
+                                left_world_polls = 0;
+                                next_idle_world_tp = now + std::chrono::milliseconds(500);
                                 server.PushLog("I", "[NEMC-Dev-Runner] World ready (" + server.world_id() + ")");
                             } else {
                                 next_boot_tp = now + std::chrono::milliseconds(350);
@@ -363,7 +368,7 @@ int RuntimeEngine::RunMcdevServe(const McdevServeOptions& serve_opts) {
                         }
                     }
                     const Json globals_arg = {
-                        {"DATA_ROOTS", {std::string(kGuestSharingDir), std::string(kGuestExternalDir), std::string(kGuestInternalDir)}},
+                        {"DATA_ROOTS", {runtime_paths_.guest_sharing_dir, std::string(kGuestInternalDir)}},
                         {"SESSION_DIR", std::string(kGuestSessionDir)},
                         {"WORLDS_DIR", std::string(kGuestWorldsDir)},
                         {"NL_CONFIG", {{"world_id", server.world_id()}, {"world_name", server.world_name()}, {"behavior_packs", Json::array()}, {"resource_packs", Json::array()}}},
@@ -390,8 +395,40 @@ int RuntimeEngine::RunMcdevServe(const McdevServeOptions& serve_opts) {
             bool want_refresh_addons = false;
             if (serve::StepActiveInWorldCommand(active_cmd, server, *jvm_, thunks_.get(), plan.native_js_call,
                                                 env, session.activity_obj, now, want_refresh_addons)) {
+                if (idle_world_cb != 0) { jvm_->ReleaseJsCallback(idle_world_cb); idle_world_cb = 0; }
+                left_world_polls = 0;
                 reload_refresh_addons = want_refresh_addons;
                 boot_stage = ServeBootStage::QuitWorld;
+            } else if (!active_cmd && plan.native_js_call != 0) {
+                if (idle_world_cb != 0) {
+                    const auto icb = jvm_->ReadJsCallbackResult(idle_world_cb);
+                    if (icb.invoked) {
+                        jvm_->ReleaseJsCallback(idle_world_cb);
+                        idle_world_cb = 0;
+                        next_idle_world_tp = now + std::chrono::milliseconds(400);
+                        if (!icb.rejected && icb.code == 0) {
+                            const auto iouter = Json::parse(icb.payload, nullptr, false);
+                            const Json iret = (iouter.is_object() && iouter.contains("ret")) ? iouter["ret"] : Json();
+                            if (iret.is_boolean() && !iret.get<bool>()) {
+                                if (++left_world_polls >= 2) {
+                                    left_world_polls = 99;
+                                    close_requested = true;
+                                }
+                            } else {
+                                left_world_polls = 0;
+                            }
+                        }
+                    }
+                } else if (now >= next_idle_world_tp) {
+                    idle_world_cb = EnqueueMcdevJsCall(
+                        *jvm_, plan.native_js_call, env, session.activity_obj,
+                        "__builtin__", "eval",
+                        Json::array({"__import__('clientlevel').get_level_id() not in (None, -1, '-1', '')"}));
+                }
+            } else if (active_cmd && idle_world_cb != 0) {
+                jvm_->ReleaseJsCallback(idle_world_cb);
+                idle_world_cb = 0;
+                left_world_polls = 0;
             }
         }
 
@@ -405,7 +442,8 @@ int RuntimeEngine::RunMcdevServe(const McdevServeOptions& serve_opts) {
         try { active_cmd->promise.set_value(MakeErrReply("game_not_running", "Session stopping")); } catch (...) {}
         active_cmd.reset();
     }
-    if (ok && boot_stage == ServeBootStage::InWorld && plan.native_js_call != 0 && !cpu_->IsStopRequested()) {
+    if (idle_world_cb != 0) { jvm_->ReleaseJsCallback(idle_world_cb); idle_world_cb = 0; }
+    if (ok && boot_stage == ServeBootStage::InWorld && left_world_polls < 2 && plan.native_js_call != 0 && !cpu_->IsStopRequested()) {
         const std::uint64_t qcb = EnqueueMcdevJsCall(*jvm_, plan.native_js_call, env, session.activity_obj,
                                                      "__builtin__", "eval", Json::array({"__import__('clientlevel').quit_local_game()"}));
         for (int i = 0; i < 40; ++i) {

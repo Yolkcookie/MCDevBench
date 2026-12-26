@@ -971,13 +971,16 @@ namespace apk {
         if (n == "__android_log_vprint" || n == "__android_log_print" || n == "__android_log_write") {
             if (logSink) {
                 const auto prio = uint32_t(a);
-                const string_view lvl = prio >= 6 ? "E" : prio == 5 ? "W" : prio <= 3 ? "D" : "I";
                 const auto tag = b ? text(b, 256) : string{};
-                string body;
-                if (n == "__android_log_write") body = c ? text(c, 65536) : string{};
-                else if (n == "__android_log_print") body = formatGuestLog(c, 0, 3);
-                else body = formatGuestLog(c, d, 3);
-                emitLog(lvl, tag.empty() ? body : ("[" + tag + "] " + body));
+                const bool isPyTag = (tag == "Python" || tag == "python");
+                if (isPyTag || prio >= 6) {
+                    const string_view lvl = prio >= 6 ? "E" : prio == 5 ? "W" : prio <= 3 ? "D" : "I";
+                    string body;
+                    if (n == "__android_log_write") body = c ? text(c, 65536) : string{};
+                    else if (n == "__android_log_print") body = formatGuestLog(c, 0, 3);
+                    else body = formatGuestLog(c, d, 3);
+                    emitLog(lvl, tag.empty() ? body : ("[" + tag + "] " + body));
+                }
             }
             return 1;
         }

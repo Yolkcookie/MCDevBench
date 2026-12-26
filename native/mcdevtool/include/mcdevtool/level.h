@@ -19,7 +19,7 @@ namespace MCDevTool::Level {
     // 存档基础选项
     struct LevelOptions {
         std::optional<uint64_t> seed               = std::nullopt; // 随机种子id
-        uint32_t                worldType          = 1;            // 0-旧版有限世界 1-无限世界 2-超平坦
+        uint32_t                worldType          = 2;            // 0-旧版有限世界 1-无限世界 2-超平坦（默认）
         uint32_t                gameMode           = 1;            // 0-生存 1-创造 2-冒险
         bool                    enableCheats       = true;         // 是否启用作弊
         bool                    keepInventory      = true;         // 死亡时是否保留物品栏
@@ -54,6 +54,9 @@ namespace MCDevTool::Level {
         std::optional<std::string_view> worldName,
         const LevelOptions&             options = {}
     );
+
+    // 读取现有 level.dat 中的地形生成器类型（Generator: 0-旧版, 1-无限, 2-超平坦）；读取或解析失败返回 std::nullopt
+    std::optional<int32_t> tryReadLevelDatGeneratorInFile(const std::filesystem::path& filePath);
 
     // 获取level.dat模板
     std::vector<uint8_t>& getLevelDatTemplate();

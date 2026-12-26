@@ -295,9 +295,11 @@ void FakeJvm::Impl::PopulateEnvFieldAndCallSlots(std::uint8_t* vtable) {
                 }
                 const std::string& nm = it->second.name;
                 if (nm == "postPyErrorDump") {
-                    const auto args = ReadJniArgsLocked(st, style, first_reg, 2);
-                    log::Warn("GuestPy", "postPyErrorDump [" + ExtractFirstStringArgLocked(args[0]) +
-                                             "]: " + ExtractFirstStringArgLocked(args[1]));
+                    if (log::GetLevel() <= log::Level::Debug) {
+                        const auto args = ReadJniArgsLocked(st, style, first_reg, 2);
+                        log::Debug("GuestPy", "postPyErrorDump [" + ExtractFirstStringArgLocked(args[0]) +
+                                                  "]: " + ExtractFirstStringArgLocked(args[1]));
+                    }
                     return;
                 }
                 if (log::GetLevel() <= log::Level::Debug) {
