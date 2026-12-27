@@ -549,7 +549,7 @@ private:
             {"params",
              {{"protocolVersion", "2025-03-26"},
               {"capabilities", json::object()},
-              {"clientInfo", {{"name", "nlk-pc-agent"}, {"version", "1.1.0"}}}}}
+              {"clientInfo", {{"name", "nlk-pc-agent"}, {"version", "1.2.0"}}}}}
         };
         auto res = rawPostLocked(initReq.dump(), timeout);
         if (!res) {
@@ -895,7 +895,7 @@ private:
             if (auto mux = mux_.lock()) {
                 mux->closeChannel(channel_, {{"ok", true}});
             }
-        } else if ((op == "touch" || op == "key") && api_) {
+        } else if ((op == "touch" || op == "key" || op == "text") && api_) {
             const unsigned int pid = resolveGamePid_ ? resolveGamePid_() : 0U;
             if (pid > 0) {
                 (void)api_->postInput(pid, cmd);

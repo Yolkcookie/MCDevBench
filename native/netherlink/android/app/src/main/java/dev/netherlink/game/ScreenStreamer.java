@@ -56,6 +56,7 @@ final class ScreenStreamer {
 
     static final int FLAG_KEYFRAME = 0x01;
     static final int FLAG_CONFIG = 0x02;
+    static final int FLAG_TEXT_INPUT = 0x04;
 
     private static final long PIXEL_COPY_TIMEOUT_MS = 1_000L;
     private static HandlerThread copyHandlerThread;
@@ -926,6 +927,10 @@ final class ScreenStreamer {
         ) throws IOException {
             int prefixLen = optionalPrefix != null ? optionalPrefix.length : 0;
             int totalLen = prefixLen + payloadLen;
+            int effectiveFlags = flags;
+            if ((effectiveFlags & FLAG_CONFIG) == 0 && GameKeyboard.isTextInputActive(activity)) {
+                effectiveFlags |= FLAG_TEXT_INPUT;
+            }
             synchronized (writeLock) {
                 if (!running.get()) {
                     throw new IOException("Stream stopped");
@@ -935,7 +940,7 @@ final class ScreenStreamer {
                 headerBuf[2] = 'S';
                 headerBuf[3] = 'V';
                 headerBuf[4] = (byte) (codecId & 0xFF);
-                headerBuf[5] = (byte) (flags & 0xFF);
+                headerBuf[5] = (byte) (effectiveFlags & 0xFF);
                 headerBuf[6] = (byte) ((width >>> 8) & 0xFF);
                 headerBuf[7] = (byte) (width & 0xFF);
                 headerBuf[8] = (byte) ((height >>> 8) & 0xFF);

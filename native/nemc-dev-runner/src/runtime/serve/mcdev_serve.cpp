@@ -232,6 +232,7 @@ int RuntimeEngine::RunMcdevServe(const McdevServeOptions& serve_opts) {
             if (!detail::DrainAndDispatchInputs(inp, pending_inputs, close_requested)) { ok = false; break; }
             if (close_requested) break;
             detail::SyncBridgeInputModes(inp);
+            server.SetTextInputActive(jvm_->IsTextEditingActive());
         }
         detail::DrainPendingCocosMainThreadCallbacks(*jvm_, *cpu_, stack_top, tls);
         ++summary.frames_pumped;

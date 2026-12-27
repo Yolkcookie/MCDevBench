@@ -6,10 +6,26 @@ namespace apk {
     // interaction otherwise schedules work through an uninitialized callback.
     // Present an empty sound catalog to the game, without modifying the APK,
     // signed metadata, or the rest of each resource pack.
+    inline bool isSoundCatalogFileName(string_view path) noexcept {
+        const auto slash = path.rfind('/');
+        const auto base  = slash == string_view::npos ? path : path.substr(slash + 1);
+        auto eqIgnoreCase = [](string_view a, string_view b) noexcept {
+            if (a.size() != b.size()) return false;
+            for (size_t i = 0; i < a.size(); ++i) {
+                const char ca = (a[i] >= 'A' && a[i] <= 'Z') ? char(a[i] + ('a' - 'A')) : a[i];
+                const char cb = (b[i] >= 'A' && b[i] <= 'Z') ? char(b[i] + ('a' - 'A')) : b[i];
+                if (ca != cb) return false;
+            }
+            return true;
+        };
+        return eqIgnoreCase(base, "sound_definitions.json") || eqIgnoreCase(base, "sounds.json")
+            || eqIgnoreCase(base, "music_definitions.json");
+    }
+
     class SilentPacks final : public Source {
         Source& archive;
         bool    catalog(const string& key) const {
-            return key.starts_with("assets/assets/resource_packs/") && key.ends_with("/sounds/sound_definitions.json")
+            return key.starts_with("assets/assets/resource_packs/") && isSoundCatalogFileName(key)
                 && archive.contains(key);
         }
 

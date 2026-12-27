@@ -21,4 +21,20 @@ public class MainActivity extends android.app.Activity {
     public void tick() {
         throw new UnsupportedOperationException("compile-only");
     }
+
+    /** native 层请求弹出文本输入控件与软键盘（聊天栏、命令输入框、告示牌等）。 */
+    public void showKeyboard(
+            String startingText,
+            int maxLength,
+            boolean limitInput,
+            boolean numbersOnly,
+            boolean isMultiline,
+            int textType) {
+        throw new UnsupportedOperationException("compile-only");
+    }
+
+    /** native 层请求收起文本输入控件与软键盘。 */
+    public void hideKeyboard() {
+        throw new UnsupportedOperationException("compile-only");
+    }
 }

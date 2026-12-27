@@ -899,17 +899,56 @@ namespace apk {
             write(dest, buf.data(), amount);
             return amount;
         }
-        if (n == "syscall" && a == 178) return current + 1;
-        if (n == "syscall" && a == 278) {
-            if (d & ~3ull) return error(22);
-            Bytes buf(std::min<Addr>(c, 65536));
-            if (!buf.empty()
-                && BCryptGenRandom(nullptr, buf.data(), ULONG(buf.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
-                throw std::runtime_error("entropy unavailable");
-            write(b, buf.data(), buf.size());
-            return buf.size();
+        if (n == "syscall") {
+            if (a == 178) return current + 1;                                    // SYS_gettid
+            if (a == 172 || a == 173) return 1;                                  // SYS_getpid / SYS_getppid
+            if (a >= 174 && a <= 177) return 10000;                              // SYS_getuid/euid/gid/egid
+            if (a == 124) {                                                      // SYS_sched_yield
+                yield = true;
+                return 0;
+            }
+            if (a == 101) {                                                      // SYS_nanosleep(req, rem)
+                if (!b) return error(14);
+                thread().wait     = Thread::sleeping;
+                thread().deadline = gameTime.read() + get<Addr>(b) * 1000000000 + get<Addr>(b + 8);
+                return 0;
+            }
+            if (a == 113) {                                                      // SYS_clock_gettime(clk_id, tp)
+                if (!c) return error(14);
+                Addr stamp = gameTime.read() + (b ? 0 : epoch);
+                put<Addr>(c, stamp / 1000000000);
+                put<Addr>(c + 8, stamp % 1000000000);
+                return 0;
+            }
+            if (a == 114) {                                                      // SYS_clock_getres(clk_id, res)
+                if (c) {
+                    put<Addr>(c, 0);
+                    put<Addr>(c + 8, 1);
+                }
+                return 0;
+            }
+            if (a == 169) {                                                      // SYS_gettimeofday(tv, tz)
+                auto stamp = (gameTime.read() + epoch) / 1000;
+                if (b) {
+                    put<Addr>(b, stamp / 1000000);
+                    put<Addr>(b + 8, stamp % 1000000);
+                }
+                if (c) put<Addr>(c, 0);
+                return 0;
+            }
+            if (a == 130 || a == 131 || a == 167) return 0;                      // SYS_tkill / tgkill / prctl
+            if (a == 278) {                                                      // SYS_getrandom(buf, len, flags)
+                if (d & ~3ull) return error(22);
+                Bytes buf(std::min<Addr>(c, 65536));
+                if (!buf.empty()
+                    && BCryptGenRandom(nullptr, buf.data(), ULONG(buf.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+                    throw std::runtime_error("entropy unavailable");
+                write(b, buf.data(), buf.size());
+                return buf.size();
+            }
+            // 其他沙盒不支持的系统调用遵循 Linux libc syscall() 标准契约置 errno = ENOSYS (38) 并返回 -1，禁止直接抛异常终止进程
+            return error(38);
         }
-        if (n == "syscall") throw std::runtime_error(std::format("unsupported syscall {} ({:#x}, {:#x})", a, b, c));
         if (n == "getpagesize") return page;
         if (n == "getpid") return 1;
         if (n == "dlopen") {

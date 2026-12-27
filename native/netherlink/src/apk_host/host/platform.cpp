@@ -289,6 +289,11 @@ namespace apk {
                 return 0;
             }
             if (slot == 50 && n == "getCaretPosition" && sig == "()I") return editor.caret();
+            if (slot == 62 && n == "setTextBoxSelection" && sig == "(II)V") {
+                auto args = arguments(va, 2);
+                editor.setSelection(int32_t(args[0]), int32_t(args[1]));
+                return 0;
+            }
             if (slot == 62 && n == "showKeyboard" && sig == "(Ljava/lang/String;IZZZI)V") {
                 auto args = arguments(va, 6);
                 editor.show(

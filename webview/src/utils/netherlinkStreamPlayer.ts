@@ -25,6 +25,15 @@ export interface StreamPlayerCallbacks {
   readonly onMetrics: (metrics: StreamRenderMetrics) => void;
   readonly onLegacyFallbackRequired: (reason: string) => void;
   readonly onStreamError?: (message: string) => void;
+  readonly onTextInputStateChange?: (active: boolean) => void;
+}
+
+export interface StreamKeyDispatchOptions {
+  readonly holdMs?: number;
+  readonly shift?: boolean;
+  readonly ctrl?: boolean;
+  readonly alt?: boolean;
+  readonly suppressChar?: boolean;
 }
 
 const CODEC_ID_H265 = 1;
@@ -33,6 +42,7 @@ const CODEC_ID_MJPEG = 3;
 
 const FLAG_KEYFRAME = 0x01;
 const FLAG_CONFIG = 0x02;
+const FLAG_TEXT_INPUT = 0x04;
 
 let cachedSupportedCodecsPromise: Promise<StreamCodecName[]> | null = null;
 
@@ -263,6 +273,7 @@ export class NetherLinkStreamPlayer {
   private currentParams: StreamConnectParams | null = null;
   private reconnectTimer: number | null = null;
   private pendingViewportSize: { readonly width: number; readonly height: number } | null = null;
+  private lastTextInputActive = false;
   private disposed = false;
 
   constructor(
@@ -283,6 +294,7 @@ export class NetherLinkStreamPlayer {
     this.currentParams = params;
     this.closeTransportOnly();
     this.destroyVideoDecoder();
+    this.updateTextInputState(false);
     this.receivedVideoPackets = 0;
     this.firstVideoPacketAt = 0;
 
@@ -447,13 +459,36 @@ export class NetherLinkStreamPlayer {
   public sendKey(
     key: string,
     action: 'press' | 'down' | 'up' | 'release_all' = 'press',
-    holdMs?: number,
+    holdMsOrOptions?: number | StreamKeyDispatchOptions,
   ): void {
     const payload: Record<string, unknown> = { op: 'key', key, action };
-    if (typeof holdMs === 'number') {
-      payload.holdMs = holdMs;
+    if (typeof holdMsOrOptions === 'number') {
+      payload.holdMs = holdMsOrOptions;
+    } else if (holdMsOrOptions) {
+      if (typeof holdMsOrOptions.holdMs === 'number') {
+        payload.holdMs = holdMsOrOptions.holdMs;
+      }
+      if (holdMsOrOptions.shift) {
+        payload.shift = true;
+      }
+      if (holdMsOrOptions.ctrl) {
+        payload.ctrl = true;
+      }
+      if (holdMsOrOptions.alt) {
+        payload.alt = true;
+      }
+      if (holdMsOrOptions.suppressChar) {
+        payload.suppress_char = true;
+      }
     }
     this.sendControl(payload);
+  }
+
+  public sendText(text: string): void {
+    if (!text) {
+      return;
+    }
+    this.sendControl({ op: 'text', text });
   }
 
   public requestKeyframe(): void {
@@ -479,6 +514,15 @@ export class NetherLinkStreamPlayer {
     this.clearReconnectTimer();
     this.closeTransportOnly();
     this.destroyVideoDecoder();
+    this.updateTextInputState(false);
+  }
+
+  private updateTextInputState(active: boolean): void {
+    if (this.lastTextInputActive === active) {
+      return;
+    }
+    this.lastTextInputActive = active;
+    this.callbacks.onTextInputStateChange?.(active);
   }
 
   private sendControl(payload: Record<string, unknown>): void {
@@ -565,6 +609,10 @@ export class NetherLinkStreamPlayer {
 
     if (24 + payloadLen > buffer.byteLength) {
       return;
+    }
+
+    if ((flags & FLAG_CONFIG) === 0) {
+      this.updateTextInputState((flags & FLAG_TEXT_INPUT) !== 0);
     }
 
     this.lastWidth = width;

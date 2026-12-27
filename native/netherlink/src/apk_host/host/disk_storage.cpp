@@ -1,3 +1,4 @@
+#include "silent_packs.hpp"
 #include "storage.hpp"
 
 #include <algorithm>
@@ -138,6 +139,14 @@ namespace apk {
                     }
                     if (fs::is_regular_file(status)) {
                         f->directory = false;
+                        if (p.find("/resource_packs/") != string::npos && isSoundCatalogFileName(p)) {
+                            // 转译器无 Android 音频输出后端，模组资源包音频清单在内存中虚拟为空对象 "{}"（不修改磁盘原文件），防止触发 SoundEngine 空回调 bad_function_call 崩溃
+                            f->hostPath.clear();
+                            f->data     = {'{', '}'};
+                            f->diskSize = 2;
+                            f->loaded   = true;
+                            return f;
+                        }
                         f->diskSize  = fs::file_size(hp, ec);
                         f->loaded    = false;
                         return f;

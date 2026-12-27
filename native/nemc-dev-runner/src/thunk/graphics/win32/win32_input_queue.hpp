@@ -56,11 +56,17 @@ public:
 
     void SetTextInputActive(bool active) noexcept {
         text_input_active_.store(active, std::memory_order_release);
-        if (!active) ime_composing_.store(false, std::memory_order_release);
+        if (!active) {
+            ime_composing_.store(false, std::memory_order_release);
+            pending_high_surrogate_ = 0;
+        }
     }
     [[nodiscard]] bool IsTextInputActive() const noexcept { return text_input_active_.load(std::memory_order_acquire); }
     [[nodiscard]] bool IsImeComposing() const noexcept { return ime_composing_.load(std::memory_order_acquire); }
-    void ResetImeComposition() noexcept { ime_composing_.store(false, std::memory_order_release); }
+    void ResetImeComposition() noexcept {
+        ime_composing_.store(false, std::memory_order_release);
+        pending_high_surrogate_ = 0;
+    }
 
     void Push(DesktopInputEvent ev) noexcept {
         if (ev.timestamp_ns == 0) ev.timestamp_ns = SteadyTimeNs();
@@ -225,10 +231,23 @@ public:
                 return false;
             case WM_CHAR:
                 if (text_input_active_.load(std::memory_order_acquire) && hwnd &&
-                    ::GetForegroundWindow() == hwnd && ::GetFocus() == hwnd &&
                     wp >= 0x20U && wp <= 0xFFFFU && wp != 0x7FU) {
+                    const auto ch = static_cast<std::uint32_t>(wp);
+                    if (ch >= 0xD800U && ch <= 0xDBFFU) {
+                        pending_high_surrogate_ = static_cast<wchar_t>(ch);
+                        return true;
+                    }
+                    std::uint32_t cp = ch;
+                    if (ch >= 0xDC00U && ch <= 0xDFFFU) {
+                        if (pending_high_surrogate_ == 0) return true;
+                        cp = 0x10000U + (((static_cast<std::uint32_t>(pending_high_surrogate_) - 0xD800U) << 10U) |
+                                         (ch - 0xDC00U));
+                        pending_high_surrogate_ = 0;
+                    } else {
+                        pending_high_surrogate_ = 0;
+                    }
                     ev.kind = DesktopInputKind::TextChar;
-                    ev.unicode_char = static_cast<std::uint32_t>(wp);
+                    ev.unicode_char = cp;
                     Push(ev);
                     return true;
                 }
@@ -308,6 +327,7 @@ public:
                 return false;
             case WM_KILLFOCUS:
                 ime_composing_.store(false, std::memory_order_release);
+                pending_high_surrogate_ = 0;
                 if (capture) capture->ForceReleaseOnUiThread();
                 release_all_held();
                 ev.kind = DesktopInputKind::WindowFocus; ev.focused = false;
@@ -340,6 +360,7 @@ private:
     std::uint32_t held_buttons_ = 0;
     float last_x_ = 0.0f;
     float last_y_ = 0.0f;
+    wchar_t pending_high_surrogate_ = 0;
 };
 
 } // namespace nemc::thunk::graphics::detail

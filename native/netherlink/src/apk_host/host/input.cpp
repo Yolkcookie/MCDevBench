@@ -12,12 +12,28 @@ namespace apk {
         constexpr unsigned keyboard = 0x101, touchscreen = 0x1002, mouse = 0x2002, relativeMouse = 0x20004;
     } // namespace
     unsigned Host::keyCharacter(int code, unsigned meta) {
-        if (code >= 29 && code <= 54) return (meta & 1 ? 'A' : 'a') + code - 29;
-        if (code >= 7 && code <= 16) return '0' + code - 7;
-        if (code == 62) return ' ';
-        if (code == 66) return '\n';
-        if (code == 76) return '/';
-        return 0;
+        const bool shift = (meta & 1u) != 0;
+        if (code >= 29 && code <= 54) return (shift ? 'A' : 'a') + code - 29;
+        if (code >= 7 && code <= 16) {
+            static constexpr const char* kShiftedDigits = ")!@#$%^&*(";
+            return shift ? unsigned(uint8_t(kShiftedDigits[code - 7])) : unsigned('0' + code - 7);
+        }
+        switch (code) {
+        case 62: return ' ';
+        case 66: return '\n';
+        case 55: return shift ? '<' : ',';
+        case 56: return shift ? '>' : '.';
+        case 68: return shift ? '~' : '`';
+        case 69: return shift ? '_' : '-';
+        case 70: return shift ? '+' : '=';
+        case 71: return shift ? '{' : '[';
+        case 72: return shift ? '}' : ']';
+        case 73: return shift ? '|' : '\\';
+        case 74: return shift ? ':' : ';';
+        case 75: return shift ? '"' : '\'';
+        case 76: return shift ? '?' : '/';
+        default: return 0;
+        }
     }
 
     Addr Host::mirroredText() {
@@ -28,11 +44,17 @@ namespace apk {
     void Host::editing(bool visible) {
         if (visible) setGameplay(false);
         else editor.hide();
-        if (graphics && graphics->nativeWindow()) graphics->nativeWindow()->textInput(visible);
+        textEditingActive_.store(editor.visible, std::memory_order_release);
+        if (graphics && graphics->nativeWindow()) graphics->nativeWindow()->textInput(editor.visible);
     }
     void Host::publishText() {
         textMirror = 0;
-        if (textChanged) call(textChanged, {env, activity, mirroredText()});
+        if (textChanged) {
+            // MainActivity.nativeSetTextboxText(String text, int cursorStart, int cursorEnd)
+            const Addr selStart = Addr(uint32_t(int32_t(editor.selectionStart())));
+            const Addr selEnd   = Addr(uint32_t(int32_t(editor.selectionEnd())));
+            call(textChanged, {env, activity, mirroredText(), selStart, selEnd});
+        }
     }
 
     void Host::setGameplay(bool active) {
@@ -152,11 +174,16 @@ namespace apk {
             std::cout << "surface resized " << event.code << "x" << event.scan << std::endl;
             return;
         }
+        const unsigned heldMeta = (controls.keys.contains(59) ? 0x41u : 0) | (controls.keys.contains(60) ? 0x81u : 0)
+                                | (controls.keys.contains(113) ? 0x3000u : 0)
+                                | (controls.keys.contains(114) ? 0x5000u : 0);
+        const unsigned effMeta = heldMeta | event.explicitMeta;
+
         if (event.kind == Input::key && event.down && editor.visible) {
-            // WM_CHAR supplies the committed character (including IME results).
-            // Do not also send its physical key through the Android text path.
-            int  k     = event.code;
-            bool shift = controls.meta & 1, ctrl = controls.meta & 0x1000;
+            // 桌面窗口由 WM_CHAR 提供字符（含 IME 结果）；远程视口流由 op:"text" 提供字符（若未标记 suppressChar 则按物理键回退合成）
+            int        k     = event.code;
+            const bool shift = (effMeta & 1u) != 0;
+            const bool ctrl  = (effMeta & 0x1000u) != 0;
             if (k == 66 && returnPressed) {
                 if (shift && editor.multiline) {
                     if (editor.character(L'\n')) publishText();
@@ -165,7 +192,27 @@ namespace apk {
             }
             if (k == 67 || k == 112 || k == 21 || k == 22 || k == 122 || k == 123 || (k >= 29 && k <= 54)
                 || (k >= 7 && k <= 16) || k == 62 || k == 55 || k == 56 || (k >= 68 && k <= 76)) {
-                if (editor.edit(k, shift, ctrl, clipboard)) publishText();
+                const bool wasEmptyBeforeBackspace = (k == 67 && !ctrl && editor.text().empty());
+                if (ctrl && k == 50) {
+                    std::wstring hostClip;
+                    if (tryReadHostClipboard(hostClip) && !hostClip.empty()) {
+                        clipboard = std::move(hostClip);
+                    }
+                }
+                const bool changed = editor.edit(k, shift, ctrl, clipboard);
+                if (ctrl && (k == 31 || k == 52) && !clipboard.empty()) {
+                    (void)tryWriteHostClipboard(clipboard);
+                }
+                if (changed) {
+                    publishText();
+                } else if (wasEmptyBeforeBackspace && backspacePressed) {
+                    call(backspacePressed, {env, activity});
+                } else if (event.remoteKey && !event.suppressChar && !ctrl) {
+                    const unsigned ch = keyCharacter(k, effMeta);
+                    if (ch >= 32 && editor.character(wchar_t(ch))) {
+                        publishText();
+                    }
+                }
                 return;
             }
         }
@@ -178,8 +225,9 @@ namespace apk {
             if (it == controls.keys.end()) return;
             controls.downTime = it->second.time;
             if (!event.down) controls.keys.erase(it);
-            controls.meta   = (controls.keys.contains(59) ? 0x41u : 0) | (controls.keys.contains(60) ? 0x81u : 0)
-                            | (controls.keys.contains(113) ? 0x3000u : 0) | (controls.keys.contains(114) ? 0x5000u : 0);
+            controls.meta = ((controls.keys.contains(59) ? 0x41u : 0) | (controls.keys.contains(60) ? 0x81u : 0)
+                             | (controls.keys.contains(113) ? 0x3000u : 0) | (controls.keys.contains(114) ? 0x5000u : 0))
+                          | event.explicitMeta;
             controls.source = keyboard;
             controls.action = event.down ? 0 : 1;
             if (!controls.keyObject) controls.keyObject = object(keyEvent);
@@ -283,12 +331,54 @@ namespace apk {
     void Host::processInput(Addr handle) {
         auto* ui = graphics->nativeWindow();
         if (!ui) return;
-        auto batch = ui->input.take();
+
+        // 网易 PE 聊天界面（netease_chat_screen / chat_screen）在按 T 或点击顶部聊天图标打开后默认未聚焦底部输入框；
+        // 延迟数帧确认若仍未触发 showKeyboard，则自动发送一次跨帧 Enter 聚焦输入框，使用户可直接敲键盘打字与输指令。
+        const bool isChatScreen = (screen.find("chat_screen") != string::npos);
+        if (isChatScreen && !lastWasChatScreen_) {
+            chatAutoFocusCountdown_ = 6;
+        } else if (!isChatScreen) {
+            chatAutoFocusCountdown_ = 0;
+        }
+        lastWasChatScreen_ = isChatScreen;
+        if (chatAutoFocusCountdown_ > 0) {
+            --chatAutoFocusCountdown_;
+            if (chatAutoFocusCountdown_ == 0 && isChatScreen && !editor.visible) {
+                Input downEv{Input::key, 66, 28, true};
+                Input upEv{Input::key, 66, 28, false};
+                downEv.remoteKey    = true;
+                downEv.suppressChar = true;
+                upEv.remoteKey      = true;
+                upEv.suppressChar   = true;
+                ui->input.push(downEv);
+                ui->input.push(upEv);
+            }
+        }
+
+        std::vector<Input> batch;
+        if (!deferredNextFrame_.empty()) {
+            batch.swap(deferredNextFrame_);
+        }
+        auto fresh = ui->input.take();
+        if (!fresh.empty()) {
+            batch.insert(batch.end(), fresh.begin(), fresh.end());
+        }
         if (batch.empty()) return;
-        if (current || thread().wait != Thread::parked || uiCaller || pendingUi)
-            throw std::runtime_error("guest UI thread is busy");
+        if (current || thread().wait != Thread::parked || uiCaller || pendingUi) {
+            deferredNextFrame_.insert(deferredNextFrame_.end(), batch.begin(), batch.end());
+            return;
+        }
+
+        std::array<bool, 256> guestKeyDownThisFrame{};
         for (auto e : batch) {
             if (e.kind != Input::resize && stage != Stage::frame && stage != Stage::done) continue;
+            if (e.kind == Input::key && e.code > 0 && static_cast<size_t>(e.code) < guestKeyDownThisFrame.size()) {
+                if (!e.down && guestKeyDownThisFrame[static_cast<size_t>(e.code)]) {
+                    // 避免同帧 KeyDown+KeyUp（如 action="press"）被游戏引擎同帧采样抵消，推迟到下一帧释放
+                    deferredNextFrame_.push_back(e);
+                    continue;
+                }
+            }
             if (e.kind == Input::touch) {
                 e.x = std::clamp(e.x, 0.f, float((std::max)(1, graphics->layout.width - 1)));
                 e.y = std::clamp(e.y, 0.f, float((std::max)(1, graphics->layout.height - 1)));
@@ -301,7 +391,13 @@ namespace apk {
                        && !graphics->layout.pointer(e.x, e.y) && !(e.kind == Input::button && !e.down)) {
                 continue;
             }
+            const bool willGoToGuestKeyDown =
+                (e.kind == Input::key && e.down && !editor.visible && e.code > 0
+                 && static_cast<size_t>(e.code) < guestKeyDownThisFrame.size());
             sendInput(handle, e);
+            if (willGoToGuestKeyDown) {
+                guestKeyDownThisFrame[static_cast<size_t>(e.code)] = true;
+            }
         }
     }
 } // namespace apk

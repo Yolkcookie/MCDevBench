@@ -91,6 +91,8 @@ struct GameActivitySession {
     GuestAddr on_text_input_native = 0;
     std::int64_t last_pointer_down_ms = 0;
     bool touch_down_active = false;
+    bool was_chat_screen = false;
+    std::uint32_t chat_autofocus_frames = 0;
 };
 
 struct InputDispatchCall {

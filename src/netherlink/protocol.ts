@@ -796,13 +796,13 @@ export const NETHERLINK_PAIR_URI_PREFIX = 'mcdevbench://pair?v=1';
 export const NETHERLINK_DEFAULT_PORT = 47120;
 
 /** 插件随附定制版连接器 APK 文件名 */
-export const BUNDLED_NETHERLINK_APK_NAME = 'MCDevBench-1.1.0.apk';
+export const BUNDLED_NETHERLINK_APK_NAME = 'MCDevBench-1.2.0.apk';
 
-/** 插件随附定制版 MCDevBench 连接器 APK 的 Android versionCode（1.1.0 世界重置地形核验 + 服务端明文脚本加载 + 离线暂停保护 -> 25） */
-export const BUNDLED_NETHERLINK_VERSION_CODE = 25;
+/** 插件随附定制版 MCDevBench 连接器 APK 的 Android versionCode（1.2.0 全端键盘输入与聊天栏文本指令桥接 -> 26） */
+export const BUNDLED_NETHERLINK_VERSION_CODE = 26;
 
 /** 当前桌面端配套的最新手机端连接器语义化版本号（低于此版本时提示更新至新版 MCDevBench 连接器） */
-export const BUNDLED_NETHERLINK_MIN_AGENT_VERSION = '1.1.0';
+export const BUNDLED_NETHERLINK_MIN_AGENT_VERSION = '1.2.0';
 
 /**
  * 判断设备上报的 agent_version 是否为旧版连接器（例如 v0.2.4 NetherLink MCDK）。

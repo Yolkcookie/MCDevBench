@@ -3,6 +3,7 @@
 #pragma once
 
 #include "nemc/common/input_event.hpp"
+#include "nemc/common/utf_codec.hpp"
 #include "nemc/thunk/graphics_backend.hpp"
 
 #include <nlohmann/json.hpp>
@@ -83,6 +84,9 @@ struct MappedAndroidKey {
     if (k == "rshift") return {60, 54};
     if (k == "lctrl") return {113, 29};
     if (k == "rctrl") return {114, 97};
+    if (k == "lalt" || k == "alt" || k == "altleft") return {57, 56};
+    if (k == "ralt" || k == "altright") return {58, 100};
+    if (k == "insert") return {124, 110};
     if (k == "up" || k == "arrowup") return {19, 103};
     if (k == "down" || k == "arrowdown") return {20, 108};
     if (k == "left" || k == "arrowleft") return {21, 105};
@@ -225,8 +229,33 @@ struct RemoteInputState {
     bool touch_down = false;
 };
 
+[[nodiscard]] inline char MapRemoteKeyToAsciiFallback(std::int32_t kc, std::uint32_t meta) noexcept {
+    const bool shift = (meta & kAndroidMetaShiftOn) != 0;
+    if (kc >= 29 && kc <= 54) return static_cast<char>((shift ? 'A' : 'a') + (kc - 29));
+    if (kc >= 7 && kc <= 16) {
+        static constexpr const char* kShiftedDigits = ")!@#$%^&*(";
+        return shift ? kShiftedDigits[kc - 7] : static_cast<char>('0' + (kc - 7));
+    }
+    switch (kc) {
+        case 62: return ' ';
+        case 55: return shift ? '<' : ',';
+        case 56: return shift ? '>' : '.';
+        case 68: return shift ? '~' : '`';
+        case 69: return shift ? '_' : '-';
+        case 70: return shift ? '+' : '=';
+        case 71: return shift ? '{' : '[';
+        case 72: return shift ? '}' : ']';
+        case 73: return shift ? '|' : '\\';
+        case 74: return shift ? ':' : ';';
+        case 75: return shift ? '"' : '\'';
+        case 76: return shift ? '?' : '/';
+        default: return '\0';
+    }
+}
+
 [[nodiscard]] inline nlohmann::json DispatchMcdevInputJson(
-    thunk::IGraphicsBackend& gfx, const nlohmann::json& params, RemoteInputState& state) {
+    thunk::IGraphicsBackend& gfx, const nlohmann::json& params, RemoteInputState& state,
+    bool text_input_active = false) {
     using Json = nlohmann::json;
     const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                             std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -280,6 +309,30 @@ struct RemoteInputState {
         return Json{{"ok", true}, {"result", {{"accepted", true}}}};
     }
 
+    if (op == "text") {
+        const std::string raw_utf8 = params.value("text", "");
+        if (!raw_utf8.empty()) {
+            const std::u16string u16 = nemc::Utf8ToUtf16(raw_utf8);
+            for (std::size_t i = 0; i < u16.size(); ++i) {
+                std::uint32_t cp = u16[i];
+                if (cp >= 0xD800U && cp <= 0xDBFFU && i + 1U < u16.size()) {
+                    const std::uint32_t lo = u16[i + 1U];
+                    if (lo >= 0xDC00U && lo <= 0xDFFFU) {
+                        cp = 0x10000U + (((cp - 0xD800U) << 10U) | (lo - 0xDC00U));
+                        ++i;
+                    }
+                }
+                if (cp == '\r') continue;
+                DesktopInputEvent tev{};
+                tev.kind = DesktopInputKind::TextChar;
+                tev.timestamp_ns = now_ns;
+                tev.unicode_char = cp;
+                gfx.InjectInputEvent(tev);
+            }
+        }
+        return Json{{"ok", true}, {"result", {{"accepted", true}}}};
+    }
+
     if (op == "key") {
         const std::string action = params.value("action", "press");
         if (action == "release_all") {
@@ -298,16 +351,42 @@ struct RemoteInputState {
         if (mapped.android_code <= 0) {
             return Json{{"ok", true}, {"result", {{"accepted", false}, {"reason", "unmapped_key"}}}};
         }
+        const bool suppress_char = params.value("suppress_char", false);
+        const bool explicit_shift = params.value("shift", false);
+        const bool explicit_ctrl = params.value("ctrl", false);
+        const bool explicit_alt = params.value("alt", false);
+        auto compute_meta = [&]() noexcept -> std::uint32_t {
+            std::uint32_t m = 0;
+            if (state.held_keys[59] || state.held_keys[60] || explicit_shift) m |= kAndroidMetaShiftOn;
+            if (state.held_keys[113] || state.held_keys[114] || explicit_ctrl) m |= kAndroidMetaCtrlOn;
+            if (state.held_keys[57] || state.held_keys[58] || explicit_alt) m |= kAndroidMetaAltOn;
+            return m;
+        };
         auto push_k = [&](bool down) {
+            if (static_cast<std::size_t>(mapped.android_code) < state.held_keys.size()) {
+                state.held_keys[static_cast<std::size_t>(mapped.android_code)] = down;
+            }
+            const std::uint32_t meta = compute_meta();
             DesktopInputEvent kev{};
             kev.kind = down ? DesktopInputKind::KeyDown : DesktopInputKind::KeyUp;
             kev.timestamp_ns = now_ns;
             kev.key_code = mapped.android_code;
             kev.scan_code = mapped.linux_scan;
-            if (static_cast<std::size_t>(mapped.android_code) < state.held_keys.size()) {
-                state.held_keys[static_cast<std::size_t>(mapped.android_code)] = down;
-            }
+            kev.meta_state = meta;
             gfx.InjectInputEvent(kev);
+
+            // 若文本框已激活且调用方未附带独立 op:"text"（如首键过渡期或自动化脚本），自动补发单字符 TextChar
+            if (down && text_input_active && !suppress_char &&
+                (meta & (kAndroidMetaCtrlOn | kAndroidMetaAltOn)) == 0) {
+                const char ch = MapRemoteKeyToAsciiFallback(mapped.android_code, meta);
+                if (ch != '\0') {
+                    DesktopInputEvent tev{};
+                    tev.kind = DesktopInputKind::TextChar;
+                    tev.timestamp_ns = now_ns;
+                    tev.unicode_char = static_cast<std::uint32_t>(static_cast<unsigned char>(ch));
+                    gfx.InjectInputEvent(tev);
+                }
+            }
         };
         if (action == "down") push_k(true);
         else if (action == "up") push_k(false);

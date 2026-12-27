@@ -14,8 +14,8 @@ android {
         // minSdk 不能高于 targetSdk；宿主实际需要 Android 11（ResourcesLoader），由 LauncherActivity 运行时检查。
         minSdk = 28
         targetSdk = 28
-        versionCode = 25
-        versionName = "1.1.0"
+        versionCode = 26
+        versionName = "1.2.0"
         ndk { abiFilters += "arm64-v8a" } // dev 版只提供 arm64-v8a
 
         externalNativeBuild {

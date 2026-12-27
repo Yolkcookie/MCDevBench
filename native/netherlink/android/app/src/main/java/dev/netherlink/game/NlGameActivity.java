@@ -8,6 +8,7 @@ import android.content.res.loader.ResourcesLoader;
 import android.content.res.loader.ResourcesProvider;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
+import android.view.KeyEvent;
 
 import java.io.File;
 import java.io.IOException;
@@ -177,6 +178,7 @@ public class NlGameActivity extends com.mojang.minecraftpe.MainActivity {
         if (current != null) {
             current.onRuntimeMessage(message);
         }
+        GameKeyboard.onRuntimeMessage(this, message);
         super.setRuntimeMsg(message);
     }
 
@@ -187,6 +189,33 @@ public class NlGameActivity extends com.mojang.minecraftpe.MainActivity {
         if (current != null) {
             current.tick(this);
         }
+    }
+
+    @Override
+    public void showKeyboard(
+            String startingText,
+            int maxLength,
+            boolean limitInput,
+            boolean numbersOnly,
+            boolean isMultiline,
+            int textType) {
+        super.showKeyboard(startingText, maxLength, limitInput, numbersOnly, isMultiline, textType);
+        GameKeyboard.onShowKeyboard(this, isMultiline);
+    }
+
+    @Override
+    public void hideKeyboard() {
+        GameKeyboard.onHideKeyboard();
+        super.hideKeyboard();
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        return GameKeyboard.handleActivityDispatchKeyEvent(this, event);
+    }
+
+    boolean callSuperDispatchKeyEvent(KeyEvent event) {
+        return super.dispatchKeyEvent(event);
     }
 
     @Override

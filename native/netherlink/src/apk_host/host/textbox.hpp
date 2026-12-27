@@ -35,10 +35,21 @@ namespace apk {
         bool                visible = false, multiline = false;
         const std::wstring& text() const { return value; }
         size_t              caret() const { return point; }
+        size_t              selectionStart() const { return std::min(point, anchor); }
+        size_t              selectionEnd() const { return std::max(point, anchor); }
         void                setCaret(int position) {
             size_t p = std::clamp(position, 0, int(value.size()));
             if (p && p < value.size() && trail(value[p]) && lead(value[p - 1])) --p;
             move(p, false);
+        }
+        void setSelection(int start, int end) {
+            size_t s = std::clamp(start, 0, int(value.size()));
+            size_t e = std::clamp(end, 0, int(value.size()));
+            if (s && s < value.size() && trail(value[s]) && lead(value[s - 1])) --s;
+            if (e && e < value.size() && trail(value[e]) && lead(value[e - 1])) --e;
+            anchor = s;
+            point  = e;
+            high   = 0;
         }
         void set(std::wstring text) {
             if (text.size() > capacity) text.resize(capacity);
@@ -89,15 +100,16 @@ namespace apk {
             bool pair = units[0] && trail(ch);
             return replace(std::wstring_view(units + (pair ? 0 : 1), pair ? 2 : 1));
         }
-        // Returns true only when the client needs a new full-text notification.
+        // Returns true only when the client needs a new full-text or selection notification.
         bool edit(int key, bool shift, bool ctrl, std::wstring& clipboard) {
+            const size_t prevPoint = point, prevAnchor = anchor;
             auto lo = std::min(point, anchor), hi = std::max(point, anchor);
             high = 0;
             if (ctrl) {
                 if (key == 29) {
                     anchor = 0;
                     point  = value.size();
-                    return false;
+                    return point != prevPoint || anchor != prevAnchor;
                 } // A
                 if (key == 50) return !clipboard.empty() && replace(clipboard); // V
                 if ((key == 31 || key == 52) && hi != lo) {
@@ -115,18 +127,21 @@ namespace apk {
                 return replace({});
             case 21:
                 move(!shift && lo != hi ? lo : before(point), shift);
-                break;
+                return point != prevPoint || anchor != prevAnchor;
             case 22:
                 move(!shift && lo != hi ? hi : after(point), shift);
-                break;
+                return point != prevPoint || anchor != prevAnchor;
             case 122:
                 move(0, shift);
-                break;
+                return point != prevPoint || anchor != prevAnchor;
             case 123:
                 move(value.size(), shift);
-                break;
+                return point != prevPoint || anchor != prevAnchor;
             }
             return false;
         }
     };
+
+    bool tryReadHostClipboard(std::wstring& out) noexcept;
+    bool tryWriteHostClipboard(std::wstring_view text) noexcept;
 } // namespace apk

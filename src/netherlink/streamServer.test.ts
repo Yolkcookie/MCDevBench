@@ -377,6 +377,11 @@ test('NetherLinkStreamServer streams PC background window MJPEG NLSV frames and 
                                 JSON.stringify({ op: 'key', key: 'w', action: 'down' })
                             )
                         );
+                        clientSock.write(
+                            encodeMaskedClientWsText(
+                                JSON.stringify({ op: 'text', text: '/say 你好' })
+                            )
+                        );
                         setTimeout(() => {
                             clientSock.destroy();
                             resolve();
@@ -401,6 +406,7 @@ test('NetherLinkStreamServer streams PC background window MJPEG NLSV frames and 
         assert.equal(observedMetaCodec, 'mjpeg');
         assert.ok(forwardedInputs.some(i => i.pid === 4242 && i.cmd.op === 'touch' && i.cmd.phase === 'down'));
         assert.ok(forwardedInputs.some(i => i.pid === 4242 && i.cmd.op === 'key' && i.cmd.key === 'w'));
+        assert.ok(forwardedInputs.some(i => i.pid === 4242 && i.cmd.op === 'text' && i.cmd.text === '/say 你好'));
         assert.ok(forwardedInputs.some(i => i.pid === 4242 && i.cmd.op === 'touch' && i.cmd.phase === 'cancel'));
     } finally {
         streamServer.dispose();

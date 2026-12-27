@@ -218,6 +218,9 @@ public:
         if (graphics_) window_visible_ = !graphics_->IsWindowParked();
     }
 
+    void SetTextInputActive(bool active) noexcept {
+        text_input_active_.store(active, std::memory_order_release);
+    }
     void SetWorldName(std::string name) { std::lock_guard lk(state_mu_); world_name_ = std::move(name); }
     void MarkEnteredWorld() { std::lock_guard lk(state_mu_); phase_ = "in_world"; boot_stage_ = "in_world"; ++world_epoch_; }
     void MarkReloadingWorld() { std::lock_guard lk(state_mu_); phase_ = "loading"; boot_stage_ = "starting_world"; }
@@ -290,6 +293,7 @@ private:
                 {"screen", screen_},
                 {"swaps", swaps_},
                 {"window_visible", window_visible_},
+                {"text_input", text_input_active_.load(std::memory_order_acquire)},
                 {"engine_version", engine_ver_},
                 {"game_semver", game_semver_},
             });
@@ -348,7 +352,8 @@ private:
             thunk::IGraphicsBackend* gfx = nullptr;
             { std::lock_guard lk(state_mu_); gfx = graphics_; }
             if (!gfx) return MakeErrReply("game_not_running", "NEMC-Dev-Runner graphics window is still initializing");
-            return DispatchMcdevInputJson(*gfx, params, input_state_);
+            return DispatchMcdevInputJson(*gfx, params, input_state_,
+                                          text_input_active_.load(std::memory_order_acquire));
         }
         if (method == "host.capture") {
             thunk::IGraphicsBackend* gfx = nullptr;
@@ -370,7 +375,9 @@ private:
             }
             return MakeOkReply(Json{
                 {"seq", seq}, {"width", out_w}, {"height", out_h},
-                {"full_width", rw}, {"full_height", rh}, {"jpeg_base64", std::move(b64)},
+                {"full_width", rw}, {"full_height", rh},
+                {"text_input", text_input_active_.load(std::memory_order_acquire)},
+                {"jpeg_base64", std::move(b64)},
             });
         }
         if (method == "host.exec" || method == "host.reload" || method == "host.automation") {
@@ -406,6 +413,7 @@ private:
     std::uint16_t port_ = 0;
     std::thread accept_thread_;
     std::atomic<bool> stop_requested_{false};
+    std::atomic<bool> text_input_active_{false};
 
     std::mutex state_mu_;
     thunk::IGraphicsBackend* graphics_ = nullptr;

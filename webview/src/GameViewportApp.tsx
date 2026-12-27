@@ -391,20 +391,34 @@ const PC_STREAM_KEY_MAP: Record<string, string> = {
   ShiftRight: 'rshift',
   ControlLeft: 'lctrl',
   ControlRight: 'rctrl',
+  AltLeft: 'lalt',
+  AltRight: 'ralt',
   Escape: 'esc',
   Enter: 'enter',
+  NumpadEnter: 'enter',
   Backspace: 'backspace',
   Tab: 'tab',
+  Insert: 'insert',
   Delete: 'delete',
   Home: 'home',
   End: 'end',
   PageUp: 'pageup',
   PageDown: 'pagedown',
   Slash: 'slash',
+  NumpadDivide: 'slash',
   Minus: 'minus',
+  NumpadSubtract: 'minus',
   Equal: 'equals',
+  NumpadAdd: 'equals',
   Comma: 'comma',
   Period: 'period',
+  NumpadDecimal: 'period',
+  Semicolon: 'semicolon',
+  Quote: 'apostrophe',
+  Backquote: 'grave',
+  BracketLeft: 'lbracket',
+  BracketRight: 'rbracket',
+  Backslash: 'backslash',
   ArrowUp: 'up',
   ArrowDown: 'down',
   ArrowLeft: 'left',
@@ -419,6 +433,16 @@ const PC_STREAM_KEY_MAP: Record<string, string> = {
   Digit7: '7',
   Digit8: '8',
   Digit9: '9',
+  Numpad0: '0',
+  Numpad1: '1',
+  Numpad2: '2',
+  Numpad3: '3',
+  Numpad4: '4',
+  Numpad5: '5',
+  Numpad6: '6',
+  Numpad7: '7',
+  Numpad8: '8',
+  Numpad9: '9',
   F1: 'f1',
   F2: 'f2',
   F3: 'f3',
@@ -429,8 +453,26 @@ const PC_STREAM_KEY_MAP: Record<string, string> = {
   F8: 'f8',
   F9: 'f9',
   F10: 'f10',
+  F11: 'f11',
   F12: 'f12',
 };
+
+const IME_PASSTHROUGH_KEY_CODES = new Set<string>([
+  'Enter',
+  'NumpadEnter',
+  'Escape',
+  'Backspace',
+  'Delete',
+  'Tab',
+  'ArrowUp',
+  'ArrowDown',
+  'ArrowLeft',
+  'ArrowRight',
+  'Home',
+  'End',
+  'PageUp',
+  'PageDown',
+]);
 
 export default function GameViewportApp() {
   const isZh = document.documentElement.lang.toLowerCase().startsWith('zh');
@@ -445,6 +487,7 @@ export default function GameViewportApp() {
   const [debugKeybindings, setDebugKeybindings] = useState<Record<string, unknown>>({});
   const [streamEndpoint, setStreamEndpoint] = useState<{ wsUrl: string; token: string } | null>(null);
   const [streamMetricsByDevice, setStreamMetricsByDevice] = useState<Record<string, StreamRenderMetrics>>({});
+  const [textInputByDevice, setTextInputByDevice] = useState<Record<string, boolean>>({});
   const [legacyFallbackByDevice, setLegacyFallbackByDevice] = useState<Record<string, string>>({});
   const [dismissedApkBanner, setDismissedApkBanner] = useState(false);
   const [actionErrorsByDevice, setActionErrorsByDevice] = useState<Record<string, string>>({});
@@ -459,6 +502,8 @@ export default function GameViewportApp() {
   const anchorRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLDivElement>(null);
   const streamCanvasRef = useRef<HTMLCanvasElement>(null);
+  const imeInputRef = useRef<HTMLTextAreaElement>(null);
+  const imeComposingRef = useRef<boolean>(false);
   const streamPlayerRef = useRef<NetherLinkStreamPlayer | null>(null);
   const liveTouchRef = useRef<LiveTouchSession | null>(null);
   const rippleSeqRef = useRef(1);
@@ -518,6 +563,9 @@ export default function GameViewportApp() {
 
   const activeFrame = activeStreamTargetId ? framesByDevice[activeStreamTargetId] ?? null : null;
   const activeStreamMetrics = activeStreamTargetId ? streamMetricsByDevice[activeStreamTargetId] ?? null : null;
+  const isRemoteTextInputActive = Boolean(activeStreamTargetId && textInputByDevice[activeStreamTargetId]);
+  const isRemoteTextInputActiveRef = useRef<boolean>(isRemoteTextInputActive);
+  isRemoteTextInputActiveRef.current = isRemoteTextInputActive;
   const legacyReason = activeStreamTargetId ? legacyFallbackByDevice[activeStreamTargetId] ?? '' : '';
   const isLegacyStreamFallback = Boolean(legacyReason);
   const actionError = activeNlkDeviceId ? actionErrorsByDevice[activeNlkDeviceId] ?? null : null;
@@ -909,6 +957,9 @@ export default function GameViewportApp() {
       onMetrics: (metrics) => {
         setStreamMetricsByDevice((prev) => ({ ...prev, [devId]: metrics }));
       },
+      onTextInputStateChange: (active) => {
+        setTextInputByDevice((prev) => (prev[devId] === active ? prev : { ...prev, [devId]: active }));
+      },
       onLegacyFallbackRequired: (reason) => {
         setLegacyFallbackByDevice((prev) => ({ ...prev, [devId]: reason || 'legacy' }));
         if (isCrossPlatformTab) {
@@ -945,6 +996,7 @@ export default function GameViewportApp() {
         streamPlayerRef.current = null;
       }
       player.dispose();
+      setTextInputByDevice((prev) => (prev[devId] ? { ...prev, [devId]: false } : prev));
       if (isCrossPlatformTab) {
         vscode.postMessage({
           type: 'netherlinkStreamStatus',
@@ -1068,7 +1120,203 @@ export default function GameViewportApp() {
     };
   }, [isCrossPlatformTab, inWorld, isLegacyStreamFallback, activeNlkDeviceId, lastFrameAt, lastCaptureElapsedMs]);
 
-  // 键盘快捷键与跨端控制（支持多键同按跟踪、失焦自动释放、PC 顶栏焦点热重载转发）
+  // 远端游戏进入/退出文本输入态（聊天窗口、命令方块、搜索框、告示牌等）时自动切换隐藏 IME 输入框焦点
+  useEffect(() => {
+    const imeEl = imeInputRef.current;
+    if (isRemoteTextInputActive && isLiveStreamSurface && inWorld && !isLegacyStreamFallback) {
+      if (pressedControlKeysRef.current.size > 0) {
+        pressedControlKeysRef.current.clear();
+        lastKeyDispatchAtRef.current = {};
+        streamPlayerRef.current?.sendKey('', 'release_all');
+      }
+      if (imeEl) {
+        imeComposingRef.current = false;
+        imeEl.value = '';
+        imeEl.focus({ preventScroll: true });
+      }
+      return;
+    }
+    imeComposingRef.current = false;
+    if (imeEl) {
+      imeEl.value = '';
+      if (document.activeElement === imeEl) {
+        imeEl.blur();
+      }
+    }
+  }, [isRemoteTextInputActive, isLiveStreamSurface, inWorld, isLegacyStreamFallback, activeStreamTargetId]);
+
+  const tryTriggerHotReloadShortcut = useCallback(
+    (e: { keyCode: number; code: string; preventDefault: () => void }, allowSingleLetter: boolean): boolean => {
+      if (!allowSingleLetter && !/^F(?:[1-9]|1[0-2])$/.test(e.code)) {
+        return false;
+      }
+      const keyCodeStr = String(e.keyCode);
+      const crossKey =
+        typeof debugKeybindings.reload_cross_platform_key === 'string'
+          ? debugKeybindings.reload_cross_platform_key
+          : '';
+      const pyKey = typeof debugKeybindings.reload_key === 'string' ? debugKeybindings.reload_key : '';
+      const worldKey =
+        typeof debugKeybindings.reload_world_key === 'string' ? debugKeybindings.reload_world_key : '';
+      const addonKey =
+        typeof debugKeybindings.reload_addon_key === 'string' ? debugKeybindings.reload_addon_key : '';
+      const shaderKey =
+        typeof debugKeybindings.reload_shaders_key === 'string' ? debugKeybindings.reload_shaders_key : '';
+
+      const matchKind =
+        crossKey && keyCodeStr === crossKey
+          ? 'crossPlatformSync'
+          : pyKey && keyCodeStr === pyKey
+            ? 'scripts'
+            : worldKey && keyCodeStr === worldKey
+              ? 'world'
+              : addonKey && keyCodeStr === addonKey
+                ? 'addons'
+                : shaderKey && keyCodeStr === shaderKey
+                  ? 'shaders'
+                  : null;
+      if (!matchKind) {
+        return false;
+      }
+      e.preventDefault();
+      if (isCrossPlatformTab) {
+        vscode.postMessage({
+          type: 'netherlinkHotReloadShortcut',
+          deviceId: activeNlkDeviceId,
+          kind: matchKind,
+        });
+      } else if (activeSession) {
+        vscode.postMessage({
+          type: 'pcHotReloadShortcut',
+          sessionId: activeSession.id,
+          kind: matchKind,
+        });
+      }
+      return true;
+    },
+    [debugKeybindings, isCrossPlatformTab, activeNlkDeviceId, activeSession],
+  );
+
+  const handleImeCompositionStart = useCallback(() => {
+    imeComposingRef.current = true;
+  }, []);
+
+  const handleImeCompositionEnd = useCallback((e: React.CompositionEvent<HTMLTextAreaElement>) => {
+    imeComposingRef.current = false;
+    const el = e.currentTarget;
+    const committed = el.value.replace(/\r\n|\r|\n/g, '');
+    el.value = '';
+    if (committed) {
+      streamPlayerRef.current?.sendText(committed);
+    }
+  }, []);
+
+  const handleImeInput = useCallback((e: React.FormEvent<HTMLTextAreaElement>) => {
+    const nativeEvt = e.nativeEvent as InputEvent | undefined;
+    if (imeComposingRef.current || nativeEvt?.isComposing) {
+      return;
+    }
+    const el = e.currentTarget;
+    const text = el.value.replace(/\r\n|\r|\n/g, '');
+    el.value = '';
+    if (text) {
+      streamPlayerRef.current?.sendText(text);
+    }
+  }, []);
+
+  const handleImePaste = useCallback((e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const pasted = e.clipboardData?.getData('text/plain') ?? '';
+    if (pasted) {
+      streamPlayerRef.current?.sendText(pasted.replace(/\r\n/g, '\n'));
+    }
+  }, []);
+
+  const handleImeKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+      e.stopPropagation();
+      if (imeComposingRef.current || e.nativeEvent.isComposing || e.keyCode === 229) {
+        return;
+      }
+
+      if (!e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (tryTriggerHotReloadShortcut(e, false)) {
+          return;
+        }
+      }
+
+      const hasCtrl = e.ctrlKey || e.metaKey;
+      if (hasCtrl && !e.altKey) {
+        if (e.code === 'KeyV') {
+          // 交由紧随其后的 onPaste 读取本机剪贴板并经 sendText 跨端粘贴
+          return;
+        }
+        if (e.code === 'KeyA' || e.code === 'KeyC' || e.code === 'KeyX') {
+          e.preventDefault();
+          const mapped = PC_STREAM_KEY_MAP[e.code];
+          if (mapped) {
+            streamPlayerRef.current?.sendKey(mapped, 'press', {
+              ctrl: true,
+              shift: e.shiftKey,
+              suppressChar: true,
+            });
+          }
+          return;
+        }
+      }
+
+      if (IME_PASSTHROUGH_KEY_CODES.has(e.code)) {
+        e.preventDefault();
+        const mapped = PC_STREAM_KEY_MAP[e.code];
+        if (mapped) {
+          if (!e.repeat) {
+            pressedControlKeysRef.current.add(e.code);
+            streamPlayerRef.current?.sendKey(mapped, 'down', {
+              shift: e.shiftKey,
+              ctrl: hasCtrl,
+              alt: e.altKey,
+              suppressChar: true,
+            });
+          } else if (
+            e.code === 'Backspace' ||
+            e.code === 'Delete' ||
+            e.code === 'ArrowLeft' ||
+            e.code === 'ArrowRight' ||
+            e.code === 'ArrowUp' ||
+            e.code === 'ArrowDown'
+          ) {
+            streamPlayerRef.current?.sendKey(mapped, 'press', {
+              shift: e.shiftKey,
+              ctrl: hasCtrl,
+              alt: e.altKey,
+              suppressChar: true,
+            });
+          }
+        }
+      }
+    },
+    [tryTriggerHotReloadShortcut],
+  );
+
+  const handleImeKeyUp = useCallback((e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    e.stopPropagation();
+    if (IME_PASSTHROUGH_KEY_CODES.has(e.code)) {
+      const mapped = PC_STREAM_KEY_MAP[e.code];
+      if (mapped && pressedControlKeysRef.current.has(e.code)) {
+        e.preventDefault();
+        pressedControlKeysRef.current.delete(e.code);
+        streamPlayerRef.current?.sendKey(mapped, 'up', {
+          shift: e.shiftKey,
+          ctrl: e.ctrlKey || e.metaKey,
+          alt: e.altKey,
+          suppressChar: true,
+        });
+      }
+    }
+  }, []);
+
+  // 键盘快捷键与跨端控制（支持多键同按跟踪、失焦自动释放、PC 顶栏焦点热重载转发及全端实时流键盘直通）
   useEffect(() => {
     const shouldThrottle = (code: string, minIntervalMs: number): boolean => {
       const now = Date.now();
@@ -1080,71 +1328,66 @@ export default function GameViewportApp() {
       return false;
     };
 
+    const isDirectKeyLiveStreamActive = (): boolean =>
+      Boolean(isLiveStreamSurface && streamPlayerRef.current?.isConnected && !isLegacyStreamFallback);
+
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.ctrlKey || e.metaKey || e.altKey || isEditableElement(e.target)) {
+      if (isEditableElement(e.target)) {
         return;
       }
 
-      if (!e.repeat) {
-        const keyCodeStr = String(e.keyCode);
-        const crossKey = typeof debugKeybindings.reload_cross_platform_key === 'string' ? debugKeybindings.reload_cross_platform_key : '';
-        const pyKey = typeof debugKeybindings.reload_key === 'string' ? debugKeybindings.reload_key : '';
-        const worldKey = typeof debugKeybindings.reload_world_key === 'string' ? debugKeybindings.reload_world_key : '';
-        const addonKey = typeof debugKeybindings.reload_addon_key === 'string' ? debugKeybindings.reload_addon_key : '';
-        const shaderKey = typeof debugKeybindings.reload_shaders_key === 'string' ? debugKeybindings.reload_shaders_key : '';
+      const isModifierOnly =
+        e.code === 'ControlLeft' ||
+        e.code === 'ControlRight' ||
+        e.code === 'ShiftLeft' ||
+        e.code === 'ShiftRight' ||
+        e.code === 'AltLeft' ||
+        e.code === 'AltRight';
+      const hasCtrl = e.ctrlKey || e.metaKey;
 
-        const matchKind =
-          crossKey && keyCodeStr === crossKey
-            ? 'crossPlatformSync'
-            : pyKey && keyCodeStr === pyKey
-              ? 'scripts'
-              : worldKey && keyCodeStr === worldKey
-                ? 'world'
-                : addonKey && keyCodeStr === addonKey
-                  ? 'addons'
-                  : shaderKey && keyCodeStr === shaderKey
-                    ? 'shaders'
-                    : null;
-
-        if (matchKind) {
-          e.preventDefault();
-          if (isCrossPlatformTab) {
-            vscode.postMessage({
-              type: 'netherlinkHotReloadShortcut',
-              deviceId: activeNlkDeviceId,
-              kind: matchKind,
-            });
-          } else if (activeSession) {
-            vscode.postMessage({
-              type: 'pcHotReloadShortcut',
-              sessionId: activeSession.id,
-              kind: matchKind,
-            });
-          }
+      if (!e.repeat && !hasCtrl && !e.altKey) {
+        if (tryTriggerHotReloadShortcut(e, !isRemoteTextInputActiveRef.current)) {
           return;
         }
       }
 
-      const isDirectKeyLiveStream = Boolean(
-        isPcStreamTab ||
-          (isCrossPlatformTab &&
-            (activeNlkDevice?.isRemotePc || activeNlkDevice?.isApkTranslator) &&
-            streamPlayerRef.current?.isConnected &&
-            !isLegacyStreamFallback),
-      );
-      if (isDirectKeyLiveStream && inWorld) {
+      if (isDirectKeyLiveStreamActive() && inWorld) {
+        if (hasCtrl && !isModifierOnly && !e.altKey) {
+          if (e.code === 'KeyV') {
+            return;
+          }
+          if (e.code === 'KeyA' || e.code === 'KeyC' || e.code === 'KeyX') {
+            const mappedShortcut = PC_STREAM_KEY_MAP[e.code];
+            if (mappedShortcut) {
+              e.preventDefault();
+              streamPlayerRef.current?.sendKey(mappedShortcut, 'press', {
+                ctrl: true,
+                shift: e.shiftKey,
+              });
+            }
+          }
+          return;
+        }
+        if (e.metaKey && !isModifierOnly) {
+          return;
+        }
+
         const mappedKey = PC_STREAM_KEY_MAP[e.code];
         if (mappedKey) {
           e.preventDefault();
           if (!e.repeat) {
             pressedControlKeysRef.current.add(e.code);
-            streamPlayerRef.current?.sendKey(mappedKey, 'down');
+            streamPlayerRef.current?.sendKey(mappedKey, 'down', {
+              shift: e.shiftKey,
+              ctrl: e.ctrlKey,
+              alt: e.altKey,
+            });
           }
         }
         return;
       }
 
-      if (!isCrossPlatformTab || !inWorld) {
+      if (hasCtrl || e.altKey || !isCrossPlatformTab || !inWorld) {
         return;
       }
 
@@ -1223,8 +1466,7 @@ export default function GameViewportApp() {
           }
           break;
         }
-        case 'Escape':
-        case 'Backspace': {
+        case 'Escape': {
           if (!e.repeat) {
             e.preventDefault();
             vscode.postMessage({
@@ -1239,15 +1481,16 @@ export default function GameViewportApp() {
     };
 
     const handleKeyUp = (e: KeyboardEvent) => {
-      if (
-        isPcStreamTab ||
-        (isCrossPlatformTab && (activeNlkDevice?.isRemotePc || activeNlkDevice?.isApkTranslator))
-      ) {
+      if (isDirectKeyLiveStreamActive()) {
         const mappedKey = PC_STREAM_KEY_MAP[e.code];
         if (mappedKey && pressedControlKeysRef.current.has(e.code)) {
           e.preventDefault();
           pressedControlKeysRef.current.delete(e.code);
-          streamPlayerRef.current?.sendKey(mappedKey, 'up');
+          streamPlayerRef.current?.sendKey(mappedKey, 'up', {
+            shift: e.shiftKey,
+            ctrl: e.ctrlKey,
+            alt: e.altKey,
+          });
         }
         return;
       }
@@ -1269,14 +1512,22 @@ export default function GameViewportApp() {
       }
     };
 
+    const handleWindowPaste = (e: ClipboardEvent) => {
+      if (isEditableElement(e.target) || !isDirectKeyLiveStreamActive() || !inWorld) {
+        return;
+      }
+      const pasted = e.clipboardData?.getData('text/plain') ?? '';
+      if (pasted) {
+        e.preventDefault();
+        streamPlayerRef.current?.sendText(pasted.replace(/\r\n/g, '\n'));
+      }
+    };
+
     const releaseAllKeysOnBlur = () => {
       if (pressedControlKeysRef.current.size > 0) {
         pressedControlKeysRef.current.clear();
         lastKeyDispatchAtRef.current = {};
-        if (
-          isPcStreamTab ||
-          (isCrossPlatformTab && (activeNlkDevice?.isRemotePc || activeNlkDevice?.isApkTranslator))
-        ) {
+        if (isLiveStreamSurface && !isLegacyStreamFallback) {
           streamPlayerRef.current?.sendKey('', 'release_all');
         } else if (isCrossPlatformTab && activeNlkDeviceId) {
           vscode.postMessage({ type: 'netherlinkKeyRelease', deviceId: activeNlkDeviceId });
@@ -1286,23 +1537,22 @@ export default function GameViewportApp() {
 
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
+    window.addEventListener('paste', handleWindowPaste);
     window.addEventListener('blur', releaseAllKeysOnBlur);
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
+      window.removeEventListener('paste', handleWindowPaste);
       window.removeEventListener('blur', releaseAllKeysOnBlur);
       releaseAllKeysOnBlur();
     };
   }, [
+    isLiveStreamSurface,
     isCrossPlatformTab,
-    isPcStreamTab,
     isLegacyStreamFallback,
-    activeNlkDevice?.isRemotePc,
-    activeNlkDevice?.isApkTranslator,
     inWorld,
     activeNlkDeviceId,
-    activeSession,
-    debugKeybindings,
+    tryTriggerHotReloadShortcut,
   ]);
 
   const spawnRipple = useCallback((x: number, y: number, kind: 'tap' | 'hold') => {
@@ -1525,6 +1775,13 @@ export default function GameViewportApp() {
         spawnRipple(finalX, finalY, 'tap');
       }
       streamPlayerRef.current?.sendTouch('up', finalX, finalY);
+      if (isRemoteTextInputActiveRef.current) {
+        window.requestAnimationFrame(() => {
+          if (isRemoteTextInputActiveRef.current) {
+            imeInputRef.current?.focus({ preventScroll: true });
+          }
+        });
+      }
       return;
     }
 
@@ -1730,8 +1987,8 @@ export default function GameViewportApp() {
           {isLiveStreamSurface ? (
             <span className="gv-hint">
               {isZh
-                ? '鼠标点击/长按/实时拖动 · WASD 移动 · 方向键视角 · Space 跳跃 · E 背包 · Esc 返回'
-                : 'Mouse tap/hold/drag · WASD move · Arrows look · Space jump · E bag · Esc back'}
+                ? '鼠标点击/拖动 · WASD 移动 · Space 跳跃 · T / 聊天与指令 · E 背包 · Esc 返回'
+                : 'Mouse tap/drag · WASD move · Space jump · T / chat & cmd · E bag · Esc back'}
             </span>
           ) : (
             <span className="gv-hint">{isZh ? '游戏内按 Esc 可释放鼠标光标' : 'Press Esc in-game to release cursor'}</span>
@@ -1797,6 +2054,22 @@ export default function GameViewportApp() {
                 onLostPointerCapture={handlePointerCancel}
               >
                 <canvas ref={streamCanvasRef} className="gv-stream-canvas" />
+                <textarea
+                  ref={imeInputRef}
+                  className="gv-ime-input"
+                  tabIndex={-1}
+                  aria-hidden="true"
+                  autoCapitalize="off"
+                  autoComplete="off"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  onCompositionStart={handleImeCompositionStart}
+                  onCompositionEnd={handleImeCompositionEnd}
+                  onInput={handleImeInput}
+                  onPaste={handleImePaste}
+                  onKeyDown={handleImeKeyDown}
+                  onKeyUp={handleImeKeyUp}
+                />
 
                 {!isFullyInWorld && renderCrossPlatformLoadingCard(true)}
 

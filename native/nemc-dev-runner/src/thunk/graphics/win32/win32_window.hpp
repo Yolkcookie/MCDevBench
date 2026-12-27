@@ -383,8 +383,19 @@ private:
             ::ShowWindow(hwnd, SW_SHOWNORMAL);
             ::SetWindowPos(hwnd, HWND_TOPMOST, cx, cy, tw, th, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
             ::SetWindowPos(hwnd, HWND_NOTOPMOST, cx, cy, tw, th, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            const DWORD fg_tid = fg ? ::GetWindowThreadProcessId(fg, nullptr) : 0;
+            const DWORD cur_tid = ::GetCurrentThreadId();
+            bool attached = false;
+            if (fg_tid != 0 && fg_tid != cur_tid) {
+                attached = ::AttachThreadInput(fg_tid, cur_tid, TRUE) != FALSE;
+            }
             ::BringWindowToTop(hwnd);
             ::SetForegroundWindow(hwnd);
+            ::SetActiveWindow(hwnd);
+            ::SetFocus(hwnd);
+            if (attached) {
+                ::AttachThreadInput(fg_tid, cur_tid, FALSE);
+            }
         }
     }
 

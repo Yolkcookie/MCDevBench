@@ -282,6 +282,20 @@ MCDK_API_EXPORT int mcdk_api_pc_post_input_json(
             return res.has_value() ? 1 : 0;
         }
 
+        if (op == "text") {
+            const std::string text = cmd.value("text", "");
+            if (text.empty()) {
+                return 1;
+            }
+            std::vector<MCDevTool::Input::Step> steps{
+                MCDevTool::Input::TextStep{
+                    .value = text,
+                },
+            };
+            const auto res = MCDevTool::Input::run(static_cast<int>(gamePid), steps, opts);
+            return res.has_value() ? 1 : 0;
+        }
+
         if (op == "key") {
             const std::string keyName = cmd.value("key", "");
             const std::string action  = cmd.value("action", "press");

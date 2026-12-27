@@ -220,6 +220,32 @@ inline bool TryHandleActiveTextBoxKeyDown(InputPumpContext& ctx, const DesktopIn
 inline bool DrainAndDispatchInputs(InputPumpContext& ctx,
                                    std::vector<DesktopInputEvent>& pending_inputs,
                                    bool& close_requested) {
+    // 网易 PE 聊天界面打开后（按 T 或点击顶部聊天图标）默认未聚焦底部输入框；延迟数帧自动补发一次跨帧 Enter 激活 showKeyboard
+    const std::string cur_top_screen = ctx.jvm.LastTopScreen();
+    const bool is_chat_screen = (cur_top_screen.find("chat_screen") != std::string::npos);
+    if (is_chat_screen && !ctx.session.was_chat_screen) {
+        ctx.session.chat_autofocus_frames = 6U;
+    } else if (!is_chat_screen) {
+        ctx.session.chat_autofocus_frames = 0U;
+    }
+    ctx.session.was_chat_screen = is_chat_screen;
+    if (ctx.session.chat_autofocus_frames > 0U) {
+        --ctx.session.chat_autofocus_frames;
+        if (ctx.session.chat_autofocus_frames == 0U && is_chat_screen && !ctx.jvm.IsTextEditingActive()) {
+            const auto now_ns = SteadyNowNs();
+            DesktopInputEvent kd{};
+            kd.kind = DesktopInputKind::KeyDown;
+            kd.timestamp_ns = now_ns;
+            kd.key_code = 66;
+            kd.scan_code = 28;
+            ctx.graphics.InjectInputEvent(kd);
+
+            DesktopInputEvent ku = kd;
+            ku.kind = DesktopInputKind::KeyUp;
+            ctx.graphics.InjectInputEvent(ku);
+        }
+    }
+
     pending_inputs.clear();
     if (ctx.graphics.DrainInputEvents(pending_inputs) == 0) return true;
 
@@ -241,6 +267,7 @@ inline bool DrainAndDispatchInputs(InputPumpContext& ctx,
         coalesced.push_back(ev);
     }
 
+    std::array<bool, 256> guest_key_down_this_frame{};
     for (const auto& ev : coalesced) {
         if (ev.kind == DesktopInputKind::ToggleInputMode) {
             (void)ctx.input_ctx.CycleOverrideMode();
@@ -272,6 +299,13 @@ inline bool DrainAndDispatchInputs(InputPumpContext& ctx,
             SyncBridgeInputModes(ctx);
             continue;
         }
+        if (ev.kind == DesktopInputKind::KeyUp && ev.key_code > 0 &&
+            static_cast<std::size_t>(ev.key_code) < guest_key_down_this_frame.size() &&
+            guest_key_down_this_frame[static_cast<std::size_t>(ev.key_code)]) {
+            // 推迟同帧 KeyUp 到下一帧投递，防止 action="press" 被引擎单帧按键采样抵消
+            ctx.graphics.InjectInputEvent(ev);
+            continue;
+        }
         ctx.input_ctx.ObserveInputEvent(ev, (ev.timestamp_ns != 0) ? ev.timestamp_ns : SteadyNowNs());
         if (ev.kind == DesktopInputKind::KeyDown && IsAltKeyCode(ev.key_code) &&
             ctx.input_ctx.ShouldCapturePointer()) {
@@ -279,6 +313,11 @@ inline bool DrainAndDispatchInputs(InputPumpContext& ctx,
         }
         SyncBridgeInputModes(ctx);
         if (ctx.input_ctx.ShouldSwallowGuestKeyEvent(ev)) continue;
+
+        if (ev.kind == DesktopInputKind::KeyDown && ev.key_code > 0 &&
+            static_cast<std::size_t>(ev.key_code) < guest_key_down_this_frame.size()) {
+            guest_key_down_this_frame[static_cast<std::size_t>(ev.key_code)] = true;
+        }
 
         auto call = ctx.bridge.PrepareInputDispatch(ctx.session, ev);
         if (call.close_requested) {

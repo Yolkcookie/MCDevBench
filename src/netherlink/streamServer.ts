@@ -1150,7 +1150,7 @@ export class NetherLinkStreamServer {
                         } else if (cmd.op === 'stop') {
                             cleanup();
                             return;
-                        } else if (cmd.op === 'touch' || cmd.op === 'key') {
+                        } else if (cmd.op === 'touch' || cmd.op === 'key' || cmd.op === 'text') {
                             void this.callbacks.postPcWindowInput?.(options.pcPid, cmd);
                         }
                     }

@@ -11,9 +11,11 @@ namespace apk {
     // Win32 owns the producer. Only the emulation thread may call guest JNI.
     struct Input {
         enum Kind { key, move, button, wheel, touch, release, resize, focus, character } kind;
-        int   code{}, scan{};
-        bool  down{}, relative{};
-        float x{}, y{}, scroll{};
+        int      code{}, scan{};
+        bool     down{}, relative{};
+        float    x{}, y{}, scroll{};
+        bool     remoteKey{}, suppressChar{};
+        unsigned explicitMeta{};
     };
 
     class InputQueue {
@@ -21,6 +23,8 @@ namespace apk {
         std::deque<Input> pending;
 
     public:
+        static constexpr size_t maxQueuedEvents = 2048;
+
         void push(Input event) {
             std::lock_guard guard(mutex);
             if (!pending.empty()) {
@@ -42,7 +46,7 @@ namespace apk {
                 }
             }
             // A stalled guest must not accumulate minutes of mouse movement.
-            if (pending.size() >= 256) {
+            if (pending.size() >= maxQueuedEvents) {
                 pending.clear();
                 pending.push_back({Input::release});
             }

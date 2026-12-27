@@ -40,6 +40,7 @@ final class AgentLink implements ServiceConnection {
 
     private final Activity activity;
     private final GameGesture gestures = new GameGesture();
+    private final GameKeyboard keyboard = new GameKeyboard();
     private final String sessionId;
     private final Listener listener;
     private final Runnable gracefulQuitRunner;
@@ -68,6 +69,7 @@ final class AgentLink implements ServiceConnection {
         @Override
         public String startStream(String paramsJson, android.os.ParcelFileDescriptor sink) {
             gestures.cancelLiveTouch();
+            keyboard.cancelAllKeys();
             return ScreenStreamer.start(activity, paramsJson, sink);
         }
 
@@ -80,8 +82,15 @@ final class AgentLink implements ServiceConnection {
                     if ("touch".equals(op)) {
                         return gestures.dispatchLiveTouch(activity, params);
                     }
+                    if ("key".equals(op)) {
+                        return keyboard.dispatchLiveKey(activity, params);
+                    }
+                    if ("text".equals(op)) {
+                        return keyboard.dispatchLiveText(activity, params);
+                    }
                     if ("prepare_exit".equals(op)) {
                         gestures.cancelLiveTouch();
+                        keyboard.cancelAllKeys();
                         ScreenStreamer.stopCurrent();
                         if (gracefulQuitRunner != null) {
                             gracefulQuitRunner.run();
@@ -90,6 +99,7 @@ final class AgentLink implements ServiceConnection {
                     }
                     if ("stop".equals(op)) {
                         gestures.cancelLiveTouch();
+                        keyboard.cancelAllKeys();
                     }
                 } catch (JSONException ignored) {
                 }
@@ -127,6 +137,7 @@ final class AgentLink implements ServiceConnection {
     void unbind() {
         ScreenStreamer.stopCurrent();
         gestures.cancel();
+        keyboard.cancelAllKeys();
         main.removeCallbacks(agentLost);
         if (bound) {
             bound = false;
@@ -189,6 +200,7 @@ final class AgentLink implements ServiceConnection {
     public void onServiceDisconnected(ComponentName name) {
         ScreenStreamer.stopCurrent();
         gestures.cancel();
+        keyboard.cancelAllKeys();
         // agent 进程退出：绑定仍在，系统会重启它并再次回调 onServiceConnected
         agent = null;
         Bootstrap.record("agent_disconnected", Bootstrap.detail("grace_ms", AGENT_LOST_GRACE_MS));

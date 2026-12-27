@@ -78,6 +78,15 @@ namespace {
         check(!box.visible);
         box.show(L"x", 30, true, false, false);
         check(!box.character(0xde42) && box.text() == L"x");
+        // 验证 setSelection 与光标移动变更返回契约（供 nativeSetTextboxText(String, int, int) 同步选区）
+        box.show(L"/give @s dirt", 64, true, false, false);
+        check(box.selectionStart() == 13 && box.selectionEnd() == 13);
+        box.setSelection(1, 5);
+        check(box.selectionStart() == 1 && box.selectionEnd() == 5 && box.caret() == 5);
+        check(box.replace(L"tp") && box.text() == L"/tp @s dirt" && box.selectionStart() == 3 && box.selectionEnd() == 3);
+        check(box.edit(122, false, false, clipboard) && box.caret() == 0);
+        check(!box.edit(122, false, false, clipboard));
+        check(box.edit(123, true, false, clipboard) && box.selectionStart() == 0 && box.selectionEnd() == 11);
     }
     void soundCatalog() {
         using namespace apk;
@@ -141,7 +150,7 @@ namespace {
         auto keyDownBatch = queue.take();
         auto keyUpBatch   = queue.take();
         check(keyDownBatch.size() == 1 && keyDownBatch[0].down && keyUpBatch.size() == 1 && !keyUpBatch[0].down);
-        for (int i = 0; i < 257; i++) queue.push({Input::key, 51, 17, true});
+        for (int i = 0; i < int(InputQueue::maxQueuedEvents) + 1; i++) queue.push({Input::key, 51, 17, true});
         auto overflow = queue.take();
         check(overflow.size() == 2 && overflow.front().kind == Input::release);
 
@@ -387,6 +396,21 @@ int main(int argc, char** argv) {
                 check(disk->rename("/data/files/mod/main.py", "/data/files/mod/renamed.py"));
                 check(!disk->find("/data/files/mod/main.py") && disk->find("/data/files/mod/renamed.py"));
                 check(disk->remove("/data/files/mod/renamed.py") && disk->remove("/data/files/mod"));
+
+                // 验证模组资源包下的音频定义清单在内存中静默虚拟为 "{}" 且不污染磁盘原文件
+                const auto hostSoundDef =
+                    diskRoot / "data/files/games/com.netease/resource_packs/rp1/sounds/sound_definitions.json";
+                std::filesystem::create_directories(hostSoundDef.parent_path(), ec);
+                const string rawSoundJson = R"({"format_version":"1.14.0","sound_definitions":{"mod.click":{}}})";
+                {
+                    std::ofstream out(hostSoundDef, std::ios::binary | std::ios::trunc);
+                    out.write(rawSoundJson.data(), static_cast<std::streamsize>(rawSoundJson.size()));
+                }
+                auto silentSound =
+                    disk->find("/data/files/games/com.netease/resource_packs/rp1/sounds/sound_definitions.json");
+                check(silentSound && silentSound->loaded && silentSound->diskSize == 2
+                      && silentSound->data == Bytes{'{', '}'});
+                check(std::filesystem::file_size(hostSoundDef, ec) == rawSoundJson.size());
             }
             std::filesystem::remove_all(diskRoot, ec);
         }

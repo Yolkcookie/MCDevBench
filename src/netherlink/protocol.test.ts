@@ -167,16 +167,17 @@ describe('NetherLink protocol helpers', () => {
         assert.equal(NETHERLINK_ANDROID_PACKAGE, 'dev.mcdevbench.app');
         assert.equal(NETHERLINK_DEFAULT_PORT, 47120);
         assert.equal(NETHERLINK_PAIR_URI_PREFIX, 'mcdevbench://pair?v=1');
-        assert.equal(BUNDLED_NETHERLINK_APK_NAME, 'MCDevBench-1.1.0.apk');
-        assert.equal(BUNDLED_NETHERLINK_VERSION_CODE, 25);
-        assert.equal(BUNDLED_NETHERLINK_MIN_AGENT_VERSION, '1.1.0');
+        assert.equal(BUNDLED_NETHERLINK_APK_NAME, 'MCDevBench-1.2.0.apk');
+        assert.equal(BUNDLED_NETHERLINK_VERSION_CODE, 26);
+        assert.equal(BUNDLED_NETHERLINK_MIN_AGENT_VERSION, '1.2.0');
         assert.equal(isConnectorAgentOutdated('0.2.4'), true);
         assert.equal(isConnectorAgentOutdated('v0.1.2'), true);
         assert.equal(isConnectorAgentOutdated('0.3.0'), true);
         assert.equal(isConnectorAgentOutdated('1.0.0'), true);
         assert.equal(isConnectorAgentOutdated('1.0.1'), true);
-        assert.equal(isConnectorAgentOutdated('1.1.0'), false);
-        assert.equal(isConnectorAgentOutdated('1.1.1'), false);
+        assert.equal(isConnectorAgentOutdated('1.1.0'), true);
+        assert.equal(isConnectorAgentOutdated('1.2.0'), false);
+        assert.equal(isConnectorAgentOutdated('1.2.1'), false);
         assert.equal(isConnectorAgentOutdated(''), false);
     });
 

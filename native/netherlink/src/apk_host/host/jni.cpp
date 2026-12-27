@@ -220,6 +220,9 @@ namespace apk {
             if (auto it = exports.find("Java_com_mojang_minecraftpe_MainActivity_nativeReturnKeyPressed");
                 it != exports.end())
                 returnPressed = it->second;
+            if (auto it = exports.find("Java_com_mojang_minecraftpe_MainActivity_nativeBackSpacePressed");
+                it != exports.end())
+                backspacePressed = it->second;
         }
         if (initActivity || probing) {
             auto fn     = exports.at("Java_com_google_androidgamesdk_GameActivity_initializeNativeCode");
@@ -289,6 +292,9 @@ namespace apk {
         if (auto it = exports.find("Java_com_mojang_minecraftpe_MainActivity_nativeReturnKeyPressed");
             it != exports.end())
             returnPressed = it->second;
+        if (auto it = exports.find("Java_com_mojang_minecraftpe_MainActivity_nativeBackSpacePressed");
+            it != exports.end())
+            backspacePressed = it->second;
         rpcEntry    = exports.at("Java_com_mojang_minecraftpe_MainActivity_nativeJsCall");
         auto fn     = exports.at("Java_com_google_androidgamesdk_GameActivity_initializeNativeCode");
         Addr handle = call(

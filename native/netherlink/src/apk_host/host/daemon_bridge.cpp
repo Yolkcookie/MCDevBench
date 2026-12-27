@@ -1148,6 +1148,7 @@ private:
                 {"screen", screenSnap_},
                 {"swaps", swapsSnap_},
                 {"window_visible", windowVisibleSnap_},
+                {"text_input", host_.isTextInputActive()},
                 {"engine_version", engineVerSnap_},
                 {"game_semver", gameSemVerSnap_},
             });
@@ -1253,6 +1254,17 @@ private:
                 return makeOkReply(Json{{"accepted", true}});
             }
 
+            if (op == "text") {
+                const string rawText = params.value("text", "");
+                if (!rawText.empty()) {
+                    const std::wstring wide = utf16(rawText);
+                    for (wchar_t ch : wide) {
+                        win->input.push(Input{Input::character, int(uint16_t(ch))});
+                    }
+                }
+                return makeOkReply(Json{{"accepted", true}});
+            }
+
             if (op == "key") {
                 const string action = params.value("action", "press");
                 if (action == "release_all") {
@@ -1263,13 +1275,23 @@ private:
                 if (mapped.androidCode <= 0) {
                     return makeOkReply(Json{{"accepted", false}, {"reason", "unmapped_key"}});
                 }
+                const bool     suppressChar = params.value("suppress_char", false);
+                const unsigned explicitMeta = (params.value("shift", false) ? 0x41u : 0u)
+                                            | (params.value("ctrl", false) ? 0x3000u : 0u);
+                auto makeKeyEv = [&](bool down) {
+                    Input kev{Input::key, mapped.androidCode, mapped.linuxScan, down};
+                    kev.remoteKey    = true;
+                    kev.suppressChar = suppressChar;
+                    kev.explicitMeta = explicitMeta;
+                    return kev;
+                };
                 if (action == "down") {
-                    win->input.push(Input{Input::key, mapped.androidCode, mapped.linuxScan, true});
+                    win->input.push(makeKeyEv(true));
                 } else if (action == "up") {
-                    win->input.push(Input{Input::key, mapped.androidCode, mapped.linuxScan, false});
+                    win->input.push(makeKeyEv(false));
                 } else if (action == "press") {
-                    win->input.push(Input{Input::key, mapped.androidCode, mapped.linuxScan, true});
-                    win->input.push(Input{Input::key, mapped.androidCode, mapped.linuxScan, false});
+                    win->input.push(makeKeyEv(true));
+                    win->input.push(makeKeyEv(false));
                 } else {
                     return makeErrReply("invalid_argument", "Unknown key action: " + action);
                 }
@@ -1340,6 +1362,7 @@ private:
                 {"height", outH},
                 {"full_width", raw.width},
                 {"full_height", raw.height},
+                {"text_input", host_.isTextInputActive()},
                 {"jpeg_base64", base64Encode(jpeg.data(), jpeg.size())},
             });
         }

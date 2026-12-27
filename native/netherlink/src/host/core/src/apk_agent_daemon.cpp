@@ -269,6 +269,7 @@ public:
         int           fullWidth  = 0;
         int           fullHeight = 0;
         std::uint64_t seq        = 0;
+        bool          textInput  = false;
     };
 
     std::optional<CapturedFrame> capture(unsigned int pid, unsigned int maxHeight) const {
@@ -451,6 +452,7 @@ std::optional<McdkApiBridge::CapturedFrame> decodeCapturedFrameReply(const json&
     frame.height     = resultObj.value("height", 540);
     frame.fullWidth  = resultObj.value("full_width", frame.width);
     frame.fullHeight = resultObj.value("full_height", frame.height);
+    frame.textInput  = resultObj.value("text_input", false);
     return frame;
 }
 
@@ -632,7 +634,7 @@ private:
                         nlsv.push_back('S');
                         nlsv.push_back('V');
                         nlsv.push_back(3);
-                        nlsv.push_back(0x01);
+                        nlsv.push_back(static_cast<std::uint8_t>(0x01 | (cap->textInput ? 0x04 : 0x00)));
                         auto pushU16 = [&](int v) {
                             const auto u = static_cast<std::uint16_t>(std::clamp(v, 1, 65535));
                             nlsv.push_back(static_cast<std::uint8_t>((u >> 8) & 0xFF));
@@ -798,7 +800,7 @@ private:
             if (auto mux = mux_.lock()) {
                 mux->closeChannel(channel_, {{"ok", true}});
             }
-        } else if (op == "touch" || op == "key") {
+        } else if (op == "touch" || op == "key" || op == "text") {
             enqueueInputCommand(cmd);
         }
     }
@@ -1737,7 +1739,7 @@ private:
                 }
                 const std::string tp = step.value("type", "");
                 if (tp != "tap" && tp != "hold" && tp != "swipe" && tp != "move" && tp != "jump"
-                    && tp != "back" && tp != "key" && tp != "wait") {
+                    && tp != "back" && tp != "key" && tp != "text" && tp != "wait") {
                     allNative = false;
                     break;
                 }
@@ -1798,6 +1800,12 @@ private:
                                 (void)client.call(prt, tok, "host.input", json{{"op", "key"}, {"key", k}, {"action", "up"}});
                                 ++executedCount;
                             }
+                        } else if (tp == "text") {
+                            const std::string txt = step.value("text", step.value("value", ""));
+                            if (!txt.empty()) {
+                                (void)client.call(prt, tok, "host.input", json{{"op", "text"}, {"text", txt}});
+                            }
+                            ++executedCount;
                         } else if (tp == "wait") {
                             const int waitMs = std::clamp(step.value("duration_ms", 100), 1, 10000);
                             std::this_thread::sleep_for(std::chrono::milliseconds(waitMs));

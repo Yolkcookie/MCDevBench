@@ -9,6 +9,7 @@
 #include "textbox.hpp"
 #include "mappings.hpp"
 #include "../cpu_api.hpp"
+#include <atomic>
 #include <chrono>
 #include <exception>
 #include <deque>
@@ -176,7 +177,11 @@ namespace apk {
         GameInput         controls;
         TextBox           editor;
         std::wstring      clipboard;
-        Addr              textChanged{}, returnPressed{}, textMirror{};
+        std::atomic<bool> textEditingActive_{false};
+        std::vector<Input> deferredNextFrame_;
+        uint32_t          chatAutoFocusCountdown_{0};
+        bool              lastWasChatScreen_{false};
+        Addr              textChanged{}, returnPressed{}, backspacePressed{}, textMirror{};
         void              editing(bool visible);
         void              publishText();
         Addr              mirroredText();
@@ -254,6 +259,7 @@ namespace apk {
         void          emitGuestOut(bool isErr, string_view chunk);
         string        formatGuestLog(Addr fmt, Addr list, size_t gp = 3);
         bool          isEngineReady() const { return ready; }
+        bool          isTextInputActive() const noexcept { return textEditingActive_.load(std::memory_order_acquire); }
         uint32_t      tickCount() const { return ticks; }
         uint32_t       advanceTickCounter() { return ++ticks; }
         const string& topScreen() const { return screen; }
