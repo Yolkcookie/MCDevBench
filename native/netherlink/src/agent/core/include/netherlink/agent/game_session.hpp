@@ -107,16 +107,21 @@ private:
         [[nodiscard]] bool live() const { return phase != kNone && phase != kExited; }
     };
 
+    static constexpr std::size_t kMaxRetiredSessions = 32;
+
+    void rememberRetiredSession(const std::string& sessionId);
+    [[nodiscard]] bool isRetiredSession(const std::string& sessionId) const;
     void addEvent(Session& target, const std::string& stage, const nlohmann::json& detail);
     void finishExit(Session& target, const std::string& reason, const std::string& message, const nlohmann::json& detail);
     [[nodiscard]] bool current(const std::string& sessionId) const { return session_ && session_->id == sessionId; }
     void changed(bool persist = true);
     [[nodiscard]] static nlohmann::json toJson(const Session& session, bool withEvents);
 
-    std::filesystem::path  stateFile_;
-    Clock                  now_;
-    std::optional<Session> session_;
-    std::function<void()>  onChanged_;
+    std::filesystem::path   stateFile_;
+    Clock                   now_;
+    std::optional<Session>  session_;
+    std::deque<std::string> retiredSessions_;
+    std::function<void()>   onChanged_;
 };
 
 } // namespace nl::agent

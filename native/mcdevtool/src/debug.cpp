@@ -132,7 +132,24 @@ namespace MCDevTool::Debug {
                 notifyClientCountChanged(clientCount, true, peerPort(clientPtr));
                 {
                     std::lock_guard<std::mutex> lockGuard(mClientThreadsMutex);
-                    mClientThreads.emplace_back([this, clientPtr]() { clientReadLoop(clientPtr); });
+                    for (auto it = mClientThreads.begin(); it != mClientThreads.end();) {
+                        if (it->finished && it->finished->load(std::memory_order_acquire)) {
+                            if (it->thread.joinable()) {
+                                it->thread.join();
+                            }
+                            it = mClientThreads.erase(it);
+                        } else {
+                            ++it;
+                        }
+                    }
+                    auto doneFlag = std::make_shared<std::atomic<bool>>(false);
+                    mClientThreads.push_back(ClientThreadSlot{
+                        std::thread([this, clientPtr, doneFlag]() {
+                            clientReadLoop(clientPtr);
+                            doneFlag->store(true, std::memory_order_release);
+                        }),
+                        doneFlag,
+                    });
                 }
             }
         }));
@@ -149,12 +166,12 @@ namespace MCDevTool::Debug {
             closesocket(listenSock);
         }
 
+        // 仅 shutdown 唤醒各自专属读线程并由读线程自身统一 closesocket，杜绝跨线程 closesocket 引发的句柄复用 ABA 竞态
         {
             std::lock_guard<std::mutex> lockGuard(mClientsMutex);
             for (void* c : mClients) {
-                closesocket(reinterpret_cast<SOCKET>(c));
+                shutdown(reinterpret_cast<SOCKET>(c), SD_BOTH);
             }
-            mClients.clear();
         }
 
         std::map<uint64_t, std::shared_ptr<PendingJsonRequest>> pendingSnapshot;
@@ -211,7 +228,7 @@ namespace MCDevTool::Debug {
             if (sendBufferToSocket(clientPtr, buffer.data(), buffer.size())) {
                 sentAny = true;
             } else {
-                eraseClient(clientPtr, true);
+                eraseClient(clientPtr, false);
             }
         }
 
@@ -243,7 +260,7 @@ namespace MCDevTool::Debug {
         }
 
         if (!sendBufferToSocket(clientPtr, buffer.data(), buffer.size())) {
-            eraseClient(clientPtr, true);
+            eraseClient(clientPtr, false);
             return false;
         }
         return true;
@@ -560,8 +577,11 @@ namespace MCDevTool::Debug {
             }
             clientCount = mClients.size();
         }
-        if (existed && closeSocket) {
+        if (closeSocket) {
+            // 仅由专属 clientReadLoop 线程退出时传入 closeSocket=true 统一回收句柄
             closesocket(reinterpret_cast<SOCKET>(socketPtr));
+        } else if (existed) {
+            shutdown(reinterpret_cast<SOCKET>(socketPtr), SD_BOTH);
         }
         if (existed) {
             notifyClientCountChanged(clientCount, false, port);
@@ -609,9 +629,9 @@ namespace MCDevTool::Debug {
         }
         {
             std::lock_guard<std::mutex> lockGuard(mClientThreadsMutex);
-            for (auto& thread : mClientThreads) {
-                if (thread.joinable()) {
-                    thread.join();
+            for (auto& slot : mClientThreads) {
+                if (slot.thread.joinable()) {
+                    slot.thread.join();
                 }
             }
             mClientThreads.clear();

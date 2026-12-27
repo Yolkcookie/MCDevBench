@@ -298,6 +298,26 @@ public:
         return true;
     }
 
+    void ShutdownAll() noexcept {
+        std::vector<NativeSocket> to_close;
+        {
+            std::lock_guard lk(mu_);
+            to_close.reserve(sockets_.size());
+            for (auto& [fd, e] : sockets_) {
+                if (e.sock != kInvalidNativeSocket) {
+                    to_close.push_back(e.sock);
+                    e.sock = kInvalidNativeSocket;
+                }
+            }
+            sockets_.clear();
+        }
+        for (NativeSocket s : to_close) {
+            int ignored = 0;
+            (void)ShutdownNativeSocket(s, 2, ignored);
+            CloseNativeSocket(s);
+        }
+    }
+
 private:
     int AllocateFdLocked(const Entry& e) {
         for (int tries = 0; tries <= (kMaxSocketFd - kMinSocketFd); ++tries) {

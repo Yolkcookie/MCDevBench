@@ -360,6 +360,10 @@ std::expected<NativeCaptureHandle, ProfilerError> NativeBridgeLoader::start(
     }
     std::filesystem::create_directories(tracePath.parent_path());
     const auto traceUtf8 = tracePath.generic_u8string();
+    std::lock_guard lock(impl_->mutex);
+    if (!impl_->module) {
+        return std::unexpected(nativeError("NATIVE_COMPONENT_UNAVAILABLE", impl_->reason, true));
+    }
     auto handle = impl_->start(
         "127.0.0.1", endpoint->port, static_cast<std::uint32_t>(duration.count()), 50, 512,
         reinterpret_cast<const char*>(traceUtf8.c_str())
@@ -379,6 +383,7 @@ std::expected<NativeCaptureHandle, ProfilerError> NativeBridgeLoader::start(
 
 int NativeBridgeLoader::status(const NativeCaptureHandle& capture) const noexcept {
 #ifdef _WIN32
+    std::lock_guard lock(impl_->mutex);
     return capture.value && impl_->module ? impl_->status(capture.value) : -1;
 #else
     (void)capture; return -1;
@@ -387,6 +392,7 @@ int NativeBridgeLoader::status(const NativeCaptureHandle& capture) const noexcep
 
 void NativeBridgeLoader::stop(const NativeCaptureHandle& capture) const noexcept {
 #ifdef _WIN32
+    std::lock_guard lock(impl_->mutex);
     if (capture.value && impl_->module) (void)impl_->stop(capture.value);
 #else
     (void)capture;
@@ -398,6 +404,7 @@ std::expected<std::string, ProfilerError> NativeBridgeLoader::result(const Nativ
     (void)capture;
     return std::unexpected(nativeError("NATIVE_PLATFORM_UNSUPPORTED", "Native profiling requires Windows x64."));
 #else
+    std::lock_guard lock(impl_->mutex);
     const auto size = capture.value && impl_->module ? impl_->resultSize(capture.value) : 0;
     if (size <= 1 || size > MaximumResultBytes) {
         return std::unexpected(nativeError("NATIVE_RESULT_INVALID", "Native profiler result is empty or exceeds the 16 MiB safety limit."));
@@ -412,6 +419,7 @@ std::expected<std::string, ProfilerError> NativeBridgeLoader::result(const Nativ
 
 std::string NativeBridgeLoader::error(const NativeCaptureHandle& capture) const {
 #ifdef _WIN32
+    std::lock_guard lock(impl_->mutex);
     const auto size = capture.value && impl_->module ? impl_->errorSize(capture.value) : 0;
     if (size <= 1 || size > 64 * 1024) return "Native Tracy capture failed.";
     std::vector<char> value(size);
@@ -424,6 +432,7 @@ std::string NativeBridgeLoader::error(const NativeCaptureHandle& capture) const 
 
 void NativeBridgeLoader::release(NativeCaptureHandle& capture) noexcept {
 #ifdef _WIN32
+    std::lock_guard lock(impl_->mutex);
     if (capture.value && impl_->module) (void)impl_->release(capture.value);
 #endif
     capture.value = nullptr;

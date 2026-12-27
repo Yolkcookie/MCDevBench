@@ -275,21 +275,52 @@ SubprocOut runHiddenWinProcess(const fs::path& exe, const std::vector<std::strin
     }
     SetHandleInformation(rPipe, HANDLE_FLAG_INHERIT, 0);
 
-    STARTUPINFOW si{};
-    si.cb          = sizeof(si);
-    si.dwFlags     = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    si.hStdOutput  = wPipe;
-    si.hStdError   = wPipe;
-    si.hStdInput   = GetStdHandle(STD_INPUT_HANDLE);
+    STARTUPINFOEXW siEx{};
+    siEx.StartupInfo.cb          = sizeof(STARTUPINFOW);
+    siEx.StartupInfo.dwFlags     = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    siEx.StartupInfo.wShowWindow = SW_HIDE;
+    siEx.StartupInfo.hStdOutput  = wPipe;
+    siEx.StartupInfo.hStdError   = wPipe;
+    siEx.StartupInfo.hStdInput   = INVALID_HANDLE_VALUE;
+
+    std::vector<BYTE> attrBuf;
+    DWORD             creationFlags = CREATE_NO_WINDOW;
+    SIZE_T            attrSize      = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
+    if (attrSize > 0) {
+        attrBuf.resize(attrSize);
+        siEx.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrBuf.data());
+        if (InitializeProcThreadAttributeList(siEx.lpAttributeList, 1, 0, &attrSize)) {
+            if (UpdateProcThreadAttribute(
+                    siEx.lpAttributeList,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                    &wPipe,
+                    sizeof(HANDLE),
+                    nullptr,
+                    nullptr
+                )) {
+                siEx.StartupInfo.cb = sizeof(STARTUPINFOEXW);
+                creationFlags |= EXTENDED_STARTUPINFO_PRESENT;
+            } else {
+                DeleteProcThreadAttributeList(siEx.lpAttributeList);
+                siEx.lpAttributeList = nullptr;
+            }
+        } else {
+            siEx.lpAttributeList = nullptr;
+        }
+    }
 
     PROCESS_INFORMATION  pi{};
     std::vector<wchar_t> buf(cmd.begin(), cmd.end());
     buf.push_back(L'\0');
 
     const BOOL ok = CreateProcessW(
-        exe.c_str(), buf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi
+        exe.c_str(), buf.data(), nullptr, nullptr, TRUE, creationFlags, nullptr, nullptr, &siEx.StartupInfo, &pi
     );
+    if (siEx.lpAttributeList) {
+        DeleteProcThreadAttributeList(siEx.lpAttributeList);
+    }
     CloseHandle(wPipe);
     if (!ok) {
         CloseHandle(rPipe);
@@ -297,19 +328,43 @@ SubprocOut runHiddenWinProcess(const fs::path& exe, const std::vector<std::strin
         return out;
     }
 
-    char  chunk[4096];
-    DWORD nRead = 0;
-    while (ReadFile(rPipe, chunk, sizeof(chunk), &nRead, nullptr) && nRead > 0) {
-        out.text.append(chunk, nRead);
-    }
-    CloseHandle(rPipe);
+    constexpr std::size_t kMaxCapturedBytes = 4 * 1024 * 1024;
+    std::mutex            capMu;
+    std::thread           reader([rPipe, &out, &capMu]() {
+        char  chunk[4096];
+        DWORD nRead = 0;
+        while (ReadFile(rPipe, chunk, sizeof(chunk), &nRead, nullptr) && nRead > 0) {
+            std::lock_guard lk(capMu);
+            if (out.text.size() < kMaxCapturedBytes) {
+                const std::size_t room = kMaxCapturedBytes - out.text.size();
+                out.text.append(chunk, std::min<std::size_t>(nRead, room));
+            }
+        }
+    });
 
     if (WaitForSingleObject(pi.hProcess, timeoutMs) == WAIT_TIMEOUT) {
         TerminateProcess(pi.hProcess, 1);
+        CancelIoEx(rPipe, nullptr);
+        if (reader.joinable()) {
+            CancelSynchronousIo(reader.native_handle());
+        }
+        CloseHandle(rPipe);
+        if (reader.joinable()) {
+            reader.join();
+        }
         out.exitCode = -2;
     } else {
         DWORD code = 1;
         GetExitCodeProcess(pi.hProcess, &code);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        CancelIoEx(rPipe, nullptr);
+        if (reader.joinable()) {
+            CancelSynchronousIo(reader.native_handle());
+        }
+        CloseHandle(rPipe);
+        if (reader.joinable()) {
+            reader.join();
+        }
         out.exitCode = static_cast<int>(code);
     }
     CloseHandle(pi.hThread);
@@ -549,7 +604,7 @@ private:
             {"params",
              {{"protocolVersion", "2025-03-26"},
               {"capabilities", json::object()},
-              {"clientInfo", {{"name", "nlk-pc-agent"}, {"version", "1.2.0"}}}}}
+              {"clientInfo", {{"name", "nlk-pc-agent"}, {"version", "1.4.0"}}}}}
         };
         auto res = rawPostLocked(initReq.dump(), timeout);
         if (!res) {

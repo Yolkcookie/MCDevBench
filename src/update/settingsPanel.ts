@@ -12,6 +12,7 @@ import { HIDE_CHANGELOG_ON_UPDATE_SETTING_KEY } from './changelogCore';
 import { EMULATOR_HIDE_INFINITE_WORLD_WARNING_SETTING_KEY } from '../netherlink/protocol';
 import { PC_DEVPACK_HIDE_NOTIFICATION_SETTING_KEY } from './pcDevpackUpdateChecker';
 import { EXTENSION_HIDE_UPDATE_NOTIFICATION_SETTING_KEY } from './updateChecker';
+import { getNonce } from '../utils';
 
 let activeSettingsPanel: vscode.WebviewPanel | undefined;
 
@@ -82,7 +83,7 @@ export function openVisualSettingsPanel(
         dark: vscode.Uri.joinPath(context.extensionUri, 'images', 'mcdb-tab-dark.svg'),
     };
 
-    panel.webview.html = buildVisualSettingsHtml(collectVisualSettingsSnapshot());
+    panel.webview.html = buildVisualSettingsHtml(collectVisualSettingsSnapshot(), panel.webview.cspSource);
 
     let selfWriteDepth = 0;
     let selfWriteCooldownTimer: NodeJS.Timeout | undefined;
@@ -196,12 +197,14 @@ async function applyFieldChange(key: string, value: unknown): Promise<void> {
     }
 }
 
-function buildVisualSettingsHtml(initial: VisualSettingsSnapshot): string {
+function buildVisualSettingsHtml(initial: VisualSettingsSnapshot, cspSource: string): string {
+    const nonce = getNonce();
     const initialJson = JSON.stringify(initial).replace(/</g, '\\u003c');
     return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}'; style-src ${cspSource} 'unsafe-inline'; img-src ${cspSource} data:; font-src ${cspSource};" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>MCDevBench 扩展设置</title>
 <style>
@@ -490,7 +493,7 @@ function buildVisualSettingsHtml(initial: VisualSettingsSnapshot): string {
     </div>
   </div>
 
-  <script>
+  <script nonce="${nonce}">
     const vscode = acquireVsCodeApi();
     let state = ${initialJson};
     let saveToastTimer = null;

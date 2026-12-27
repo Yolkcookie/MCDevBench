@@ -414,6 +414,10 @@ const BuiltinEmulatorCard: React.FC<{
   const [dismissedError, setDismissedError] = useState<string | null>(null);
 
   useEffect(() => {
+    vscode.postMessage({ type: 'emulatorAction', action: 'ensurePreflight' });
+  }, []);
+
+  useEffect(() => {
     if (emu.busyAction || !emu.lastError) {
       setDismissedError(null);
     }
@@ -1407,8 +1411,16 @@ export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, revealRequest 
                         ? 1280
                         : 0;
                   const activeStreamCodec = snapshot?.streamCodecs?.[dev.id];
-                  const streamCodecBadge =
-                    activeStreamCodec === 'h265'
+                  const usesNativeWindow =
+                    dev.usesNativeWindow ??
+                    Boolean(
+                      (snapshot?.nativeViewportSupported ?? true) &&
+                        (dev.isApkTranslator || dev.isEmulator),
+                    );
+                  const showStreamDropdowns = !usesNativeWindow;
+                  const streamCodecBadge = !showStreamDropdowns
+                    ? ''
+                    : activeStreamCodec === 'h265'
                       ? 'H.265'
                       : activeStreamCodec === 'h264'
                         ? 'H.264'
@@ -1475,77 +1487,88 @@ export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, revealRequest 
                         </small>
                       </div>
 
-                      <div className="nl-device-stream-controls" onClick={(e) => e.stopPropagation()}>
-                        {dev.agentOutdated && (
-                          <button
-                            type="button"
-                            className="nl-connector-update-pill"
-                            title={t.netherlinkConnectorUpdateTooltip}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              sendAction('updateConnector', { deviceId: dev.id });
-                            }}
-                          >
-                            <span className="codicon codicon-cloud-download" />
-                            <span>{t.netherlinkConnectorUpdateBadge}</span>
-                          </button>
-                        )}
+                      {(Boolean(dev.agentOutdated) || showStreamDropdowns) && (
+                        <div
+                          className={`nl-device-stream-controls${
+                            showStreamDropdowns ? '' : ' is-update-only'
+                          }`}
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          {dev.agentOutdated && (
+                            <button
+                              type="button"
+                              className="nl-connector-update-pill"
+                              title={t.netherlinkConnectorUpdateTooltip}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                sendAction('updateConnector', { deviceId: dev.id });
+                              }}
+                            >
+                              <span className="codicon codicon-cloud-download" />
+                              <span>{t.netherlinkConnectorUpdateBadge}</span>
+                            </button>
+                          )}
 
-                        <NumberSelect<NetherLinkStreamCodecMode>
-                          id={`nl-codec-${dev.id}`}
-                          className="nl-compact-select nl-stream-mini-dropdown"
-                          title={t.netherlinkCodecTooltip}
-                          value={devCodecMode}
-                          options={codecOptions}
-                          onChange={(nextCodec) => {
-                            sendAction('setStreamConfig', {
-                              deviceId: dev.id,
-                              codecMode: nextCodec,
-                            });
-                          }}
-                        />
+                          {showStreamDropdowns && (
+                            <>
+                              <NumberSelect<NetherLinkStreamCodecMode>
+                                id={`nl-codec-${dev.id}`}
+                                className="nl-compact-select nl-stream-mini-dropdown"
+                                title={t.netherlinkCodecTooltip}
+                                value={devCodecMode}
+                                options={codecOptions}
+                                onChange={(nextCodec) => {
+                                  sendAction('setStreamConfig', {
+                                    deviceId: dev.id,
+                                    codecMode: nextCodec,
+                                  });
+                                }}
+                              />
 
-                        <NumberSelect<number>
-                          id={`nl-fps-${dev.id}`}
-                          className="nl-compact-select nl-stream-mini-dropdown"
-                          title={t.netherlinkFpsTooltip}
-                          value={devFps}
-                          options={[
-                            { value: 0, label: t.netherlinkFpsAuto },
-                            { value: 60, label: '60 FPS' },
-                            { value: 45, label: '45 FPS' },
-                            { value: 30, label: '30 FPS' },
-                            { value: 15, label: '15 FPS' },
-                          ]}
-                          onChange={(nextFps) => {
-                            sendAction('setStreamConfig', {
-                              deviceId: dev.id,
-                              fps: nextFps,
-                            });
-                          }}
-                        />
+                              <NumberSelect<number>
+                                id={`nl-fps-${dev.id}`}
+                                className="nl-compact-select nl-stream-mini-dropdown"
+                                title={t.netherlinkFpsTooltip}
+                                value={devFps}
+                                options={[
+                                  { value: 0, label: t.netherlinkFpsAuto },
+                                  { value: 60, label: '60 FPS' },
+                                  { value: 45, label: '45 FPS' },
+                                  { value: 30, label: '30 FPS' },
+                                  { value: 15, label: '15 FPS' },
+                                ]}
+                                onChange={(nextFps) => {
+                                  sendAction('setStreamConfig', {
+                                    deviceId: dev.id,
+                                    fps: nextFps,
+                                  });
+                                }}
+                              />
 
-                        <NumberSelect<number>
-                          id={`nl-res-${dev.id}`}
-                          className="nl-compact-select nl-stream-mini-dropdown is-res-dropdown"
-                          title={t.netherlinkResolutionTooltip}
-                          value={devMaxEdge}
-                          options={[
-                            { value: 0, label: t.netherlinkResolutionAuto },
-                            { value: 2560, label: '2K' },
-                            { value: 1920, label: '1080P' },
-                            { value: 1280, label: '720P' },
-                            { value: 960, label: '540P' },
-                            { value: 640, label: '360P' },
-                          ]}
-                          onChange={(nextMaxEdge) => {
-                            sendAction('setStreamConfig', {
-                              deviceId: dev.id,
-                              maxEdge: nextMaxEdge,
-                            });
-                          }}
-                        />
-                      </div>
+                              <NumberSelect<number>
+                                id={`nl-res-${dev.id}`}
+                                className="nl-compact-select nl-stream-mini-dropdown is-res-dropdown"
+                                title={t.netherlinkResolutionTooltip}
+                                value={devMaxEdge}
+                                options={[
+                                  { value: 0, label: t.netherlinkResolutionAuto },
+                                  { value: 2560, label: '2K' },
+                                  { value: 1920, label: '1080P' },
+                                  { value: 1280, label: '720P' },
+                                  { value: 960, label: '540P' },
+                                  { value: 640, label: '360P' },
+                                ]}
+                                onChange={(nextMaxEdge) => {
+                                  sendAction('setStreamConfig', {
+                                    deviceId: dev.id,
+                                    maxEdge: nextMaxEdge,
+                                  });
+                                }}
+                              />
+                            </>
+                          )}
+                        </div>
+                      )}
 
                       <button
                         type="button"

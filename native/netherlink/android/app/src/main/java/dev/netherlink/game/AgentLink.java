@@ -15,6 +15,8 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.util.ArrayDeque;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import dev.netherlink.agent.IAgentService;
 import dev.netherlink.agent.IGameClient;
@@ -88,6 +90,9 @@ final class AgentLink implements ServiceConnection {
                     if ("text".equals(op)) {
                         return keyboard.dispatchLiveText(activity, params);
                     }
+                    if ("input_state".equals(op)) {
+                        return "{\"ok\":true,\"text_input\":" + GameKeyboard.isTextInputActive(activity) + "}";
+                    }
                     if ("prepare_exit".equals(op)) {
                         gestures.cancelLiveTouch();
                         keyboard.cancelAllKeys();
@@ -95,6 +100,8 @@ final class AgentLink implements ServiceConnection {
                         if (gracefulQuitRunner != null) {
                             gracefulQuitRunner.run();
                         }
+                        // 在进程被结束前先从 Android AMS 移除游戏栈顶 Task，彻底阻止 AMS 按“前台进程崩溃”自动用旧 Intent 复活游戏进程
+                        finishActivityTaskSync(350);
                         return "{\"ok\":true}";
                     }
                     if ("stop".equals(op)) {
@@ -115,6 +122,30 @@ final class AgentLink implements ServiceConnection {
         this.sessionId = sessionId;
         this.listener = listener;
         this.gracefulQuitRunner = gracefulQuitRunner;
+    }
+
+    private void finishActivityTaskSync(long timeoutMs) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            try {
+                activity.finishAndRemoveTask();
+            } catch (RuntimeException ignored) {
+            }
+            return;
+        }
+        CountDownLatch latch = new CountDownLatch(1);
+        main.post(() -> {
+            try {
+                activity.finishAndRemoveTask();
+            } catch (RuntimeException ignored) {
+            } finally {
+                latch.countDown();
+            }
+        });
+        try {
+            latch.await(timeoutMs, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private void onAgentLost() {
@@ -177,6 +208,17 @@ final class AgentLink implements ServiceConnection {
             JSONObject result = new JSONObject(service.attachGame(sessionId, Process.myPid(), client));
             if (!result.optBoolean("ok")) {
                 Bootstrap.record("agent_attach_failed", result);
+                JSONObject errObj = result.optJSONObject("error");
+                if (errObj != null && "session_retired".equals(errObj.optString("code"))) {
+                    // 已被显式停止或被新会话替换的陈旧进程（例如被系统意外恢复）：立即移除任务并静默自毁
+                    unbind();
+                    try {
+                        activity.finishAndRemoveTask();
+                    } catch (RuntimeException ignored) {
+                    }
+                    Process.killProcess(Process.myPid());
+                    return;
+                }
                 main.postDelayed(agentLost, AGENT_LOST_GRACE_MS);
                 return;
             }

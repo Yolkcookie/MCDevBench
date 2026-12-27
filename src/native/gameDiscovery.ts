@@ -1,14 +1,75 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { dynamicLibraryManager } from './dynamicLibraryManager';
-import { compareDevpackVersion, scanDynamicMcStudioGameInstallations } from '../update/pcDevpackUpdateChecker';
+import { dynamicLibraryManager, invokeKoffiAsync } from './dynamicLibraryManager';
+import {
+    compareDevpackVersion,
+    registerFixedDriveRootsProvider,
+    scanDynamicMcStudioGameInstallations,
+} from '../update/pcDevpackUpdateChecker';
 
 const MAX_GAME_PATHS = 10_000;
+const FIXED_DRIVES_CACHE_TTL_MS = 60_000;
 
 let nativeDiscoveryPromise: Promise<string[]> | undefined;
+let configuredDiscoveryExtensionPath: string | undefined;
+let cachedFixedDrives: { readonly at: number; readonly drives: string[] } | undefined;
+const fixedDrivesFnCache = new WeakMap<object, any>();
 
 export const isGameExecutableDiscoverySupported =
     process.platform === 'win32' && process.arch === 'x64';
+
+/**
+ * 注入扩展根目录以启用基于 Win32 `DRIVE_FIXED` 的微秒级本地固定磁盘枚举，避免全盘符盲扫阻塞网络映射盘。
+ */
+export function configureGameDiscoveryExtensionPath(extensionPath: string): void {
+    if (!extensionPath) {
+        return;
+    }
+    configuredDiscoveryExtensionPath = extensionPath;
+    registerFixedDriveRootsProvider(() => queryLocalFixedDriveRoots(extensionPath));
+}
+
+export async function queryLocalFixedDriveRoots(extensionPath?: string): Promise<readonly string[] | null> {
+    if (!isGameExecutableDiscoverySupported) {
+        return null;
+    }
+    if (cachedFixedDrives && Date.now() - cachedFixedDrives.at < FIXED_DRIVES_CACHE_TTL_MS) {
+        return cachedFixedDrives.drives;
+    }
+    const extRoot = extensionPath || configuredDiscoveryExtensionPath;
+    if (!extRoot) {
+        return null;
+    }
+    const libraryPath = path.join(extRoot, 'bin', 'native', 'windows', 'x64', 'mcdk-api.dll');
+    if (!fs.existsSync(libraryPath)) {
+        return null;
+    }
+    try {
+        const rawJson = await dynamicLibraryManager.run(libraryPath, library => {
+            let fn = fixedDrivesFnCache.get(library);
+            if (!fn) {
+                fn = library.func('const char* mcdk_api_get_fixed_drives_json(void)');
+                fixedDrivesFnCache.set(library, fn);
+            }
+            return invokeKoffiAsync<string | null>(fn);
+        });
+        if (!rawJson) {
+            return null;
+        }
+        const parsed = JSON.parse(rawJson);
+        if (!Array.isArray(parsed)) {
+            return null;
+        }
+        const drives = parsed.filter((d): d is string => typeof d === 'string' && /^[A-Za-z]:\\$/.test(d));
+        if (drives.length > 0) {
+            cachedFixedDrives = { at: Date.now(), drives };
+            return drives;
+        }
+        return null;
+    } catch {
+        return null;
+    }
+}
 
 function extractVersionFromExePath(exePath: string): string | null {
     const segments = exePath.replace(/\\/g, '/').split('/').filter(Boolean);
@@ -24,6 +85,7 @@ export async function getGameExecutablePaths(extensionPath: string): Promise<str
     if (!isGameExecutableDiscoverySupported) {
         return [];
     }
+    configureGameDiscoveryExtensionPath(extensionPath);
 
     if (!nativeDiscoveryPromise) {
         nativeDiscoveryPromise = discoverNativeGameExecutablePaths(extensionPath).catch(() => {

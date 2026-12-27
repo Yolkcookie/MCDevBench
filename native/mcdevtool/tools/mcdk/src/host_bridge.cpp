@@ -584,6 +584,47 @@ namespace mcdk {
                 .notification = notification,
                 .cancelled    = std::make_shared<std::atomic<bool>>(false),
             };
+
+            if (entry->options.execution == RpcExecutionPolicy::Inline) {
+                RpcResult result = std::unexpected(RpcError{});
+                if (const auto availability = checkAvailability(item.entry->options.gameAvailability)) {
+                    result = std::unexpected(*availability);
+                } else {
+                    try {
+                        HostBridgeSessionInfo sessionCopy;
+                        {
+                            std::lock_guard lock(stateMutex);
+                            sessionCopy = session;
+                        }
+                        RpcContext context{
+                            .method       = item.method,
+                            .id           = item.id,
+                            .notification = item.notification,
+                            .deadline     = std::chrono::steady_clock::now() + item.entry->options.timeout,
+                            .sessionId    = sessionCopy.sessionId,
+                            .cancelled    = item.cancelled,
+                        };
+                        result = item.entry->handler(context, item.params);
+                    } catch (const std::exception& error) {
+                        result = std::unexpected(RpcError{
+                            .code    = -32603,
+                            .message = "Internal error",
+                            .data    = {{"code", "INTERNAL_ERROR"}, {"detail", error.what()}},
+                        });
+                    } catch (...) {
+                        result = std::unexpected(RpcError{});
+                    }
+                }
+                if (!item.notification) {
+                    queueOutbound(
+                        item.generation,
+                        result ? makeSuccessResponse(item.id, std::move(*result))
+                               : makeErrorResponse(item.id, result.error())
+                    );
+                }
+                return;
+            }
+
             {
                 std::lock_guard lock(workMutex);
                 if (work.size() >= MaxQueuedCalls) {

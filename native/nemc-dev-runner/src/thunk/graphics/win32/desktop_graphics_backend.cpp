@@ -61,6 +61,7 @@ void Win32DesktopGraphicsBackend::SetWindowSize(std::uint32_t w, std::uint32_t h
 void Win32DesktopGraphicsBackend::SetWindowTitle(std::string_view title) { win_.SetTitle(title); }
 void Win32DesktopGraphicsBackend::SetWindowParked(bool parked) noexcept { win_.SetParked(parked); }
 bool Win32DesktopGraphicsBackend::IsWindowParked() const noexcept { return win_.IsParked(); }
+bool Win32DesktopGraphicsBackend::IsWindowOffscreen() const noexcept { return win_.IsOffscreen(); }
 void Win32DesktopGraphicsBackend::ResizeParkedWindow(std::uint32_t w, std::uint32_t h) noexcept { win_.ResizeParked(w, h); }
 void Win32DesktopGraphicsBackend::EnableLoadingOverlay(bool enabled) noexcept { win_.loading_overlay.SetEnabled(enabled); }
 void Win32DesktopGraphicsBackend::SetLoadingOverlayStage(const wchar_t* b, const wchar_t* t, const wchar_t* d,

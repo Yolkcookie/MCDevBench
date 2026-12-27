@@ -20,6 +20,7 @@ namespace mcdev::tracy_bridge {
 namespace {
 
 using Clock = std::chrono::steady_clock;
+constexpr std::int64_t MaximumCaptureMemoryBytes = 512ll * 1024 * 1024;
 
 std::string handshakeError(std::uint8_t status) {
     switch (status) {
@@ -34,7 +35,33 @@ std::string handshakeError(std::uint8_t status) {
     }
 }
 
-std::string tracePathForTracy(const std::string& utf8Path) {
+struct PreparedTracyWriteTarget {
+    std::string  ansiWritePath;
+    std::wstring finalWidePath;
+    std::wstring stagedWidePath;
+
+    ~PreparedTracyWriteTarget() {
+        if (!stagedWidePath.empty()) {
+            DeleteFileW(stagedWidePath.c_str());
+        }
+    }
+
+    void commit() {
+        if (stagedWidePath.empty()) {
+            return;
+        }
+        if (!MoveFileExW(
+                stagedWidePath.c_str(),
+                finalWidePath.c_str(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED
+            )) {
+            throw std::runtime_error("Unable to move staged Tracy capture file to destination path");
+        }
+        stagedWidePath.clear();
+    }
+};
+
+PreparedTracyWriteTarget prepareTraceWriteTarget(const std::string& utf8Path) {
 #ifdef _WIN32
     const auto wideLength = MultiByteToWideChar(
         CP_UTF8, MB_ERR_INVALID_CHARS, utf8Path.data(), static_cast<int>(utf8Path.size()), nullptr, 0
@@ -62,27 +89,50 @@ std::string tracePathForTracy(const std::string& utf8Path) {
         return usedDefault ? std::string{} : result;
     };
 
-    if (auto systemPath = toSystemPath(widePath); !systemPath.empty()) return systemPath;
+    if (auto systemPath = toSystemPath(widePath); !systemPath.empty()) {
+        return PreparedTracyWriteTarget{std::move(systemPath), std::move(widePath), {}};
+    }
 
-    FILE* placeholder = nullptr;
-    if (_wfopen_s(&placeholder, widePath.c_str(), L"wb") == 0 && placeholder) {
-        fclose(placeholder);
-        const auto shortLength = GetShortPathNameW(widePath.c_str(), nullptr, 0);
-        if (shortLength > 1) {
-            std::wstring shortPath(static_cast<std::size_t>(shortLength), L'\0');
-            const auto written = GetShortPathNameW(widePath.c_str(), shortPath.data(), shortLength);
-            DeleteFileW(widePath.c_str());
-            if (written > 0 && written < shortLength) {
-                shortPath.resize(written);
-                if (auto systemPath = toSystemPath(shortPath); !systemPath.empty()) return systemPath;
-            }
-        } else {
-            DeleteFileW(widePath.c_str());
+    // 目标路径无法无损表示为 CP_ACP（且非系统盘可能禁用了 8.3 短文件名）：先写入纯 ASCII 暂存路径，完成后原子 MoveFileExW
+    static std::atomic<std::uint64_t> seq{0};
+    const std::wstring fileTag = L"mcdb_tracy_" + std::to_wstring(GetCurrentProcessId()) + L"_"
+                               + std::to_wstring(GetTickCount64()) + L"_"
+                               + std::to_wstring(++seq) + L".tracy.tmp";
+
+    std::wstring candidateDirs[3];
+    wchar_t      tempBuf[MAX_PATH + 1]{};
+    const DWORD  tempLen = GetTempPathW(MAX_PATH, tempBuf);
+    if (tempLen > 0 && tempLen <= MAX_PATH) {
+        candidateDirs[0].assign(tempBuf, tempLen);
+    }
+    wchar_t     pubBuf[MAX_PATH + 1]{};
+    const DWORD pubLen = GetEnvironmentVariableW(L"PUBLIC", pubBuf, MAX_PATH);
+    if (pubLen > 0 && pubLen <= MAX_PATH) {
+        candidateDirs[1].assign(pubBuf, pubLen);
+        if (!candidateDirs[1].empty() && candidateDirs[1].back() != L'\\') {
+            candidateDirs[1].push_back(L'\\');
         }
     }
-    throw std::runtime_error("The temporary Tracy path cannot be represented by the Windows system code page");
+    candidateDirs[2] = L"C:\\Users\\Public\\";
+
+    for (const auto& dir : candidateDirs) {
+        if (dir.empty()) continue;
+        std::wstring staged = dir;
+        if (staged.back() != L'\\' && staged.back() != L'/') {
+            staged.push_back(L'\\');
+        }
+        staged += fileTag;
+        auto sysStaged = toSystemPath(staged);
+        if (sysStaged.empty()) continue;
+        FILE* probe = nullptr;
+        if (_wfopen_s(&probe, staged.c_str(), L"wb") == 0 && probe) {
+            fclose(probe);
+            return PreparedTracyWriteTarget{std::move(sysStaged), std::move(widePath), std::move(staged)};
+        }
+    }
+    throw std::runtime_error("The temporary Tracy path cannot be staged in any writable ASCII directory");
 #else
-    return utf8Path;
+    return PreparedTracyWriteTarget{utf8Path, {}, {}};
 #endif
 }
 
@@ -123,8 +173,10 @@ std::string CaptureSession::error() const {
 
 void CaptureSession::run() noexcept {
     try {
-        const auto memoryLimit = static_cast<std::int64_t>(options_.memoryLimitPercent)
-            * tracy::GetPhysicalMemorySize() / 100;
+        const auto physicalMemory = static_cast<std::int64_t>(tracy::GetPhysicalMemorySize());
+        const auto requestedMemoryLimit = static_cast<std::int64_t>(options_.memoryLimitPercent)
+            * physicalMemory / 100;
+        const auto memoryLimit = std::min(requestedMemoryLimit, MaximumCaptureMemoryBytes);
         tracy::Worker worker(options_.address.c_str(), options_.port, memoryLimit);
         const auto connectStarted = Clock::now();
         while (!worker.HasData()) {
@@ -157,13 +209,16 @@ void CaptureSession::run() noexcept {
         const auto completedAt = Clock::now();
         status_.store(Status::Finalizing, std::memory_order_release);
 
-        const auto tracePath = tracePathForTracy(options_.tracePath);
-        auto file = std::unique_ptr<tracy::FileWrite>(
-            tracy::FileWrite::Open(tracePath.c_str(), tracy::FileCompression::Zstd, 3, 2)
-        );
-        if (!file) throw std::runtime_error("Unable to create the temporary Tracy capture file");
-        worker.Write(*file, false);
-        file->Finish();
+        auto target = prepareTraceWriteTarget(options_.tracePath);
+        {
+            auto file = std::unique_ptr<tracy::FileWrite>(
+                tracy::FileWrite::Open(target.ansiWritePath.c_str(), tracy::FileCompression::Zstd, 3, 2)
+            );
+            if (!file) throw std::runtime_error("Unable to create the temporary Tracy capture file");
+            worker.Write(*file, false);
+            file->Finish();
+        }
+        target.commit();
 
         const double capturedSeconds = std::chrono::duration<double>(completedAt - capturedAt).count();
         std::string result = buildResultJson(worker, capturedSeconds, options_.maximumZones);

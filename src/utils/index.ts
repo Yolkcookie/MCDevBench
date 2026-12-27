@@ -96,19 +96,23 @@ export function checkPort(port: number): Promise<boolean> {
 export async function waitForPort(
     port: number, 
     timeout: number, 
-    token: vscode.CancellationToken
+    token: vscode.CancellationToken,
+    shouldAbort?: () => boolean
 ): Promise<boolean> {
     const startTime = Date.now();
     const checkInterval = 500;
 
     while (Date.now() - startTime < timeout) {
-        if (token.isCancellationRequested) {
+        if (token.isCancellationRequested || shouldAbort?.()) {
             return false;
         }
 
         const isOpen = await checkPort(port);
         if (isOpen) {
             return true;
+        }
+        if (shouldAbort?.()) {
+            return false;
         }
 
         await sleep(checkInterval);
@@ -162,6 +166,29 @@ export function buildEffectiveRuntimeConfig(
         : ['./'];
     const mcpEnabled = !isSubprocessMode;
 
+    const userMcpCfg =
+        rawUserConfig.mcp_server_config &&
+        typeof rawUserConfig.mcp_server_config === 'object' &&
+        !Array.isArray(rawUserConfig.mcp_server_config)
+            ? (rawUserConfig.mcp_server_config as unknown as Record<string, unknown>)
+            : undefined;
+    const effectiveMcpServerIp =
+        typeof userMcpCfg?.server_ip === 'string' && userMcpCfg.server_ip.trim()
+            ? userMcpCfg.server_ip.trim()
+            : 'localhost';
+    const effectiveMcpServerPort =
+        typeof userMcpCfg?.server_port === 'number' &&
+        Number.isInteger(userMcpCfg.server_port) &&
+        userMcpCfg.server_port > 0 &&
+        userMcpCfg.server_port <= 65535
+            ? userMcpCfg.server_port
+            : 19133;
+    const effectiveMcpEnabled = isSubprocessMode
+        ? false
+        : typeof userMcpCfg?.enabled === 'boolean'
+          ? userMcpCfg.enabled
+          : mcpEnabled;
+
     const runtimeConfig: Record<string, unknown> = {
         ...userConfig,
         included_mod_dirs: resolvedModDirs,
@@ -178,9 +205,10 @@ export function buildEffectiveRuntimeConfig(
         auto_hot_reload_materials: userConfig.auto_hot_reload_materials ?? true,
         auto_hot_reload_particles: userConfig.auto_hot_reload_particles ?? true,
         mcp_server_config: {
-            enabled: mcpEnabled,
-            server_ip: 'localhost',
-            server_port: 19133,
+            ...(userMcpCfg ?? {}),
+            enabled: effectiveMcpEnabled,
+            server_ip: effectiveMcpServerIp,
+            server_port: effectiveMcpServerPort,
         },
     };
 

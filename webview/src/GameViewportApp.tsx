@@ -44,6 +44,127 @@ const TOUCH_SLOP_PX = 5;
 const LIVE_TOUCH_KEEPALIVE_MS = 3000;
 const LIVE_TOUCH_MAX_HOLD_MS = 60_000;
 const NETHERLINK_PREFIX = 'netherlink-';
+const FIDUCIAL_PATTERN_32 = 0xb4d296e1 >>> 0;
+
+interface RandomFiducialPalette {
+  hue0: number;
+  rgb0: number;
+  rgb1: number;
+  css0: string;
+  css1: string;
+}
+
+function hslToRgb24(hDeg: number, s: number, l: number): [number, number, number] {
+  const h = ((hDeg % 360) + 360) % 360;
+  const c = (1 - Math.abs(2 * l - 1)) * s;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const m = l - c / 2;
+  let r1 = 0;
+  let g1 = 0;
+  let b1 = 0;
+  if (h < 60) {
+    r1 = c;
+    g1 = x;
+  } else if (h < 120) {
+    r1 = x;
+    g1 = c;
+  } else if (h < 180) {
+    g1 = c;
+    b1 = x;
+  } else if (h < 240) {
+    g1 = x;
+    b1 = c;
+  } else if (h < 300) {
+    r1 = x;
+    b1 = c;
+  } else {
+    r1 = c;
+    b1 = x;
+  }
+  return [
+    Math.max(0, Math.min(255, Math.round((r1 + m) * 255))),
+    Math.max(0, Math.min(255, Math.round((g1 + m) * 255))),
+    Math.max(0, Math.min(255, Math.round((b1 + m) * 255))),
+  ];
+}
+
+function packRgb24(rgb: [number, number, number]): number {
+  return ((rgb[0] & 0xff) << 16) | ((rgb[1] & 0xff) << 8) | (rgb[2] & 0xff);
+}
+
+function toCssHex(rgb24: number): string {
+  return `#${(rgb24 >>> 0).toString(16).padStart(6, '0')}`;
+}
+
+/**
+ * 生成高区分度随机互补双色标尺调色板：
+ * 若上次检测失败传入 prevHue，强制旋转色相角 80°~280° 以彻底错开用户自定义 VS Code 背景壁纸颜色。
+ */
+function generateRandomFiducialPalette(prevHue?: number): RandomFiducialPalette {
+  const hue0 =
+    typeof prevHue === 'number' && Number.isFinite(prevHue)
+      ? (prevHue + 80 + Math.random() * 200) % 360
+      : Math.random() * 360;
+  const hue1 = (hue0 + 155 + Math.random() * 50) % 360;
+  const swapBright = Math.random() >= 0.5;
+  const c0Tuple = hslToRgb24(
+    hue0,
+    0.72 + Math.random() * 0.2,
+    swapBright ? 0.6 + Math.random() * 0.14 : 0.2 + Math.random() * 0.1,
+  );
+  const c1Tuple = hslToRgb24(
+    hue1,
+    0.76 + Math.random() * 0.2,
+    swapBright ? 0.2 + Math.random() * 0.1 : 0.6 + Math.random() * 0.14,
+  );
+  const rgb0 = packRgb24(c0Tuple);
+  const rgb1 = packRgb24(c1Tuple);
+  return {
+    hue0,
+    rgb0,
+    rgb1,
+    css0: toCssHex(rgb0),
+    css1: toCssHex(rgb1),
+  };
+}
+
+/**
+ * 在视口顶边 3px 保护带内按整数物理像素绘制 36 格随机双色标尺（左 2 格 rgb0 + 32 格 0xB4D296E1 + 右 2 格 rgb0），
+ * 自带左右保护色块，不依赖外部背景色；定位完成后立即隐藏。
+ */
+function drawOpticalFiducialBarcode(
+  canvas: HTMLCanvasElement,
+  dpr: number,
+  palette: RandomFiducialPalette,
+): number {
+  const safeDpr = dpr > 0.25 ? dpr : 1;
+  const cellPhysW = Math.max(3, Math.round(3 * safeDpr));
+  const availTopPhysH = Math.max(2, Math.floor(3 * safeDpr));
+  const physH = Math.max(2, availTopPhysH - (availTopPhysH >= 4 ? 1 : 0));
+  const totalCells = 36;
+  const totalPhysW = totalCells * cellPhysW;
+
+  if (canvas.width !== totalPhysW || canvas.height !== physH) {
+    canvas.width = totalPhysW;
+    canvas.height = physH;
+  }
+  canvas.style.width = `${totalPhysW / safeDpr}px`;
+  canvas.style.height = `${physH / safeDpr}px`;
+
+  const ctx = canvas.getContext('2d', { alpha: false });
+  if (ctx) {
+    ctx.imageSmoothingEnabled = false;
+    ctx.fillStyle = palette.css0;
+    ctx.fillRect(0, 0, totalPhysW, physH);
+    ctx.fillStyle = palette.css1;
+    for (let b = 0; b < 32; b++) {
+      if (((FIDUCIAL_PATTERN_32 >>> (31 - b)) & 1) === 1) {
+        ctx.fillRect((b + 2) * cellPhysW, 0, cellPhysW, physH);
+      }
+    }
+  }
+  return cellPhysW;
+}
 
 function extractDeviceId(sessionId?: string | null): string | null {
   if (typeof sessionId === 'string' && sessionId.startsWith(NETHERLINK_PREFIX)) {
@@ -82,6 +203,28 @@ function formatElapsedDuration(elapsedMs: number, isZh: boolean): string {
   const secs = totalSec % 60;
   const padSec = String(secs).padStart(2, '0');
   return isZh ? `已用时 ${mins}m ${padSec}s` : `${mins}m ${padSec}s`;
+}
+
+function formatTranslatorBadgeLabel(
+  baseName: string | undefined,
+  jitMode: 'dual' | 'single' | 'nemc' | undefined,
+  isZh: boolean,
+): string {
+  const cleanBase = (baseName || '').trim() || 'APK Translator';
+  const engineLabel =
+    jitMode === 'single'
+      ? isZh
+        ? '单路兼容'
+        : 'Single-Lane Compatible'
+      : jitMode === 'nemc'
+        ? isZh
+          ? '虚拟内存映射'
+          : 'Virtual Memory Mapping'
+        : isZh
+          ? '双路并行'
+          : 'Dual-Lane Parallel';
+  const suffix = ` · ${engineLabel}`;
+  return cleanBase.endsWith(suffix) ? cleanBase : `${cleanBase}${suffix}`;
 }
 
 function buildFallbackLaunchProgress(options: {
@@ -181,7 +324,11 @@ function buildFallbackLaunchProgress(options: {
     return {
       sessionId: session?.id || '',
       deviceId: device?.id || '',
-      deviceName: device?.name || 'APK Translator',
+      deviceName: formatTranslatorBadgeLabel(
+        device?.name || 'APK Translator',
+        snapshot?.apkTranslator?.jitMode,
+        isZh,
+      ),
       platform,
       title,
       detail,
@@ -482,6 +629,8 @@ export default function GameViewportApp() {
   const [sessions, setSessions] = useState<ManagedRuntimeSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [pcStreamingFallback, setPcStreamingFallback] = useState<boolean>(false);
+  const [nativeDockedCrossPlatform, setNativeDockedCrossPlatform] = useState<boolean>(false);
+  const [pendingPcLaunch, setPendingPcLaunch] = useState<boolean>(false);
   const [nlkSnapshot, setNlkSnapshot] = useState<NetherLinkStateSnapshot | null>(null);
   const [framesByDevice, setFramesByDevice] = useState<Record<string, NetherLinkSimulatorFrame>>({});
   const [debugKeybindings, setDebugKeybindings] = useState<Record<string, unknown>>({});
@@ -495,11 +644,24 @@ export default function GameViewportApp() {
     width: 0,
     height: 0,
   });
+  const [committedStageSize, setCommittedStageSize] = useState<{ width: number; height: number }>({
+    width: 0,
+    height: 0,
+  });
+  const [isHostResizeDragging, setIsHostResizeDragging] = useState<boolean>(false);
   const [stageDpr, setStageDpr] = useState<number>(() => window.devicePixelRatio || 1);
 
   const [ripples, setRipples] = useState<TouchRipple[]>([]);
 
   const anchorRef = useRef<HTMLDivElement>(null);
+  const fiducialCanvasRef = useRef<HTMLCanvasElement>(null);
+  const fiducialPaletteRef = useRef<RandomFiducialPalette>(generateRandomFiducialPalette());
+  const fiducialVisibleRef = useRef<boolean>(false);
+  const fiducialPaintedRef = useRef<boolean>(false);
+  const fiducialCellPhysWRef = useRef<number>(0);
+  const fiducialEpochRef = useRef<number>(0);
+  const fiducialAutoHideWatchdogRef = useRef<number | null>(null);
+  const [fiducialVisible, setFiducialVisible] = useState<boolean>(false);
   const canvasRef = useRef<HTMLDivElement>(null);
   const streamCanvasRef = useRef<HTMLCanvasElement>(null);
   const imeInputRef = useRef<HTMLTextAreaElement>(null);
@@ -548,6 +710,37 @@ export default function GameViewportApp() {
   activeNlkDeviceIdRef.current = activeNlkDeviceId;
 
   const isCrossPlatformTab = Boolean(activeNlkDeviceId);
+  const activeNlkDevice = useMemo(() => {
+    if (!nlkSnapshot || !activeNlkDeviceId) {
+      return undefined;
+    }
+    return nlkSnapshot.devices.find((d) => d.id === activeNlkDeviceId);
+  }, [nlkSnapshot, activeNlkDeviceId]);
+
+  const isBootPlaceholderDevice =
+    activeNlkDeviceId === '__booting_emulator__' ||
+    activeNlkDeviceId === '__booting_translator__';
+
+  // 本机 Windows 直连下，动态转译器与安卓模拟器采用与本地 PC 相同的 Win32 原生窗口定位内嵌，跳过视频流编解码与重连黑屏
+  const isNativeDockedCrossTab = Boolean(
+    !isStandalonePopout &&
+      nativeDockedCrossPlatform &&
+      isCrossPlatformTab &&
+      (isBootPlaceholderDevice ||
+        activeSession?.platform === 'apk_translator' ||
+        activeSession?.platform === 'emulator' ||
+        activeNlkDevice?.isApkTranslator ||
+        activeNlkDevice?.isEmulator),
+  );
+  const isNativeCrossInWorld = Boolean(
+    isNativeDockedCrossTab &&
+      !isBootPlaceholderDevice &&
+      ((activeNlkDevice?.online && activeNlkDevice.game?.phase === 'in_world') ||
+        (activeSession?.platform === 'apk_translator' &&
+          nlkSnapshot?.apkTranslator?.online &&
+          nlkSnapshot.apkTranslator.gamePhase === 'in_world')),
+  );
+
   const activePcStreamDeviceId = useMemo(() => {
     if (isCrossPlatformTab || !activeSession || activeSession.state !== 'running' || activeSession.mcdkPid <= 0) {
       return null;
@@ -558,8 +751,8 @@ export default function GameViewportApp() {
     return null;
   }, [isCrossPlatformTab, activeSession, pcStreamingFallback, isStandalonePopout]);
   const isPcStreamTab = Boolean(activePcStreamDeviceId);
-  const activeStreamTargetId = activeNlkDeviceId ?? activePcStreamDeviceId;
-  const isLiveStreamSurface = isCrossPlatformTab || isPcStreamTab;
+  const activeStreamTargetId = isNativeDockedCrossTab ? null : (activeNlkDeviceId ?? activePcStreamDeviceId);
+  const isLiveStreamSurface = (isCrossPlatformTab && !isNativeDockedCrossTab) || isPcStreamTab;
 
   const activeFrame = activeStreamTargetId ? framesByDevice[activeStreamTargetId] ?? null : null;
   const activeStreamMetrics = activeStreamTargetId ? streamMetricsByDevice[activeStreamTargetId] ?? null : null;
@@ -584,17 +777,6 @@ export default function GameViewportApp() {
       return next;
     });
   }, []);
-
-  const activeNlkDevice = useMemo(() => {
-    if (!nlkSnapshot || !activeNlkDeviceId) {
-      return undefined;
-    }
-    return nlkSnapshot.devices.find((d) => d.id === activeNlkDeviceId);
-  }, [nlkSnapshot, activeNlkDeviceId]);
-
-  const isBootPlaceholderDevice =
-    activeNlkDeviceId === '__booting_emulator__' ||
-    activeNlkDeviceId === '__booting_translator__';
 
   const inWorld = Boolean(
     isPcStreamTab
@@ -622,7 +804,10 @@ export default function GameViewportApp() {
 
   const [loadingClockMs, setLoadingClockMs] = useState<number>(() => Date.now());
   useEffect(() => {
-    if (!isLiveStreamSurface || isFullyInWorld) {
+    const needLoadingClock =
+      (isLiveStreamSurface && !isFullyInWorld) ||
+      (isNativeDockedCrossTab && !isNativeCrossInWorld);
+    if (!needLoadingClock) {
       return;
     }
     setLoadingClockMs(Date.now());
@@ -630,7 +815,13 @@ export default function GameViewportApp() {
       setLoadingClockMs(Date.now());
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [isLiveStreamSurface, isFullyInWorld, activeSession?.id]);
+  }, [
+    isLiveStreamSurface,
+    isFullyInWorld,
+    isNativeDockedCrossTab,
+    isNativeCrossInWorld,
+    activeSession?.id,
+  ]);
 
   const activeLaunchProgress: NetherLinkLaunchProgress | null = useMemo(() => {
     if (!isCrossPlatformTab) {
@@ -699,19 +890,42 @@ export default function GameViewportApp() {
   const sourceFullH = activeStreamMetrics?.fullHeight || activeFrame?.fullHeight || 0;
   const [autoViewportMaxEdge, setAutoViewportMaxEdge] = useState<number>(1280);
 
+  // 拖拽拉伸窗口期间冻结 committedStageSize 不修改，待鼠标松开（isHostResizeDragging === false）且尺寸停稳后才一次性应用新窗口尺寸
+  useEffect(() => {
+    if (stageInnerSize.width <= 0 || stageInnerSize.height <= 0) {
+      return;
+    }
+    if (committedStageSize.width === 0 || committedStageSize.height === 0) {
+      setCommittedStageSize(stageInnerSize);
+      return;
+    }
+    if (isHostResizeDragging) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setCommittedStageSize((prev) =>
+        Math.abs(prev.width - stageInnerSize.width) < 0.5 &&
+        Math.abs(prev.height - stageInnerSize.height) < 0.5
+          ? prev
+          : stageInnerSize,
+      );
+    }, 65);
+    return () => window.clearTimeout(timer);
+  }, [stageInnerSize, isHostResizeDragging, committedStageSize.width, committedStageSize.height]);
+
   useEffect(() => {
     const nextAutoEdge = computeAutoMaxEdgeFromViewport(
-      stageInnerSize.width,
-      stageInnerSize.height,
+      committedStageSize.width,
+      committedStageSize.height,
       stageDpr,
       sourceFullW,
       sourceFullH,
     );
     const timer = window.setTimeout(() => {
       setAutoViewportMaxEdge((prev) => (prev === nextAutoEdge ? prev : nextAutoEdge));
-    }, 240);
+    }, 120);
     return () => window.clearTimeout(timer);
-  }, [stageInnerSize.width, stageInnerSize.height, stageDpr, sourceFullW, sourceFullH]);
+  }, [committedStageSize.width, committedStageSize.height, stageDpr, sourceFullW, sourceFullH]);
 
   const lastCaptureElapsedMs = activeFrame?.captureElapsedMs ?? 300;
   const lastFrameAt = activeFrame?.capturedAt ?? 0;
@@ -804,6 +1018,30 @@ export default function GameViewportApp() {
     });
 
     const tooSmall = rect.width < 32 || rect.height < 32;
+    const isFidReadyToScan =
+      fiducialVisibleRef.current && fiducialPaintedRef.current && !tooSmall;
+    let fiducialLeft: number | undefined;
+    let fiducialTop: number | undefined;
+    let fiducialCellPhysW: number | undefined;
+    let fiducialRgb0: number | undefined;
+    let fiducialRgb1: number | undefined;
+    const fidEl = fiducialCanvasRef.current;
+    if (fidEl && isFidReadyToScan) {
+      const pal = fiducialPaletteRef.current;
+      const cellW =
+        fiducialCellPhysWRef.current > 0
+          ? fiducialCellPhysWRef.current
+          : drawOpticalFiducialBarcode(fidEl, dpr, pal);
+      const fidRect = fidEl.getBoundingClientRect();
+      if (fidRect.width >= 32 && fidRect.height >= 1) {
+        fiducialCellPhysW = cellW;
+        fiducialLeft = fidRect.left;
+        fiducialTop = fidRect.top;
+        fiducialRgb0 = pal.rgb0;
+        fiducialRgb1 = pal.rgb1;
+      }
+    }
+
     vscode.postMessage({
       type: 'metrics',
       anchorLeft: tooSmall ? 0 : rect.left,
@@ -813,21 +1051,15 @@ export default function GameViewportApp() {
       webviewWidth: window.innerWidth,
       webviewHeight: window.innerHeight,
       dpr,
+      fiducialVisible: Boolean(isFidReadyToScan && fiducialCellPhysW),
+      fiducialEpoch: fiducialEpochRef.current,
+      fiducialLeft,
+      fiducialTop,
+      fiducialCellPhysW,
+      fiducialRgb0,
+      fiducialRgb1,
     });
   }, []);
-
-  // 指针经过主视口时顺带触发宿主光标坐标校准（彻底解决开启右侧栏/底部终端/左分屏时的偏移）
-  const handleStagePointerCalibrate = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
-    if (isStandalonePopout) {
-      return;
-    }
-    vscode.postMessage({
-      type: 'pointerCalibrate',
-      clientX: e.clientX,
-      clientY: e.clientY,
-      dpr: window.devicePixelRatio || 1,
-    });
-  }, [isStandalonePopout]);
 
   // 订阅宿主消息
   useEffect(() => {
@@ -837,16 +1069,104 @@ export default function GameViewportApp() {
         return;
       }
       switch (msg.type) {
-        case 'sessionsState':
-          setSessions(Array.isArray(msg.sessions) ? (msg.sessions as ManagedRuntimeSession[]) : []);
+        case 'sessionsState': {
+          const nextSessions = Array.isArray(msg.sessions)
+            ? (msg.sessions as ManagedRuntimeSession[])
+            : [];
+          const nextFallback =
+            typeof msg.pcStreamingFallback === 'boolean' ? msg.pcStreamingFallback : false;
+          const nextPendingPc =
+            typeof msg.pendingPcLaunch === 'boolean' ? msg.pendingPcLaunch : false;
+          setSessions(nextSessions);
           setActiveSessionId(typeof msg.activeSessionId === 'string' ? msg.activeSessionId : null);
           if (typeof msg.pcStreamingFallback === 'boolean') {
-            setPcStreamingFallback(msg.pcStreamingFallback);
+            setPcStreamingFallback(nextFallback);
+          }
+          if (typeof msg.nativeDockedCrossPlatform === 'boolean') {
+            setNativeDockedCrossPlatform(msg.nativeDockedCrossPlatform);
+          }
+          if (typeof msg.pendingPcLaunch === 'boolean') {
+            setPendingPcLaunch(nextPendingPc);
           }
           window.requestAnimationFrame(() => sendMetrics());
           break;
+        }
         case 'requestMetrics':
           sendMetrics();
+          break;
+        case 'fiducialReseedAndShow': {
+          if (isStandalonePopout) {
+            break;
+          }
+          const incomingEpoch =
+            typeof msg.epoch === 'number' && Number.isFinite(msg.epoch)
+              ? Math.round(msg.epoch)
+              : fiducialEpochRef.current + 1;
+          // 严格忽略晚于最新 fiducialHide 的滞后重开消息，彻底杜绝启动期并发消息把已隐藏的标尺重新亮出
+          if (incomingEpoch < fiducialEpochRef.current) {
+            break;
+          }
+          fiducialEpochRef.current = incomingEpoch;
+          fiducialPaletteRef.current = generateRandomFiducialPalette(fiducialPaletteRef.current.hue0);
+          fiducialVisibleRef.current = true;
+          fiducialPaintedRef.current = false;
+          setFiducialVisible(true);
+          const fidEl = fiducialCanvasRef.current;
+          if (fidEl) {
+            fidEl.style.display = 'block';
+            fiducialCellPhysWRef.current = drawOpticalFiducialBarcode(
+              fidEl,
+              window.devicePixelRatio || 1,
+              fiducialPaletteRef.current,
+            );
+          }
+          if (fiducialAutoHideWatchdogRef.current !== null) {
+            window.clearTimeout(fiducialAutoHideWatchdogRef.current);
+          }
+          fiducialAutoHideWatchdogRef.current = window.setTimeout(() => {
+            fiducialAutoHideWatchdogRef.current = null;
+            if (fiducialVisibleRef.current) {
+              fiducialVisibleRef.current = false;
+              fiducialPaintedRef.current = false;
+              setFiducialVisible(false);
+              if (fiducialCanvasRef.current) {
+                fiducialCanvasRef.current.style.display = 'none';
+              }
+            }
+          }, 1500);
+          // 等待双 rAF 确保新随机色标尺已由 Chromium 渲染并经 DWM 合成上屏后再标记可采样并通知宿主
+          window.requestAnimationFrame(() => {
+            window.requestAnimationFrame(() => {
+              if (fiducialEpochRef.current === incomingEpoch && fiducialVisibleRef.current) {
+                fiducialPaintedRef.current = true;
+                sendMetrics();
+              }
+            });
+          });
+          break;
+        }
+        case 'fiducialHide': {
+          const hideEpoch =
+            typeof msg.epoch === 'number' && Number.isFinite(msg.epoch)
+              ? Math.round(msg.epoch)
+              : fiducialEpochRef.current;
+          if (hideEpoch >= fiducialEpochRef.current) {
+            fiducialEpochRef.current = hideEpoch;
+          }
+          if (fiducialAutoHideWatchdogRef.current !== null) {
+            window.clearTimeout(fiducialAutoHideWatchdogRef.current);
+            fiducialAutoHideWatchdogRef.current = null;
+          }
+          fiducialVisibleRef.current = false;
+          fiducialPaintedRef.current = false;
+          setFiducialVisible(false);
+          if (fiducialCanvasRef.current) {
+            fiducialCanvasRef.current.style.display = 'none';
+          }
+          break;
+        }
+        case 'hostResizeDragState':
+          setIsHostResizeDragging(Boolean(msg.dragging));
           break;
         case 'netherlinkState':
           if (msg.snapshot) {
@@ -894,7 +1214,13 @@ export default function GameViewportApp() {
 
     window.addEventListener('message', onMessage);
     vscode.postMessage({ type: 'ready' });
-    return () => window.removeEventListener('message', onMessage);
+    return () => {
+      window.removeEventListener('message', onMessage);
+      if (fiducialAutoHideWatchdogRef.current !== null) {
+        window.clearTimeout(fiducialAutoHideWatchdogRef.current);
+        fiducialAutoHideWatchdogRef.current = null;
+      }
+    };
   }, [sendMetrics]);
 
   // 监听主视口几何与跨显示器 DPI 变化以对齐本地 PC 内嵌窗口
@@ -924,6 +1250,9 @@ export default function GameViewportApp() {
       mqCleanup = () => mq.removeEventListener('change', onDprChange);
     };
     watchDpr();
+    window.addEventListener('resize', sendMetrics);
+    const vv = window.visualViewport;
+    vv?.addEventListener('resize', sendMetrics);
 
     sendMetrics();
     const t1 = window.setTimeout(sendMetrics, 60);
@@ -931,6 +1260,8 @@ export default function GameViewportApp() {
     return () => {
       ro.disconnect();
       mqCleanup?.();
+      window.removeEventListener('resize', sendMetrics);
+      vv?.removeEventListener('resize', sendMetrics);
       window.clearTimeout(t1);
       window.clearTimeout(t2);
     };
@@ -1048,44 +1379,43 @@ export default function GameViewportApp() {
     desiredStreamQuality,
   ]);
 
-  // 动态转译器内嵌标签页拉伸或切换分辨率档位时，将目标像素尺寸实时同步给底层 ANGLE 渲染面高清重绘
+  // 动态转译器内嵌标签页：拉伸拖拽期间不修改底层渲染尺寸，待鼠标松开（committedStageSize 更新）后一次性重绘新窗口尺寸
   useEffect(() => {
     if (
+      isHostResizeDragging ||
       !isCrossPlatformTab ||
       !activeNlkDevice?.isApkTranslator ||
       !inWorld ||
       isLegacyStreamFallback ||
-      stageInnerSize.width < 120 ||
-      stageInnerSize.height < 120
+      committedStageSize.width < 120 ||
+      committedStageSize.height < 120
     ) {
       return;
     }
-    const timer = window.setTimeout(() => {
-      let physW: number;
-      let physH: number;
-      if (selectedMaxEdgeOption > 0) {
-        const maxStageSide = Math.max(stageInnerSize.width, stageInnerSize.height, 1);
-        const scale = selectedMaxEdgeOption / maxStageSide;
-        physW = Math.max(320, Math.min(3840, Math.round(stageInnerSize.width * scale)));
-        physH = Math.max(240, Math.min(2160, Math.round(stageInnerSize.height * scale)));
-      } else {
-        const dpr = Math.min(3, Math.max(1, stageDpr || window.devicePixelRatio || 1));
-        physW = stageInnerSize.width * dpr;
-        physH = stageInnerSize.height * dpr;
-        const scaleDown = Math.min(1, 2560 / Math.max(physW, 1), 1600 / Math.max(physH, 1));
-        physW = Math.max(640, Math.round(physW * scaleDown));
-        physH = Math.max(360, Math.round(physH * scaleDown));
-      }
-      streamPlayerRef.current?.sendViewportResize(physW, physH);
-    }, 80);
-    return () => window.clearTimeout(timer);
+    let physW: number;
+    let physH: number;
+    if (selectedMaxEdgeOption > 0) {
+      const maxStageSide = Math.max(committedStageSize.width, committedStageSize.height, 1);
+      const scale = selectedMaxEdgeOption / maxStageSide;
+      physW = Math.max(320, Math.min(3840, Math.round(committedStageSize.width * scale)));
+      physH = Math.max(240, Math.min(2160, Math.round(committedStageSize.height * scale)));
+    } else {
+      const dpr = Math.min(3, Math.max(1, stageDpr || window.devicePixelRatio || 1));
+      physW = committedStageSize.width * dpr;
+      physH = committedStageSize.height * dpr;
+      const scaleDown = Math.min(1, 2560 / Math.max(physW, 1), 1600 / Math.max(physH, 1));
+      physW = Math.max(640, Math.round(physW * scaleDown));
+      physH = Math.max(360, Math.round(physH * scaleDown));
+    }
+    streamPlayerRef.current?.sendViewportResize(physW, physH);
   }, [
+    isHostResizeDragging,
     isCrossPlatformTab,
     activeNlkDevice?.isApkTranslator,
     inWorld,
     isLegacyStreamFallback,
-    stageInnerSize.width,
-    stageInnerSize.height,
+    committedStageSize.width,
+    committedStageSize.height,
     stageDpr,
     selectedMaxEdgeOption,
     activeStreamTargetId,
@@ -1571,8 +1901,21 @@ export default function GameViewportApp() {
   }, [activeStreamMetrics, activeFrame]);
 
   const fittedCanvasBoxStyle = useMemo((): React.CSSProperties => {
-    const availW = stageInnerSize.width;
-    const availH = stageInnerSize.height;
+    const availW = committedStageSize.width;
+    const availH = committedStageSize.height;
+    if (isTranslatorDevice) {
+      // 动态转译器在拖拽拉伸期间保持松手前的锁定尺寸，鼠标松开后再一次性切换至新舞台尺寸
+      if (availW > 16 && availH > 16) {
+        return {
+          width: `${Math.max(1, Math.floor(availW))}px`,
+          height: `${Math.max(1, Math.floor(availH))}px`,
+        };
+      }
+      return {
+        width: '100%',
+        height: '100%',
+      };
+    }
     if (availW > 16 && availH > 16) {
       let fitW = availW;
       let fitH = fitW / liveVideoAspect;
@@ -1588,7 +1931,7 @@ export default function GameViewportApp() {
     return {
       aspectRatio: `${liveVideoAspect}`,
     };
-  }, [stageInnerSize, liveVideoAspect]);
+  }, [isTranslatorDevice, committedStageSize, liveVideoAspect]);
 
   const toNormalizedPoint = (clientX: number, clientY: number, clampOutside = false): [number, number] | null => {
     const el = canvasRef.current;
@@ -1600,25 +1943,27 @@ export default function GameViewportApp() {
       return null;
     }
 
-    // 二次校验内部真实渲染内容矩形（处理首帧尚未更新 Metrics 时的 object-fit: contain 留边）
+    // 二次校验内部真实渲染内容矩形（动态转译器使用 object-fit: fill 铺满容器，无需按旧帧比例缩进）
     let contentLeft = rect.left;
     let contentTop = rect.top;
     let contentW = rect.width;
     let contentH = rect.height;
 
-    const canvasEl = streamCanvasRef.current;
-    const mediaW = canvasEl && canvasEl.width > 0 ? canvasEl.width : activeFrame?.width ?? 0;
-    const mediaH = canvasEl && canvasEl.height > 0 ? canvasEl.height : activeFrame?.height ?? 0;
-    if (mediaW > 0 && mediaH > 0) {
-      const mediaAspect = mediaW / mediaH;
-      const boxAspect = rect.width / rect.height;
-      if (Math.abs(boxAspect - mediaAspect) > 0.01) {
-        if (boxAspect > mediaAspect) {
-          contentW = rect.height * mediaAspect;
-          contentLeft = rect.left + (rect.width - contentW) / 2;
-        } else {
-          contentH = rect.width / mediaAspect;
-          contentTop = rect.top + (rect.height - contentH) / 2;
+    if (!isTranslatorDevice) {
+      const canvasEl = streamCanvasRef.current;
+      const mediaW = canvasEl && canvasEl.width > 0 ? canvasEl.width : activeFrame?.width ?? 0;
+      const mediaH = canvasEl && canvasEl.height > 0 ? canvasEl.height : activeFrame?.height ?? 0;
+      if (mediaW > 0 && mediaH > 0) {
+        const mediaAspect = mediaW / mediaH;
+        const boxAspect = rect.width / rect.height;
+        if (Math.abs(boxAspect - mediaAspect) > 0.01) {
+          if (boxAspect > mediaAspect) {
+            contentW = rect.height * mediaAspect;
+            contentLeft = rect.left + (rect.width - contentW) / 2;
+          } else {
+            contentH = rect.width / mediaAspect;
+            contentTop = rect.top + (rect.height - contentH) / 2;
+          }
         }
       }
     }
@@ -1841,7 +2186,7 @@ export default function GameViewportApp() {
         ),
       ),
     );
-    const devBadge =
+    const rawDevBadge =
       activeLaunchProgress.deviceName ||
       activeNlkDevice?.name ||
       (activeLaunchProgress.platform === 'apk_translator'
@@ -1849,6 +2194,10 @@ export default function GameViewportApp() {
         : activeLaunchProgress.platform === 'emulator'
           ? 'Android 15'
           : activeSession?.label || '');
+    const devBadge =
+      activeLaunchProgress.platform === 'apk_translator'
+        ? formatTranslatorBadgeLabel(rawDevBadge, nlkSnapshot?.apkTranslator?.jitMode, isZh)
+        : rawDevBadge;
 
     return (
       <div
@@ -1896,20 +2245,28 @@ export default function GameViewportApp() {
           </div>
 
           <div className="gv-launch-step-list">
-            {activeLaunchProgress.steps.map((step, idx) => (
-              <div key={step.id} className={`gv-launch-step-item is-${step.state}`}>
-                <span className="gv-launch-step-indicator">
-                  {step.state === 'done' ? (
-                    <span className="codicon codicon-pass-filled" />
-                  ) : step.state === 'active' ? (
-                    <span className="codicon codicon-loading codicon-modifier-spin" />
-                  ) : (
-                    <span className="gv-launch-step-num">{idx + 1}</span>
-                  )}
-                </span>
-                <span className="gv-launch-step-label">{step.label}</span>
-              </div>
-            ))}
+            {activeLaunchProgress.steps.map((step, idx) => {
+              const displayLabel =
+                isNativeDockedCrossTab && step.id === 'connect_stream'
+                  ? isZh
+                    ? '嵌入原生游戏窗口'
+                    : 'Embed native game window'
+                  : step.label;
+              return (
+                <div key={step.id} className={`gv-launch-step-item is-${step.state}`}>
+                  <span className="gv-launch-step-indicator">
+                    {step.state === 'done' ? (
+                      <span className="codicon codicon-pass-filled" />
+                    ) : step.state === 'active' ? (
+                      <span className="codicon codicon-loading codicon-modifier-spin" />
+                    ) : (
+                      <span className="gv-launch-step-num">{idx + 1}</span>
+                    )}
+                  </span>
+                  <span className="gv-launch-step-label">{displayLabel}</span>
+                </div>
+              );
+            })}
           </div>
         </div>
       </div>
@@ -1935,8 +2292,16 @@ export default function GameViewportApp() {
             </div>
           ) : visibleSessions.length === 0 ? (
             <div className="gv-idle-label">
-              <span className="gv-dot idle" />
-              <span>{isZh ? '暂无内嵌中的游戏实例' : 'No Docked Game Instance'}</span>
+              <span className={`gv-dot${pendingPcLaunch ? '' : ' idle'}`} />
+              <span>
+                {pendingPcLaunch
+                  ? isZh
+                    ? '正在启动并准备内嵌视口...'
+                    : 'Preparing Embedded Viewport...'
+                  : isZh
+                    ? '暂无内嵌中的游戏实例'
+                    : 'No Docked Game Instance'}
+              </span>
             </div>
           ) : (
             visibleSessions.map((s) => {
@@ -2028,24 +2393,27 @@ export default function GameViewportApp() {
       )}
 
       {/* 主视口区 */}
-      <div className="gv-body" onPointerEnter={handleStagePointerCalibrate}>
+      <div className="gv-body">
+        {!isStandalonePopout && (
+          <canvas
+            ref={fiducialCanvasRef}
+            className="gv-fiducial-bar"
+            style={{ display: fiducialVisible ? 'block' : 'none' }}
+            aria-hidden="true"
+          />
+        )}
         <div
           id="mcdk-viewport-anchor"
           ref={anchorRef}
           className="gv-stage"
           role="region"
           aria-label="MCDK_VIEWPORT_ANCHOR"
-          onPointerMove={
-            !isLiveStreamSurface
-              ? handleStagePointerCalibrate
-              : undefined
-          }
         >
           {isLiveStreamSurface ? (
             inWorld && streamEndpoint && !isLegacyStreamFallback ? (
               <div
                 ref={canvasRef}
-                className="gv-nlk-canvas is-live-stream"
+                className={`gv-nlk-canvas is-live-stream${isTranslatorDevice ? ' is-translator-fill' : ''}`}
                 style={fittedCanvasBoxStyle}
                 onPointerDown={handlePointerDown}
                 onPointerMove={handlePointerMove}
@@ -2114,7 +2482,9 @@ export default function GameViewportApp() {
                 </div>
               </div>
             )
-          ) : visibleSessions.length === 0 ? (
+          ) : isNativeDockedCrossTab && !isNativeCrossInWorld ? (
+            renderCrossPlatformLoadingCard(false)
+          ) : visibleSessions.length === 0 && !pendingPcLaunch ? (
             <div className="gv-placeholder-card">
               <span className="codicon codicon-vm" />
               <div className="gv-placeholder-title">

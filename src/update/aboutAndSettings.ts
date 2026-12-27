@@ -9,6 +9,7 @@ import {
     resetGlobalMcdevSettingsToDefault,
 } from '../config';
 import { BUNDLED_NETHERLINK_APK_NAME, NetherLinkManager, hasPairedNlkDevices } from '../netherlink';
+import { getNonce } from '../utils';
 import { openChangelogPanel } from './changelogPanel';
 import { openVisualSettingsPanel } from './settingsPanel';
 import {
@@ -387,6 +388,7 @@ export function openAboutAndLicensesPanel(
     const version = getCurrentExtensionVersion();
 
     panel.webview.html = buildSimpleAboutAndLicenseHtml({
+        cspSource: panel.webview.cspSource,
         iconUri: iconUri.toString(),
         version,
         licenseText,
@@ -475,16 +477,19 @@ const PLAIN_THIRD_PARTY_TEXT = [
 ].join('\n');
 
 function buildSimpleAboutAndLicenseHtml(params: {
+    readonly cspSource: string;
     readonly iconUri: string;
     readonly version: string;
     readonly licenseText: string;
     readonly scrollToLicenses: boolean;
 }): string {
-    const { iconUri, version, licenseText, scrollToLicenses } = params;
+    const { cspSource, iconUri, version, licenseText, scrollToLicenses } = params;
+    const nonce = getNonce();
     return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}'; style-src ${cspSource} 'unsafe-inline'; img-src ${cspSource} data:; font-src ${cspSource};" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>关于 MCDevBench</title>
 <style>
@@ -627,7 +632,7 @@ function buildSimpleAboutAndLicenseHtml(params: {
     }</div>
   </div>
 
-  <script>
+  <script nonce="${nonce}">
     const vscode = acquireVsCodeApi();
     document.getElementById('btnCheckUpdate').addEventListener('click', () => {
       vscode.postMessage({ action: 'checkUpdate' });

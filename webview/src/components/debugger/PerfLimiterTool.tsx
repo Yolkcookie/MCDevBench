@@ -54,6 +54,23 @@ export const PerfLimiterTool: React.FC<Props> = ({ isActive = true, t }) => {
   const gpuDebounceRef = useRef<number | null>(null);
   const memDebounceRef = useRef<number | null>(null);
 
+  const clearAllDebounceTimers = () => {
+    if (cpuDebounceRef.current !== null) {
+      window.clearTimeout(cpuDebounceRef.current);
+      cpuDebounceRef.current = null;
+    }
+    if (gpuDebounceRef.current !== null) {
+      window.clearTimeout(gpuDebounceRef.current);
+      gpuDebounceRef.current = null;
+    }
+    if (memDebounceRef.current !== null) {
+      window.clearTimeout(memDebounceRef.current);
+      memDebounceRef.current = null;
+    }
+  };
+
+  useEffect(() => () => clearAllDebounceTimers(), []);
+
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
       const msg = event.data;
@@ -101,6 +118,10 @@ export const PerfLimiterTool: React.FC<Props> = ({ isActive = true, t }) => {
     [snapshot.processes, selectedPid],
   );
 
+  useEffect(() => {
+    clearAllDebounceTimers();
+  }, [activeProc?.pid]);
+
   // 切换选中进程或后端应用预设后同步滑块数值
   useEffect(() => {
     if (!activeProc) {
@@ -142,6 +163,7 @@ export const PerfLimiterTool: React.FC<Props> = ({ isActive = true, t }) => {
     if (!activeProc) {
       return;
     }
+    clearAllDebounceTimers();
     vscode.postMessage({
       type: 'perfLimiterApplyPreset',
       pid: activeProc.pid,
@@ -335,6 +357,10 @@ export const PerfLimiterTool: React.FC<Props> = ({ isActive = true, t }) => {
                       type="checkbox"
                       checked={activeProc.cpuLimited}
                       onChange={(e) => {
+                        if (cpuDebounceRef.current !== null) {
+                          window.clearTimeout(cpuDebounceRef.current);
+                          cpuDebounceRef.current = null;
+                        }
                         const enabled = e.target.checked;
                         sendSetLimit({
                           pid: activeProc.pid,
@@ -380,6 +406,10 @@ export const PerfLimiterTool: React.FC<Props> = ({ isActive = true, t }) => {
                       disabled={!gpuSupportedOnTarget}
                       checked={activeProc.gpuLimited && gpuSupportedOnTarget}
                       onChange={(e) => {
+                        if (gpuDebounceRef.current !== null) {
+                          window.clearTimeout(gpuDebounceRef.current);
+                          gpuDebounceRef.current = null;
+                        }
                         const enabled = e.target.checked;
                         sendSetLimit({
                           pid: activeProc.pid,
@@ -432,6 +462,10 @@ export const PerfLimiterTool: React.FC<Props> = ({ isActive = true, t }) => {
                       type="checkbox"
                       checked={activeProc.memLimited}
                       onChange={(e) => {
+                        if (memDebounceRef.current !== null) {
+                          window.clearTimeout(memDebounceRef.current);
+                          memDebounceRef.current = null;
+                        }
                         const enabled = e.target.checked;
                         sendSetLimit({
                           pid: activeProc.pid,

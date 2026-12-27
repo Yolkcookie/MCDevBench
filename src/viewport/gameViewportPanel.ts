@@ -1,12 +1,16 @@
 import * as vscode from 'vscode';
 import { MCDEV_ROOT_SETTING_KEY, McdevConfigStore, getGlobalSettings } from '../config';
+import { HostBridgeManager } from '../hostBridge';
 import {
     NativeViewportDockMode,
+    NativeViewportTargetKind,
     isNativeViewportDockSupported,
     isRemoteExtensionHost,
-    queryNativeViewportCalibration,
+    locateNativeViewportFiducial,
+    queryNativeViewportHostState,
     removeNativeViewportGame,
     setNativeViewportGameMode,
+    setNativeViewportTargetMode,
     shutdownNativeViewportDock,
     updateNativeViewportLayout,
 } from '../native/viewportDock';
@@ -18,21 +22,9 @@ import {
     httpUriToWebSocketBaseUrl,
 } from '../utils/remoteUri';
 import { StandaloneMobilePopoutManager } from './standalonePopoutManager';
+import { ViewportGeometryTracker, ViewportPhysicalMetrics } from './viewportGeometry';
 
-interface WebviewViewportMetrics {
-    anchorLeft: number;
-    anchorTop: number;
-    anchorWidth: number;
-    anchorHeight: number;
-    webviewWidth: number;
-    webviewHeight: number;
-    dpr: number;
-}
-
-interface CalibratedWebviewOffset {
-    left: number;
-    top: number;
-}
+type WebviewViewportMetrics = ViewportPhysicalMetrics;
 
 interface PendingKeyControlPayload {
     deviceId?: string;
@@ -87,11 +79,29 @@ export class GameViewportPanel implements vscode.Disposable {
     private readonly captureInFlightDevices = new Set<string>();
     private readonly keyControlInFlightDevices = new Set<string>();
     private readonly pendingKeyControlByDevice = new Map<string, PendingKeyControlPayload>();
+    private readonly activeNativeCrossPlatformPids = new Map<
+        string,
+        { pid: number; kind: NativeViewportTargetKind }
+    >();
+    private lastNativeCrossDockSyncKey = '';
     private readonly zeroWidthMarker = createZeroWidthMarker();
     private readonly popoutManager: StandaloneMobilePopoutManager;
+    private static readonly MAX_FIDUCIAL_COLOR_RETRIES = 5;
+    private readonly geometryTracker = new ViewportGeometryTracker();
+    private readonly metricsWaiters = new Set<() => void>();
+    private readonly fiducialDoneWaiters = new Set<() => void>();
     private activeSessionId?: string;
     private lastMetrics?: WebviewViewportMetrics;
-    private calibratedWebviewOffset?: CalibratedWebviewOffset;
+    private pendingPcLaunchCount = 0;
+    private resizeDragActive = false;
+    private dragReleasePollTimer?: NodeJS.Timeout;
+    private dragSettlePushTimer?: NodeJS.Timeout;
+    private fiducialRetryTimer?: NodeJS.Timeout;
+    private fiducialRetryCount = 0;
+    private fiducialEpoch = 0;
+    private activeLocateEpoch = 0;
+    private opticalScanInFlight = false;
+    private pendingOpticalRelocate = false;
     private disposeIntent: 'closeGames' | 'popOut' | 'silentClose' = 'closeGames';
     private syncDockInFlight?: Promise<void>;
     private syncDockQueued = false;
@@ -99,9 +109,15 @@ export class GameViewportPanel implements vscode.Disposable {
     private syncingTranslatorVisibility = false;
     private disposePromise?: Promise<void>;
     private disposed = false;
+    private hostBridgeManager?: HostBridgeManager;
+    private readonly activeVscodeDebugSessions = new Set<vscode.DebugSession>();
 
     public readonly onDidChangeTabMode = this.tabModeEmitter.event;
     public readonly onDidSelectSession = this.activeSessionEmitter.event;
+
+    public setHostBridgeManager(manager: HostBridgeManager): void {
+        this.hostBridgeManager = manager;
+    }
 
     constructor(
         private readonly extensionUri: vscode.Uri,
@@ -126,10 +142,20 @@ export class GameViewportPanel implements vscode.Disposable {
             this.popoutManager.attachStreamServer(this.netherLinkManager.getStreamServer());
         }
 
+        if (vscode.debug.activeDebugSession) {
+            this.activeVscodeDebugSessions.add(vscode.debug.activeDebugSession);
+        }
+
         this.disposables.push(
             this.tabModeEmitter,
             this.activeSessionEmitter,
             this.popoutManager,
+            vscode.debug.onDidStartDebugSession(ds => {
+                this.activeVscodeDebugSessions.add(ds);
+            }),
+            vscode.debug.onDidTerminateDebugSession(ds => {
+                this.activeVscodeDebugSessions.delete(ds);
+            }),
             this.processManager.onDidCreateSession(session => {
                 this.stoppingSessionIds.delete(session.id);
                 if (session.docked) {
@@ -157,6 +183,20 @@ export class GameViewportPanel implements vscode.Disposable {
                 this.popoutManager.closeWindow(session.id);
                 if (session.mcdkPid > 0) {
                     void removeNativeViewportGame(this.extensionUri.fsPath, session.mcdkPid);
+                }
+                const trackedCross = this.activeNativeCrossPlatformPids.get(session.id);
+                if (trackedCross) {
+                    this.activeNativeCrossPlatformPids.delete(session.id);
+                    void removeNativeViewportGame(this.extensionUri.fsPath, trackedCross.pid);
+                    if (trackedCross.kind === NativeViewportTargetKind.AndroidEmulator) {
+                        void this.netherLinkManager
+                            ?.getBuiltinEmulator()
+                            ?.ensureGameLandscapeWindow(false);
+                    }
+                } else if (devId && this.netherLinkManager?.isManagedBuiltinEmulatorDevice(devId)) {
+                    void this.netherLinkManager
+                        .getBuiltinEmulator()
+                        ?.ensureGameLandscapeWindow(false);
                 }
                 const hasRemainingDocked = this.hasAnyDockedRunningSession();
                 if (!hasRemainingDocked && this.panel) {
@@ -296,6 +336,14 @@ export class GameViewportPanel implements vscode.Disposable {
                         void this.panel.webview.postMessage(payload);
                     }
                     this.popoutManager.broadcastToAllWindows(payload);
+
+                    if (isNativeViewportDockSupported) {
+                        const nextSyncKey = this.computeNativeCrossDockStateKey(snapshot);
+                        if (nextSyncKey !== this.lastNativeCrossDockSyncKey) {
+                            this.lastNativeCrossDockSyncKey = nextSyncKey;
+                            void this.syncAllGameDockModes();
+                        }
+                    }
                 }),
                 this.netherLinkManager.onDidRequestManualCapture(deviceId => {
                     const runningNlkSessions = this.processManager
@@ -311,6 +359,11 @@ export class GameViewportPanel implements vscode.Disposable {
                         this.postSessionsState();
                     }
                     const targetDevId = deviceId ?? extractNetherLinkDeviceId(this.activeSessionId);
+                    if (targetDevId && this.resolveNativeCrossPlatformKind(targetDevId)) {
+                        void this.syncAllGameDockModes();
+                        this.postSessionsState();
+                        return;
+                    }
                     const keyframeMsg = {
                         type: 'netherlinkForceKeyframe',
                         deviceId: targetDevId,
@@ -345,6 +398,113 @@ export class GameViewportPanel implements vscode.Disposable {
 
     public get isTabModeActive(): boolean {
         return Boolean(this.panel);
+    }
+
+    /**
+     * 在拉起本地 PC 游戏进程前预先打开「Minecraft 游戏」标签页，等待 Webview 返回真实标签页宽高
+     * 并完成 32-bit 光学标尺屏幕坐标锁定，确保游戏窗口创建出来的第一帧即按精确尺寸一步嵌入到位。
+     */
+    public async prepareForEmbeddedPcLaunch(timeoutMs = 1800): Promise<() => void> {
+        if (this.disposed || !isNativeViewportDockSupported) {
+            return () => undefined;
+        }
+        this.pendingPcLaunchCount += 1;
+        let released = false;
+        const release = (): void => {
+            if (released) {
+                return;
+            }
+            released = true;
+            this.pendingPcLaunchCount = Math.max(0, this.pendingPcLaunchCount - 1);
+            if (!this.disposed) {
+                this.postSessionsState();
+            }
+        };
+
+        const hadValidMetrics = Boolean(
+            this.panel &&
+                this.panel.visible &&
+                this.lastMetrics &&
+                this.lastMetrics.anchorWidth >= 64 &&
+                this.lastMetrics.anchorHeight >= 64
+        );
+        this.show(false);
+        this.postSessionsState();
+
+        if (!hadValidMetrics) {
+            await this.waitForNextValidMetrics(timeoutMs, 'none');
+        }
+
+        if (!this.disposed && this.panel) {
+            // 统一由宿主以递增 epoch 唤醒一次随机色标尺定位，并在定位成功隐藏标尺后再继续启动游戏进程
+            await this.waitForFiducialSettle(480);
+            await this.pushLayoutToNative(undefined, false, true);
+        }
+        return release;
+    }
+
+    private waitForFiducialSettle(timeoutMs: number): Promise<void> {
+        if (!this.panel || this.disposed || !isNativeViewportDockSupported) {
+            return Promise.resolve();
+        }
+        return new Promise<void>(resolve => {
+            let done = false;
+            const finish = () => {
+                if (done) {
+                    return;
+                }
+                done = true;
+                clearTimeout(timer);
+                this.fiducialDoneWaiters.delete(finish);
+                resolve();
+            };
+            const timer = setTimeout(finish, Math.max(60, timeoutMs));
+            timer.unref?.();
+            this.fiducialDoneWaiters.add(finish);
+            this.triggerOpticalRelocateFromHost();
+        });
+    }
+
+    private notifyFiducialDoneWaiters(): void {
+        if (this.fiducialDoneWaiters.size === 0) {
+            return;
+        }
+        for (const waiter of [...this.fiducialDoneWaiters]) {
+            waiter();
+        }
+        this.fiducialDoneWaiters.clear();
+    }
+
+    private waitForNextValidMetrics(
+        timeoutMs: number,
+        requestMode: 'none' | 'metrics'
+    ): Promise<void> {
+        if (
+            requestMode === 'none' &&
+            this.lastMetrics &&
+            this.lastMetrics.anchorWidth >= 64 &&
+            this.lastMetrics.anchorHeight >= 64
+        ) {
+            return Promise.resolve();
+        }
+        return new Promise<void>(resolve => {
+            let done = false;
+            const finish = () => {
+                if (done) {
+                    return;
+                }
+                done = true;
+                clearTimeout(timer);
+                this.metricsWaiters.delete(finish);
+                resolve();
+            };
+            const timer = setTimeout(finish, Math.max(40, timeoutMs));
+            timer.unref?.();
+            this.metricsWaiters.add(finish);
+            if (this.panel && requestMode === 'metrics') {
+                void this.panel.webview.postMessage({ type: 'requestMetrics' });
+            }
+        });
     }
 
     private hasAnyDockedRunningSession(): boolean {
@@ -467,6 +627,15 @@ export class GameViewportPanel implements vscode.Disposable {
             dark: vscode.Uri.joinPath(this.extensionUri, 'images', 'mcdb-tab-dark.svg'),
         };
         panel.webview.html = this.getHtml(panel.webview);
+        if (isRemoteExtensionHost() && !this.lastMappedStreamWsUrl && this.netherLinkManager) {
+            void this.resolveWebviewStreamEndpoint()
+                .then(endpoint => {
+                    if (endpoint && this.panel === panel && !this.disposed) {
+                        panel.webview.html = this.getHtml(panel.webview);
+                    }
+                })
+                .catch(() => undefined);
+        }
         this.netherLinkManager?.setPollingActive('game-viewport', panel.visible);
 
         this.panelDisposables.push(
@@ -475,7 +644,11 @@ export class GameViewportPanel implements vscode.Disposable {
             }),
             panel.onDidChangeViewState(evt => {
                 this.netherLinkManager?.setPollingActive('game-viewport', evt.webviewPanel.visible);
-                void this.pushLayoutToNative();
+                if (evt.webviewPanel.visible && this.needsNativeWindowDocking()) {
+                    this.triggerOpticalRelocateFromHost();
+                } else {
+                    void this.pushLayoutToNative();
+                }
                 void this.syncAllGameDockModes();
                 this.postSessionsState();
             }),
@@ -532,7 +705,11 @@ export class GameViewportPanel implements vscode.Disposable {
         this.show(false);
         await this.syncAllGameDockModes();
         this.postSessionsState();
-        if (deviceId && !this.isDeviceStreaming(deviceId)) {
+        if (
+            deviceId &&
+            !this.resolveNativeCrossPlatformKind(deviceId) &&
+            !this.isDeviceStreaming(deviceId)
+        ) {
             void this.captureAndPostNetherLinkFrame(deviceId);
         }
     }
@@ -589,6 +766,15 @@ export class GameViewportPanel implements vscode.Disposable {
                 this.netherLinkManager.isManagedBuiltinEmulatorDevice(deviceId) &&
                 !isRemoteExtensionHost()
             ) {
+                const trackedCross = this.activeNativeCrossPlatformPids.get(target.id);
+                if (trackedCross && isNativeViewportDockSupported) {
+                    await setNativeViewportTargetMode(
+                        this.extensionUri.fsPath,
+                        trackedCross.pid,
+                        NativeViewportDockMode.Standalone,
+                        NativeViewportTargetKind.AndroidEmulator
+                    );
+                }
                 const emu = this.netherLinkManager.getBuiltinEmulator();
                 if (emu) {
                     this.syncingEmulatorVisibility = true;
@@ -608,6 +794,15 @@ export class GameViewportPanel implements vscode.Disposable {
                 this.netherLinkManager.isManagedApkTranslatorDevice(deviceId) &&
                 !isRemoteExtensionHost()
             ) {
+                const trackedCross = this.activeNativeCrossPlatformPids.get(target.id);
+                if (trackedCross && isNativeViewportDockSupported) {
+                    await setNativeViewportTargetMode(
+                        this.extensionUri.fsPath,
+                        trackedCross.pid,
+                        NativeViewportDockMode.Standalone,
+                        NativeViewportTargetKind.ApkTranslator
+                    );
+                }
                 const trans = this.netherLinkManager.getApkTranslator();
                 if (trans) {
                     this.syncingTranslatorVisibility = true;
@@ -664,8 +859,8 @@ export class GameViewportPanel implements vscode.Disposable {
         }
         this.popoutManager.closeWindow(sessionId);
         this.processManager.stopSession(sessionId);
-        if (target?.isDebug && vscode.debug.activeDebugSession) {
-            void vscode.debug.stopDebugging();
+        if (target?.isDebug) {
+            this.stopMatchedVscodeDebugSession(target);
         }
 
         // 保底超时释放：若外部或跨端停止请求失败导致会话未退出，避免会话被永久标记为 stopping
@@ -711,7 +906,11 @@ export class GameViewportPanel implements vscode.Disposable {
             void this.syncAllGameDockModes();
             this.postSessionsState();
             const nlkDevId = extractNetherLinkDeviceId(sessionId);
-            if (nlkDevId && !this.isDeviceStreaming(nlkDevId)) {
+            if (
+                nlkDevId &&
+                !this.resolveNativeCrossPlatformKind(nlkDevId) &&
+                !this.isDeviceStreaming(nlkDevId)
+            ) {
                 void this.captureAndPostNetherLinkFrame(nlkDevId);
             }
         }
@@ -722,6 +921,13 @@ export class GameViewportPanel implements vscode.Disposable {
             return this.disposePromise;
         }
         this.disposed = true;
+        this.stopDragReleaseWatcher();
+        this.clearFiducialRetryTimers();
+        this.notifyFiducialDoneWaiters();
+        for (const waiter of [...this.metricsWaiters]) {
+            waiter();
+        }
+        this.metricsWaiters.clear();
         this.disposePromise = (async () => {
             this.popoutManager.closeAllWindows();
             this.netherLinkManager?.setPollingActive('game-viewport', false);
@@ -758,13 +964,23 @@ export class GameViewportPanel implements vscode.Disposable {
         for (const d of this.panelDisposables.splice(0)) {
             d.dispose();
         }
+        this.stopDragReleaseWatcher();
+        this.clearFiducialRetryTimers();
+        this.notifyFiducialDoneWaiters();
+        for (const waiter of [...this.metricsWaiters]) {
+            waiter();
+        }
+        this.metricsWaiters.clear();
+        this.pendingOpticalRelocate = false;
+        this.opticalScanInFlight = false;
+        this.activeLocateEpoch = 0;
         this.panel = undefined;
         this.lastMetrics = undefined;
-        this.calibratedWebviewOffset = undefined;
+        this.geometryTracker.reset();
 
         // 用户直接点击内嵌标签页右上角关闭按钮时，仅结束当时仍处于内嵌态 (docked === true) 的游戏会话，绝不误杀早已弹出的独立窗口
         if (intent === 'closeGames') {
-            let hasDebugSession = false;
+            const debugTargetsToStop: ManagedSessionSnapshot[] = [];
             for (const session of this.processManager.getSessions()) {
                 if (
                     session.state === 'running' &&
@@ -777,13 +993,13 @@ export class GameViewportPanel implements vscode.Disposable {
                         this.pendingKeyControlByDevice.delete(devId);
                     }
                     if (session.isDebug) {
-                        hasDebugSession = true;
+                        debugTargetsToStop.push(session);
                     }
                     this.processManager.stopSession(session.id);
                 }
             }
-            if (hasDebugSession && vscode.debug.activeDebugSession) {
-                void vscode.debug.stopDebugging();
+            for (const dbgTarget of debugTargetsToStop) {
+                this.stopMatchedVscodeDebugSession(dbgTarget);
             }
         }
         void updateNativeViewportLayout(this.extensionUri.fsPath, {
@@ -800,6 +1016,27 @@ export class GameViewportPanel implements vscode.Disposable {
         });
         if (!this.disposed) {
             this.tabModeEmitter.fire(false);
+        }
+    }
+
+    private stopMatchedVscodeDebugSession(target: ManagedSessionSnapshot): void {
+        if (typeof target.debugPort === 'number' && target.debugPort > 0) {
+            for (const ds of this.activeVscodeDebugSessions) {
+                if (ds.configuration?.connect?.port === target.debugPort) {
+                    void vscode.debug.stopDebugging(ds);
+                    return;
+                }
+            }
+            if (vscode.debug.activeDebugSession?.configuration?.connect?.port === target.debugPort) {
+                void vscode.debug.stopDebugging(vscode.debug.activeDebugSession);
+            }
+            return;
+        }
+        if (this.activeVscodeDebugSessions.size === 1) {
+            const [onlySession] = this.activeVscodeDebugSessions;
+            if (onlySession) {
+                void vscode.debug.stopDebugging(onlySession);
+            }
         }
     }
 
@@ -966,6 +1203,30 @@ export class GameViewportPanel implements vscode.Disposable {
                 }
                 break;
             }
+            case 'pcHotReloadShortcut': {
+                if (!this.hostBridgeManager || typeof msg.kind !== 'string') {
+                    return;
+                }
+                if (
+                    msg.kind !== 'scripts' &&
+                    msg.kind !== 'world' &&
+                    msg.kind !== 'addons' &&
+                    msg.kind !== 'shaders'
+                ) {
+                    return;
+                }
+                const sid = typeof msg.sessionId === 'string' ? msg.sessionId : this.activeSessionId;
+                const matched = sid
+                    ? this.processManager.getSessions().find(s => s.id === sid && s.state === 'running')
+                    : undefined;
+                const targetPid = matched && matched.mcdkPid > 0 ? matched.mcdkPid : undefined;
+                try {
+                    await this.hostBridgeManager.triggerHotReload(msg.kind, targetPid);
+                } catch {
+                    // ignore transient bridge error when game IPC is still initializing
+                }
+                break;
+            }
             case 'netherlinkHotReloadShortcut': {
                 if (!this.netherLinkManager || typeof msg.kind !== 'string') {
                     return;
@@ -989,37 +1250,6 @@ export class GameViewportPanel implements vscode.Disposable {
                 }
                 break;
             }
-            case 'pointerCalibrate': {
-                if (
-                    sourceSessionId ||
-                    typeof msg.clientX !== 'number' ||
-                    typeof msg.clientY !== 'number'
-                ) {
-                    return;
-                }
-                const dpr =
-                    typeof msg.dpr === 'number' && msg.dpr > 0.25
-                        ? msg.dpr
-                        : this.lastMetrics?.dpr ?? 1;
-                const coords = await queryNativeViewportCalibration(
-                    this.extensionUri.fsPath,
-                    this.zeroWidthMarker
-                );
-                if (!coords) {
-                    return;
-                }
-                const left = coords.cursorX - coords.hostLeft - Math.round(msg.clientX * dpr);
-                const top = coords.cursorY - coords.hostTop - Math.round(msg.clientY * dpr);
-                if (left < -128 || left > 16384 || top < -32 || top > 8192) {
-                    return;
-                }
-                const prev = this.calibratedWebviewOffset;
-                if (!prev || Math.abs(prev.left - left) >= 1 || Math.abs(prev.top - top) >= 1) {
-                    this.calibratedWebviewOffset = { left, top };
-                    await this.pushLayoutToNative();
-                }
-                break;
-            }
             case 'metrics': {
                 if (sourceSessionId) {
                     return;
@@ -1028,8 +1258,39 @@ export class GameViewportPanel implements vscode.Disposable {
                 if (!m) {
                     return;
                 }
+                const prevM = this.lastMetrics;
+                const sizeChanged = Boolean(
+                    prevM &&
+                        (prevM.anchorWidth !== m.anchorWidth ||
+                            prevM.anchorHeight !== m.anchorHeight ||
+                            prevM.webviewWidth !== m.webviewWidth ||
+                            prevM.webviewHeight !== m.webviewHeight)
+                );
                 this.lastMetrics = m;
-                await this.pushLayoutToNative();
+                if (m.anchorWidth >= 64 && m.anchorHeight >= 64 && this.metricsWaiters.size > 0) {
+                    for (const waiter of [...this.metricsWaiters]) {
+                        waiter();
+                    }
+                    this.metricsWaiters.clear();
+                }
+
+                const hostState = isNativeViewportDockSupported
+                    ? await queryNativeViewportHostState(this.extensionUri.fsPath, this.zeroWidthMarker)
+                    : undefined;
+
+                // 按住鼠标拖拽分割线或窗口外框期间，冻结窗口修改不调用 pushLayoutToNative，待鼠标松开后一步到位定位缩放
+                if ((sizeChanged && hostState?.leftButtonDown) || (this.resizeDragActive && hostState?.leftButtonDown)) {
+                    this.beginDragReleaseWatcher();
+                    return;
+                }
+
+                if (sizeChanged) {
+                    this.pendingOpticalRelocate = true;
+                    this.fiducialRetryCount = 0;
+                }
+                const needOpticalLocate =
+                    this.pendingOpticalRelocate || !prevM || !this.geometryTracker.isCalibrated;
+                await this.pushLayoutToNative(hostState, needOpticalLocate);
                 break;
             }
             case 'selectSession': {
@@ -1277,6 +1538,10 @@ export class GameViewportPanel implements vscode.Disposable {
             return undefined;
         }
         const dpr = typeof msg.dpr === 'number' && msg.dpr > 0.25 ? msg.dpr : 1;
+        const fiducialCellPhysW =
+            typeof msg.fiducialCellPhysW === 'number' && Number.isFinite(msg.fiducialCellPhysW) && msg.fiducialCellPhysW >= 2
+                ? Math.round(msg.fiducialCellPhysW)
+                : undefined;
         return {
             anchorLeft: Math.round(msg.anchorLeft * dpr),
             anchorTop: Math.round(msg.anchorTop * dpr),
@@ -1285,10 +1550,258 @@ export class GameViewportPanel implements vscode.Disposable {
             webviewWidth: Math.round(webviewWidthSafe(msg.webviewWidth) * dpr),
             webviewHeight: Math.round(webviewWidthSafe(msg.webviewHeight) * dpr),
             dpr,
+            fiducialVisible: msg.fiducialVisible === true,
+            fiducialEpoch:
+                typeof msg.fiducialEpoch === 'number' && Number.isFinite(msg.fiducialEpoch)
+                    ? Math.round(msg.fiducialEpoch)
+                    : undefined,
+            fiducialLeft:
+                typeof msg.fiducialLeft === 'number' && Number.isFinite(msg.fiducialLeft)
+                    ? Math.round(msg.fiducialLeft * dpr)
+                    : undefined,
+            fiducialTop:
+                typeof msg.fiducialTop === 'number' && Number.isFinite(msg.fiducialTop)
+                    ? Math.round(msg.fiducialTop * dpr)
+                    : undefined,
+            fiducialCellPhysW,
+            fiducialRgb0:
+                typeof msg.fiducialRgb0 === 'number' && Number.isFinite(msg.fiducialRgb0)
+                    ? msg.fiducialRgb0 | 0
+                    : undefined,
+            fiducialRgb1:
+                typeof msg.fiducialRgb1 === 'number' && Number.isFinite(msg.fiducialRgb1)
+                    ? msg.fiducialRgb1 | 0
+                    : undefined,
         };
     }
 
-    private async pushLayoutToNative(): Promise<void> {
+    private resolveNativeCrossPlatformKind(
+        deviceId?: string
+    ): NativeViewportTargetKind.ApkTranslator | NativeViewportTargetKind.AndroidEmulator | null {
+        if (!isNativeViewportDockSupported || !deviceId || !this.netherLinkManager) {
+            return null;
+        }
+        if (this.netherLinkManager.isManagedApkTranslatorDevice(deviceId)) {
+            return NativeViewportTargetKind.ApkTranslator;
+        }
+        if (this.netherLinkManager.isManagedBuiltinEmulatorDevice(deviceId)) {
+            return NativeViewportTargetKind.AndroidEmulator;
+        }
+        return null;
+    }
+
+    private isNativeCrossDeviceInWorld(deviceId: string): boolean {
+        if (
+            !this.netherLinkManager ||
+            deviceId === '__booting_translator__' ||
+            deviceId === '__booting_emulator__'
+        ) {
+            return false;
+        }
+        const snap = this.netherLinkManager.getSnapshot();
+        const dev = snap.devices.find(d => d.id === deviceId);
+        if (dev?.online && dev.game?.phase === 'in_world') {
+            return true;
+        }
+        if (
+            this.netherLinkManager.isManagedApkTranslatorDevice(deviceId) &&
+            snap.apkTranslator?.online &&
+            snap.apkTranslator.gamePhase === 'in_world'
+        ) {
+            return true;
+        }
+        return false;
+    }
+
+    private computeNativeCrossDockStateKey(
+        snapshot = this.netherLinkManager?.getSnapshot()
+    ): string {
+        if (!snapshot) {
+            return '';
+        }
+        const parts: string[] = [];
+        for (const s of this.processManager.getSessions()) {
+            if (s.state !== 'running') {
+                continue;
+            }
+            const devId = extractNetherLinkDeviceId(s.id);
+            const kind = this.resolveNativeCrossPlatformKind(devId);
+            if (!devId || !kind) {
+                continue;
+            }
+            const dev = snapshot.devices.find(d => d.id === devId);
+            const phase = dev?.game?.phase ?? '';
+            const extraPid =
+                kind === NativeViewportTargetKind.ApkTranslator
+                    ? snapshot.apkTranslator?.pid ?? 0
+                    : snapshot.builtinEmulator?.qemuPid ?? 0;
+            parts.push(`${s.id}:${s.docked ? 1 : 0}:${dev?.online ? 1 : 0}:${phase}:${extraPid}`);
+        }
+        return parts.join('|');
+    }
+
+    private needsNativeWindowDocking(prewarmForIncomingPc = false): boolean {
+        if (!isNativeViewportDockSupported) {
+            return false;
+        }
+        if (prewarmForIncomingPc || this.pendingPcLaunchCount > 0) {
+            return true;
+        }
+        return this.processManager.getSessions().some(s => {
+            if (s.state !== 'running' || !s.docked) {
+                return false;
+            }
+            if (s.mcdkPid > 0) {
+                return true;
+            }
+            const devId = extractNetherLinkDeviceId(s.id);
+            return Boolean(devId && this.resolveNativeCrossPlatformKind(devId));
+        });
+    }
+
+    private clearFiducialRetryTimers(): void {
+        if (this.fiducialRetryTimer) {
+            clearTimeout(this.fiducialRetryTimer);
+            this.fiducialRetryTimer = undefined;
+        }
+    }
+
+    private hideFiducialInWebview(): void {
+        this.clearFiducialRetryTimers();
+        this.activeLocateEpoch = 0;
+        const hideEpoch = ++this.fiducialEpoch;
+        if (this.lastMetrics && this.lastMetrics.fiducialVisible) {
+            this.lastMetrics = {
+                ...this.lastMetrics,
+                fiducialVisible: false,
+                fiducialEpoch: hideEpoch,
+            };
+        }
+        if (this.panel && !this.disposed) {
+            void this.panel.webview.postMessage({
+                type: 'fiducialHide',
+                epoch: hideEpoch,
+            });
+        }
+        this.notifyFiducialDoneWaiters();
+    }
+
+    private triggerOpticalRelocateFromHost(resetRetries = true): void {
+        this.clearFiducialRetryTimers();
+        this.pendingOpticalRelocate = true;
+        if (resetRetries) {
+            this.fiducialRetryCount = 0;
+        }
+        const nextEpoch = ++this.fiducialEpoch;
+        this.activeLocateEpoch = nextEpoch;
+        if (this.panel && !this.disposed) {
+            void this.panel.webview.postMessage({
+                type: 'fiducialReseedAndShow',
+                epoch: nextEpoch,
+            });
+        }
+    }
+
+    private scheduleNextRandomColorRetry(): void {
+        this.clearFiducialRetryTimers();
+        if (this.fiducialRetryCount >= GameViewportPanel.MAX_FIDUCIAL_COLOR_RETRIES) {
+            // 连续多组随机互补色均未命中（如窗口正被外部软件全屏遮挡），立即隐藏标尺以免残留任何点点
+            this.pendingOpticalRelocate = false;
+            this.fiducialRetryCount = 0;
+            this.hideFiducialInWebview();
+            return;
+        }
+        this.fiducialRetryCount += 1;
+        const delayMs = 40 * this.fiducialRetryCount;
+        this.fiducialRetryTimer = setTimeout(() => {
+            this.fiducialRetryTimer = undefined;
+            if (this.disposed || !this.panel || !this.panel.visible || this.resizeDragActive) {
+                return;
+            }
+            // 检测失败时自动通知前端推进 epoch 并更换一组全新随机互补色重绘
+            this.triggerOpticalRelocateFromHost(false);
+        }, delayMs);
+        this.fiducialRetryTimer.unref?.();
+    }
+
+    private beginDragReleaseWatcher(): void {
+        this.clearFiducialRetryTimers();
+        if (this.dragSettlePushTimer) {
+            clearTimeout(this.dragSettlePushTimer);
+            this.dragSettlePushTimer = undefined;
+        }
+        if (!this.resizeDragActive) {
+            this.resizeDragActive = true;
+            this.hideFiducialInWebview();
+            if (this.panel) {
+                void this.panel.webview.postMessage({
+                    type: 'hostResizeDragState',
+                    dragging: true,
+                });
+            }
+        }
+        if (this.dragReleasePollTimer) {
+            return;
+        }
+        this.dragReleasePollTimer = setInterval(() => {
+            if (!this.panel || this.disposed) {
+                this.stopDragReleaseWatcher();
+                return;
+            }
+            void queryNativeViewportHostState(this.extensionUri.fsPath, this.zeroWidthMarker)
+                .then(hostState => {
+                    if (!hostState || !hostState.leftButtonDown) {
+                        if (this.dragReleasePollTimer) {
+                            clearInterval(this.dragReleasePollTimer);
+                            this.dragReleasePollTimer = undefined;
+                        }
+                        this.resizeDragActive = false;
+                        if (this.panel && !this.disposed) {
+                            void this.panel.webview.postMessage({
+                                type: 'hostResizeDragState',
+                                dragging: false,
+                            });
+                            if (this.dragSettlePushTimer) {
+                                clearTimeout(this.dragSettlePushTimer);
+                            }
+                            // 鼠标松开后等待尾帧布局落稳，若存在本地 PC 停靠窗口则亮出随机色标尺测准新位置并立即隐藏
+                            this.dragSettlePushTimer = setTimeout(() => {
+                                this.dragSettlePushTimer = undefined;
+                                if (!this.panel || this.disposed || this.resizeDragActive) {
+                                    return;
+                                }
+                                if (this.needsNativeWindowDocking()) {
+                                    this.triggerOpticalRelocateFromHost();
+                                } else {
+                                    void this.panel.webview.postMessage({ type: 'requestMetrics' });
+                                }
+                            }, 36);
+                            this.dragSettlePushTimer.unref?.();
+                        }
+                    }
+                })
+                .catch(() => undefined);
+        }, 36);
+        this.dragReleasePollTimer.unref?.();
+    }
+
+    private stopDragReleaseWatcher(): void {
+        if (this.dragReleasePollTimer) {
+            clearInterval(this.dragReleasePollTimer);
+            this.dragReleasePollTimer = undefined;
+        }
+        if (this.dragSettlePushTimer) {
+            clearTimeout(this.dragSettlePushTimer);
+            this.dragSettlePushTimer = undefined;
+        }
+        this.resizeDragActive = false;
+    }
+
+    private async pushLayoutToNative(
+        prequeriedHost?: Awaited<ReturnType<typeof queryNativeViewportHostState>>,
+        scanOpticalFiducial = false,
+        prewarmForIncomingPc = false
+    ): Promise<void> {
         if (!this.panel || this.disposed) {
             return;
         }
@@ -1296,8 +1809,22 @@ export class GameViewportPanel implements vscode.Disposable {
         const activeTarget = this.processManager
             .getSessions()
             .find(s => s.id === this.activeSessionId && s.state === 'running' && s.docked);
-        const isLocalPcTabActive = Boolean(activeTarget && activeTarget.mcdkPid > 0);
-        const visible = this.panel.visible === true && isLocalPcTabActive && Boolean(m && m.anchorWidth >= 32 && m.anchorHeight >= 32);
+        const activeCrossDevId = activeTarget
+            ? extractNetherLinkDeviceId(activeTarget.id)
+            : undefined;
+        const activeCrossKind = this.resolveNativeCrossPlatformKind(activeCrossDevId);
+        const isActiveNativeCrossReady = Boolean(
+            activeCrossDevId && activeCrossKind && this.isNativeCrossDeviceInWorld(activeCrossDevId)
+        );
+        const isNativeDockedTabActive =
+            Boolean(activeTarget && activeTarget.mcdkPid > 0) ||
+            isActiveNativeCrossReady ||
+            (prewarmForIncomingPc && !activeTarget) ||
+            (this.pendingPcLaunchCount > 0 && !activeTarget);
+        const visible =
+            this.panel.visible === true &&
+            isNativeDockedTabActive &&
+            Boolean(m && m.anchorWidth >= 32 && m.anchorHeight >= 32);
         if (!m || m.anchorWidth < 32 || m.anchorHeight < 32) {
             await updateNativeViewportLayout(this.extensionUri.fsPath, {
                 hostTitleMarker: this.zeroWidthMarker,
@@ -1314,17 +1841,82 @@ export class GameViewportPanel implements vscode.Disposable {
             return;
         }
 
-        const calib = this.calibratedWebviewOffset;
+        const hostState =
+            prequeriedHost ??
+            (isNativeViewportDockSupported
+                ? await queryNativeViewportHostState(this.extensionUri.fsPath, this.zeroWidthMarker)
+                : undefined);
+
+        const requiresNativeDock = this.needsNativeWindowDocking(prewarmForIncomingPc);
+        const wantsOpticalLocate =
+            requiresNativeDock &&
+            (scanOpticalFiducial || this.pendingOpticalRelocate || !this.geometryTracker.isCalibrated) &&
+            this.panel.visible &&
+            Boolean(hostState && !hostState.leftButtonDown);
+
+        if (wantsOpticalLocate && hostState) {
+            const isFreshFiducialMetrics =
+                m.fiducialVisible === true &&
+                (this.activeLocateEpoch === 0 || m.fiducialEpoch === this.activeLocateEpoch) &&
+                typeof m.fiducialLeft === 'number' &&
+                typeof m.fiducialTop === 'number' &&
+                typeof m.fiducialCellPhysW === 'number' &&
+                m.fiducialCellPhysW >= 2 &&
+                typeof m.fiducialRgb0 === 'number' &&
+                typeof m.fiducialRgb1 === 'number';
+
+            if (isFreshFiducialMetrics && !this.opticalScanInFlight) {
+                const scanEpoch = m.fiducialEpoch ?? this.activeLocateEpoch;
+                this.opticalScanInFlight = true;
+                try {
+                    const fidOffset = await locateNativeViewportFiducial(this.extensionUri.fsPath, {
+                        hostTitleMarker: this.zeroWidthMarker,
+                        fiducialLeft: m.fiducialLeft!,
+                        fiducialTop: m.fiducialTop!,
+                        fiducialCellPhysW: m.fiducialCellPhysW!,
+                        fiducialRgb0: m.fiducialRgb0!,
+                        fiducialRgb1: m.fiducialRgb1!,
+                        webviewWidth: m.webviewWidth,
+                        webviewHeight: m.webviewHeight,
+                    });
+                    if (fidOffset) {
+                        this.pendingOpticalRelocate = false;
+                        this.fiducialRetryCount = 0;
+                        this.geometryTracker.applyOpticalFiducialOffset(fidOffset, m, hostState);
+                        // 定位完成：立即递增 epoch 并隐藏顶边随机色标尺，阻断一切在途旧消息重开标尺
+                        this.hideFiducialInWebview();
+                    } else if (this.pendingOpticalRelocate && scanEpoch === this.activeLocateEpoch) {
+                        // 检测失败：自动旋转色相更换随机互补色并重试
+                        this.scheduleNextRandomColorRetry();
+                    }
+                } finally {
+                    this.opticalScanInFlight = false;
+                }
+            } else if (
+                !this.opticalScanInFlight &&
+                !this.fiducialRetryTimer &&
+                this.activeLocateEpoch === 0
+            ) {
+                // 标尺当前处于隐藏态且尚未发起本轮请求，由宿主统一发起带唯一 epoch 的随机色显示请求
+                this.triggerOpticalRelocateFromHost(true);
+            }
+        } else if (m.fiducialVisible && !this.opticalScanInFlight) {
+            // 兜底必隐不变量：只要当前已无需光学定位（如启动期已完成校准），发现前端标尺仍可见立即强制隐藏！
+            this.hideFiducialInWebview();
+        }
+
+        const resolved = this.geometryTracker.updateOnMetrics(m, hostState);
+
         await updateNativeViewportLayout(this.extensionUri.fsPath, {
             hostTitleMarker: this.zeroWidthMarker,
-            relX: calib ? calib.left + m.anchorLeft : m.anchorLeft,
-            relY: calib ? calib.top + m.anchorTop : m.anchorTop,
-            width: m.anchorWidth,
-            height: m.anchorHeight,
+            relX: resolved.relX,
+            relY: resolved.relY,
+            width: resolved.width,
+            height: resolved.height,
             webviewW: m.webviewWidth,
             webviewH: m.webviewHeight,
             dpr: m.dpr,
-            useFallbackGeometry: !calib,
+            useFallbackGeometry: resolved.useFallbackGeometry,
             visible,
         });
     }
@@ -1350,26 +1942,110 @@ export class GameViewportPanel implements vscode.Disposable {
                     if (this.disposed) {
                         break;
                     }
-                    if (session.state !== 'running' || session.mcdkPid <= 0) {
+                    if (session.state !== 'running') {
                         continue;
                     }
+                    if (session.mcdkPid > 0) {
+                        if (!session.docked || !panelOpen) {
+                            await setNativeViewportGameMode(
+                                this.extensionUri.fsPath,
+                                session.mcdkPid,
+                                NativeViewportDockMode.Standalone
+                            );
+                        } else if (session.id === this.activeSessionId) {
+                            await setNativeViewportGameMode(
+                                this.extensionUri.fsPath,
+                                session.mcdkPid,
+                                NativeViewportDockMode.DockedActive
+                            );
+                        } else {
+                            await setNativeViewportGameMode(
+                                this.extensionUri.fsPath,
+                                session.mcdkPid,
+                                NativeViewportDockMode.DockedHidden
+                            );
+                        }
+                        continue;
+                    }
+
+                    const devId = extractNetherLinkDeviceId(session.id);
+                    const crossKind = this.resolveNativeCrossPlatformKind(devId);
+                    if (!devId || !crossKind || !this.netherLinkManager) {
+                        continue;
+                    }
+                    const isInWorld = this.isNativeCrossDeviceInWorld(devId);
+                    const snapDev = this.netherLinkManager
+                        .getSnapshot()
+                        .devices.find(d => d.id === devId);
+                    let targetPid = 0;
+                    if (crossKind === NativeViewportTargetKind.ApkTranslator) {
+                        const trans = this.netherLinkManager.getApkTranslator();
+                        const devGamePid =
+                            typeof snapDev?.game?.pid === 'number' && snapDev.game.pid > 0
+                                ? snapDev.game.pid
+                                : 0;
+                        const activeGamePid = devGamePid || (trans ? trans.getActiveGamePid() : 0);
+                        targetPid =
+                            activeGamePid > 0
+                                ? activeGamePid
+                                : isInWorld && trans
+                                  ? await trans.ensureResolvedGamePid()
+                                  : 0;
+                    } else if (crossKind === NativeViewportTargetKind.AndroidEmulator) {
+                        const emu = this.netherLinkManager.getBuiltinEmulator();
+                        if (emu) {
+                            if (isInWorld) {
+                                await emu.ensureGameLandscapeWindow(true);
+                            }
+                            const eSnap = emu.getSnapshot();
+                            targetPid =
+                                eSnap.qemuPid > 0
+                                    ? eSnap.qemuPid
+                                    : isInWorld
+                                      ? await emu.ensureResolvedQemuPid()
+                                      : 0;
+                        }
+                    }
+
+                    const prevTracked = this.activeNativeCrossPlatformPids.get(session.id);
+                    if (prevTracked && prevTracked.pid > 0 && prevTracked.pid !== targetPid) {
+                        await removeNativeViewportGame(this.extensionUri.fsPath, prevTracked.pid);
+                        this.activeNativeCrossPlatformPids.delete(session.id);
+                    }
+                    if (targetPid <= 0) {
+                        continue;
+                    }
+
                     if (!session.docked || !panelOpen) {
-                        await setNativeViewportGameMode(
+                        if (prevTracked) {
+                            await setNativeViewportTargetMode(
+                                this.extensionUri.fsPath,
+                                targetPid,
+                                NativeViewportDockMode.Standalone,
+                                crossKind
+                            );
+                        }
+                        continue;
+                    }
+
+                    this.activeNativeCrossPlatformPids.set(session.id, {
+                        pid: targetPid,
+                        kind: crossKind,
+                    });
+                    // 加载期保持离屏停泊渲染并在标签页展示 5 步实时进度卡片；进入世界后立即以 0 误差光学坐标嵌入原生窗口
+                    if (session.id === this.activeSessionId && isInWorld) {
+                        await setNativeViewportTargetMode(
                             this.extensionUri.fsPath,
-                            session.mcdkPid,
-                            NativeViewportDockMode.Standalone
-                        );
-                    } else if (session.id === this.activeSessionId) {
-                        await setNativeViewportGameMode(
-                            this.extensionUri.fsPath,
-                            session.mcdkPid,
-                            NativeViewportDockMode.DockedActive
+                            targetPid,
+                            NativeViewportDockMode.DockedActive,
+                            crossKind
                         );
                     } else {
-                        await setNativeViewportGameMode(
+                        await setNativeViewportTargetMode(
                             this.extensionUri.fsPath,
-                            session.mcdkPid,
-                            NativeViewportDockMode.DockedHidden
+                            targetPid,
+                            NativeViewportDockMode.DockedHidden,
+                            crossKind
                         );
                     }
                 }
@@ -1397,12 +2073,15 @@ export class GameViewportPanel implements vscode.Disposable {
                 sessions,
                 activeSessionId: this.activeSessionId ?? null,
                 pcStreamingFallback,
+                nativeDockedCrossPlatform: isNativeViewportDockSupported,
+                pendingPcLaunch: this.pendingPcLaunchCount > 0,
             });
         }
         this.popoutManager.broadcastToAllWindows({
             type: 'sessionsState',
             sessions,
             pcStreamingFallback,
+            nativeDockedCrossPlatform: false,
         });
     }
 

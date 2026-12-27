@@ -130,16 +130,26 @@ Result<GuestThreadInfo> DynarmicBackend::SpawnThread(const GuestThreadSpawnReque
         if (req.detached) ++impl_->thread_stats.threads_detached;
     }
 
-    Impl* impl_ptr = impl_.get();
+    std::shared_ptr<Impl> impl_keepalive = impl_;
     const GuestAddr start_pc = req.start_routine;
     const std::uint64_t arg = req.arg;
 
-    entry->worker = std::thread([impl_ptr, entry, start_pc, arg]() {
+    entry->worker = std::thread([impl_keepalive, entry, start_pc, arg]() {
+        Impl* impl_ptr = impl_keepalive.get();
         if (entry->guest_tid == kVirtualGuestTid + 1) (void)ApplyCurrentThreadQos(ThreadQosTier::CriticalLatency);
         ExecutionStats worker_stats{};
         auto res = impl_ptr->ExecuteAtDepth(
             entry->exec, 0, true, start_pc, entry->stack_top, entry->handle,
             {arg, 0, 0, 0, 0, 0, 0, 0}, impl_ptr->cfg.worker_max_ticks, impl_ptr->cfg.worker_timeout_ms, &worker_stats);
+        if (impl_ptr->backend_destroyed.load(std::memory_order_acquire)) {
+            entry->exec.ReleaseAllJitSlots();
+            {
+                std::lock_guard<std::mutex> d_lk(entry->done_mu);
+                entry->finished = true;
+            }
+            entry->done_cv.notify_all();
+            return;
+        }
         GuestAddr gl_exp = entry->handle;
         (void)impl_ptr->active_gl_tls.compare_exchange_strong(gl_exp, 0ULL, std::memory_order_acq_rel);
         if (impl_ptr->thunks) thunk::FlushBionicThreadHeapCache(*impl_ptr->thunks, entry->handle);

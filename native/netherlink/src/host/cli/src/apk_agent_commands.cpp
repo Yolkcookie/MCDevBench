@@ -174,8 +174,18 @@ Result<ApkAgentConnection> ensureApkAgent(const Context& context, const bool aut
         if (conn.info.version == NETHERLINK_VERSION || !autostart) {
             return conn;
         }
+        const int oldPid = conn.info.pid;
         (void)host::controlCall(conn.info.port, conn.info.token, "agent.stop", json::object(), kProbeTimeout);
-        for (int i = 0; i < 50 && host::readDaemonInfo(conn.home); ++i) {
+        for (int i = 0; i < 60; ++i) {
+            const bool infoGone = !host::readDaemonInfo(conn.home).has_value();
+#ifdef _WIN32
+            const bool procGone = oldPid <= 0 || hasProcessExited(oldPid);
+#else
+            const bool procGone = true;
+#endif
+            if (infoGone && procGone) {
+                break;
+            }
             std::this_thread::sleep_for(100ms);
         }
     }
@@ -187,7 +197,8 @@ Result<ApkAgentConnection> ensureApkAgent(const Context& context, const bool aut
     if (!spawned) {
         return std::move(spawned).error();
     }
-    const auto deadline = std::chrono::steady_clock::now() + kStartTimeout;
+    const auto deadline   = std::chrono::steady_clock::now() + kStartTimeout;
+    int        exitedSeen = 0;
     while (std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(100ms);
         if (isApkAgentAlive(conn.home, conn.info)) {
@@ -197,11 +208,14 @@ Result<ApkAgentConnection> ensureApkAgent(const Context& context, const bool aut
         }
 #ifdef _WIN32
         if (spawned.value().pid > 0 && hasProcessExited(spawned.value().pid)) {
+            // 若因并行启动的兄弟实例抢先持有了单实例互斥锁而立即退出，继续宽限等待胜出实例写出 daemon.json
             if (isApkAgentAlive(conn.home, conn.info)) {
                 conn.ephemeral = false;
                 return conn;
             }
-            break;
+            if (++exitedSeen >= 25) {
+                break;
+            }
         }
 #endif
     }

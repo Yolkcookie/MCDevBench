@@ -70,10 +70,27 @@ function downloadFile(url, destFile, redirectsLeft = 6) {
                     }
                 });
                 res.pipe(ws);
-                ws.on('finish', () => resolve());
-                ws.on('error', reject);
+                ws.on('finish', () => {
+                    if (!res.complete || (total > 0 && downloaded !== total)) {
+                        try {
+                            fs.rmSync(destFile, { force: true });
+                        } catch {}
+                        reject(new Error(`Incomplete HTTP download for ${url} (${downloaded}/${total} bytes)`));
+                        return;
+                    }
+                    resolve();
+                });
+                ws.on('error', err => {
+                    try {
+                        fs.rmSync(destFile, { force: true });
+                    } catch {}
+                    reject(err);
+                });
                 res.on('error', err => {
                     ws.destroy();
+                    try {
+                        fs.rmSync(destFile, { force: true });
+                    } catch {}
                     reject(err);
                 });
             }

@@ -29,6 +29,7 @@ export class PcDevpackUpdateManager implements vscode.Disposable {
 
     private _disposed = false;
     private _pollTimer?: NodeJS.Timeout;
+    private _initialTimer?: NodeJS.Timeout;
     private _configSub?: vscode.Disposable;
     private _workspaceConfigSub?: vscode.Disposable;
     private _checkInFlight: Promise<void> | undefined;
@@ -176,11 +177,21 @@ export class PcDevpackUpdateManager implements vscode.Disposable {
                 void this.checkNow();
             }, PC_DEVPACK_CHECK_INTERVAL_MS);
             this._pollTimer.unref?.();
-            void this.checkNow();
+
+            // 延迟首次后台检查，避开 VS Code 窗口首屏启动与代码服务初始化高峰
+            this._initialTimer = setTimeout(() => {
+                this._initialTimer = undefined;
+                void this.checkNow();
+            }, 5500);
+            this._initialTimer.unref?.();
         }
     }
 
     private stopTimer(): void {
+        if (this._initialTimer) {
+            clearTimeout(this._initialTimer);
+            this._initialTimer = undefined;
+        }
         if (this._pollTimer) {
             clearInterval(this._pollTimer);
             this._pollTimer = undefined;

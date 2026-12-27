@@ -28,6 +28,7 @@ public:
     virtual void SetWindowTitle(std::string_view) {}
     virtual void SetWindowParked(bool) noexcept {}
     [[nodiscard]] virtual bool IsWindowParked() const noexcept { return false; }
+    [[nodiscard]] virtual bool IsWindowOffscreen() const noexcept { return IsWindowParked(); }
     virtual void ResizeParkedWindow(std::uint32_t, std::uint32_t) noexcept {}
     virtual void EnableLoadingOverlay(bool) noexcept {}
     virtual void SetLoadingOverlayStage(const wchar_t*, const wchar_t*, const wchar_t*, int = 1, int = 4) {}

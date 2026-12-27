@@ -1,6 +1,7 @@
 #include "mcdk_api.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -9,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cwctype>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -27,6 +29,7 @@
 #include <windows.h>
 #include <commctrl.h>
 #include <dwmapi.h>
+#include <imm.h>
 #include <objidl.h>
 #include <shobjidl.h>
 #include <tlhelp32.h>
@@ -102,6 +105,22 @@ namespace {
         std::wstring pathLower;
     };
 
+    bool shouldResolveProcessImagePath(const wchar_t* exeFile) {
+        if (!exeFile || *exeFile == L'\0') {
+            return false;
+        }
+        return _wcsnicmp(exeFile, L"qemu-system", 11) == 0
+            || _wcsnicmp(exeFile, L"emulator", 8) == 0
+            || _wcsnicmp(exeFile, L"netsimd", 7) == 0
+            || _wcsnicmp(exeFile, L"adb", 3) == 0
+            || _wcsicmp(exeFile, L"conhost.exe") == 0
+            || _wcsicmp(exeFile, L"cmd.exe") == 0
+            || _wcsicmp(exeFile, L"windowsterminal.exe") == 0
+            || _wcsicmp(exeFile, L"openconsole.exe") == 0
+            || _wcsicmp(exeFile, L"powershell.exe") == 0
+            || _wcsicmp(exeFile, L"pwsh.exe") == 0;
+    }
+
     std::unordered_map<DWORD, ProcRecord> buildProcessTable() {
         std::unordered_map<DWORD, ProcRecord> table;
         HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -115,13 +134,16 @@ namespace {
                 ProcRecord rec{};
                 rec.pid       = pe.th32ProcessID;
                 rec.parentPid = pe.th32ParentProcessID;
-                if (HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID)) {
-                    wchar_t buf[2048]{};
-                    DWORD len = static_cast<DWORD>(std::size(buf));
-                    if (QueryFullProcessImageNameW(hProc, 0, buf, &len) && len > 0) {
-                        rec.pathLower = toLowerPath(std::wstring(buf, len));
+                // 仅对模拟器及关联终端进程打开内核句柄查询完整映像路径，跳过其余 95%+ 无关系统/应用进程
+                if (shouldResolveProcessImagePath(pe.szExeFile)) {
+                    if (HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID)) {
+                        wchar_t buf[2048]{};
+                        DWORD len = static_cast<DWORD>(std::size(buf));
+                        if (QueryFullProcessImageNameW(hProc, 0, buf, &len) && len > 0) {
+                            rec.pathLower = toLowerPath(std::wstring(buf, len));
+                        }
+                        CloseHandle(hProc);
                     }
-                    CloseHandle(hProc);
                 }
                 table[rec.pid] = std::move(rec);
             } while (Process32NextW(hSnap, &pe));
@@ -168,8 +190,21 @@ namespace {
 
     std::wstring getWindowTitle(HWND hwnd) {
         wchar_t buf[512]{};
-        const int len = GetWindowTextW(hwnd, buf, static_cast<int>(std::size(buf)));
-        return len > 0 ? std::wstring(buf, static_cast<std::size_t>(len)) : std::wstring{};
+        DWORD_PTR copied = 0;
+        const LRESULT ok = SendMessageTimeoutW(
+            hwnd,
+            WM_GETTEXT,
+            static_cast<WPARAM>(std::size(buf)),
+            reinterpret_cast<LPARAM>(buf),
+            SMTO_ABORTIFHUNG | SMTO_NORMAL,
+            25,
+            &copied
+        );
+        if (ok == 0 || copied == 0) {
+            return {};
+        }
+        buf[std::size(buf) - 1] = L'\0';
+        return std::wstring(buf, wcsnlen(buf, std::size(buf) - 1));
     }
 
     bool isChineseSystemLocale() {
@@ -245,6 +280,51 @@ namespace {
         const float distStem = std::hypot(dx, dy - clampedY) - halfStroke;
 
         return std::min(distArc, distStem);
+    }
+
+    float distPointToSegment(float px, float py, float ax, float ay, float bx, float by) {
+        const float vx = bx - ax;
+        const float vy = by - ay;
+        const float wx = px - ax;
+        const float wy = py - ay;
+        const float lenSq = vx * vx + vy * vy;
+        const float t = lenSq > 1e-6f ? std::clamp((wx * vx + wy * vy) / lenSq, 0.0f, 1.0f) : 0.0f;
+        return std::hypot(px - (ax + t * vx), py - (ay + t * vy));
+    }
+
+    /**
+     * 计算隐藏窗口图标（Eye-Off：对称上下眼睑圆弧 + 中心瞳孔圆环 + 带平行镂空切缝的斜杠）的有向距离场（SDF）。
+     */
+    float signedDistHideEyeIcon(float px, float py, float cx, float cy, float halfStroke, float scale) {
+        const float dx = px - cx;
+        const float dy = py - cy;
+
+        const float rx    = 6.3f * scale;
+        const float ry    = 3.65f * scale;
+        const float arcR  = (rx * rx + ry * ry) / (2.0f * ry);
+        const float cyOff = arcR - ry;
+        const float maxAng = std::atan2(rx, cyOff);
+
+        auto lidCenterDist = [&](float localDy) -> float {
+            const float relY = localDy - cyOff;
+            const float ang  = std::atan2(std::fabs(dx), -relY);
+            if (ang <= maxAng) {
+                return std::fabs(std::hypot(dx, relY) - arcR);
+            }
+            return std::hypot(std::fabs(dx) - rx, localDy);
+        };
+
+        const float distLids  = std::min(lidCenterDist(dy), lidCenterDist(-dy)) - halfStroke;
+        const float distPupil = std::fabs(std::hypot(dx, dy) - 1.85f * scale) - halfStroke * 0.9f;
+
+        const float sx          = 5.15f * scale;
+        const float sy          = 4.45f * scale;
+        const float slashCenter = distPointToSegment(dx, dy, -sx, -sy, sx, sy);
+        const float distSlash   = slashCenter - halfStroke;
+        const float knockoutGap = halfStroke + 1.2f * scale;
+
+        const float distEyeCut = std::max(std::min(distLids, distPupil), -(slashCenter - knockoutGap));
+        return std::min(distEyeCut, distSlash);
     }
 
     void blendPremultiplied(uint32_t& dst, uint8_t sr, uint8_t sg, uint8_t sb, float alpha01) {
@@ -326,10 +406,11 @@ namespace {
     }
 
     /**
-     * 悬浮嵌入在安卓模拟器窗口标题栏右侧空白区（右上角）的原生关机图标按钮（⏻）：
+     * 悬浮嵌入在安卓模拟器窗口标题栏右侧空白区（右上角）的原生快捷按钮组（左侧「隐藏窗口」+ 右侧「停止模拟器」⏻）：
      * - 通过 DWMWA_EXTENDED_FRAME_BOUNDS 与 ClientToScreen 精确对齐模拟器顶部深色标题栏右侧空白区域；
-     * - 常态背景全透明融入原生标题栏，仅展示锐利抗锯齿关机图标 ⏻，悬停亮起 Win11 警示红底与系统 Tooltip“停止模拟器”；
-     * - 点击后在标题栏右侧原位显示“正在停止...”并通知宿主优雅保存快速快照与关机。
+     * - 常态背景全透明融入原生标题栏，仅展示抗锯齿隐藏窗口与关机图标，悬停分别亮起柔和灰底/警示红底与系统 Tooltip；
+     * - 点击左侧按钮立即通知宿主隐藏模拟器桌面窗口（运行游戏期间自动嵌入 VS Code 视口标签页）；
+     * - 点击右侧按钮在标题栏右侧原位显示“正在停止...”并通知宿主优雅保存快速快照与关机。
      */
     class EmulatorStopOverlay {
     public:
@@ -386,6 +467,10 @@ namespace {
             return stopRequested_.exchange(false);
         }
 
+        bool consumeHideRequested() {
+            return hideRequested_.exchange(false);
+        }
+
         void setLoadingStatus(const char* statusUtf8) {
             const std::string nextRaw = statusUtf8 ? statusUtf8 : "";
             HWND notifyHwnd           = nullptr;
@@ -426,7 +511,27 @@ namespace {
         }
 
     private:
+        enum class OverlayButton : int {
+            None = 0,
+            Hide = 1,
+            Stop = 2,
+        };
+
         EmulatorStopOverlay() = default;
+
+        OverlayButton hitTestButton(int x, int y) const {
+            if (x < 0 || y < 0 || x >= currentW_ || y >= currentH_ || currentSingleBtnW_ <= 0) {
+                return OverlayButton::None;
+            }
+            if (x < currentSingleBtnW_) {
+                return OverlayButton::Hide;
+            }
+            const int stopLeft = std::max(currentSingleBtnW_, currentW_ - currentSingleBtnW_);
+            if (x >= stopLeft) {
+                return OverlayButton::Stop;
+            }
+            return OverlayButton::None;
+        }
 
         static void CALLBACK winEventProc(
             HWINEVENTHOOK /*hook*/,
@@ -467,9 +572,12 @@ namespace {
             switch (msg) {
                 case WM_MOUSEACTIVATE:
                     return MA_NOACTIVATE;
-                case WM_SETCURSOR:
-                    SetCursor(LoadCursorA(nullptr, self.stoppingUi_ ? IDC_ARROW : IDC_HAND));
+                case WM_SETCURSOR: {
+                    const bool interactive = !self.stoppingUi_
+                        && (self.hoveredBtn_ != OverlayButton::None || self.pressedBtn_ != OverlayButton::None);
+                    SetCursor(LoadCursorA(nullptr, interactive ? IDC_HAND : IDC_ARROW));
                     return TRUE;
+                }
                 case WM_MOUSEMOVE: {
                     if (!self.trackingLeave_) {
                         TRACKMOUSEEVENT tme{};
@@ -480,50 +588,69 @@ namespace {
                             self.trackingLeave_ = true;
                         }
                     }
-                    if (!self.hovered_) {
-                        self.hovered_ = true;
+                    const int mx = static_cast<short>(LOWORD(lParam));
+                    const int my = static_cast<short>(HIWORD(lParam));
+                    const OverlayButton nextHover = self.stoppingUi_ ? OverlayButton::None : self.hitTestButton(mx, my);
+                    if (nextHover != self.hoveredBtn_) {
+                        self.hoveredBtn_ = nextHover;
                         self.redrawLayered(hwnd);
                     }
                     return 0;
                 }
                 case WM_MOUSELEAVE: {
                     self.trackingLeave_ = false;
-                    if (self.hovered_ || self.pressed_) {
-                        self.hovered_ = false;
-                        self.pressed_ = false;
+                    if (self.hoveredBtn_ != OverlayButton::None || self.pressedBtn_ != OverlayButton::None) {
+                        self.hoveredBtn_ = OverlayButton::None;
+                        self.pressedBtn_ = OverlayButton::None;
                         self.redrawLayered(hwnd);
                     }
                     return 0;
                 }
                 case WM_LBUTTONDOWN: {
                     if (!self.stoppingUi_) {
-                        self.pressed_ = true;
-                        SetCapture(hwnd);
-                        self.redrawLayered(hwnd);
+                        const int mx = static_cast<short>(LOWORD(lParam));
+                        const int my = static_cast<short>(HIWORD(lParam));
+                        const OverlayButton hit = self.hitTestButton(mx, my);
+                        if (hit != OverlayButton::None) {
+                            self.hoveredBtn_ = hit;
+                            self.pressedBtn_ = hit;
+                            SetCapture(hwnd);
+                            self.redrawLayered(hwnd);
+                        }
                     }
                     return 0;
                 }
                 case WM_LBUTTONUP: {
-                    const bool wasPressed = self.pressed_;
-                    self.pressed_ = false;
+                    const OverlayButton wasPressed = self.pressedBtn_;
+                    self.pressedBtn_ = OverlayButton::None;
                     if (GetCapture() == hwnd) {
                         ReleaseCapture();
                     }
-                    if (wasPressed && !self.stoppingUi_) {
-                        RECT rc{};
-                        POINT pt{};
-                        GetClientRect(hwnd, &rc);
-                        pt.x = static_cast<short>(LOWORD(lParam));
-                        pt.y = static_cast<short>(HIWORD(lParam));
-                        if (PtInRect(&rc, pt)) {
+                    const int mx = static_cast<short>(LOWORD(lParam));
+                    const int my = static_cast<short>(HIWORD(lParam));
+                    const OverlayButton releaseHit = self.stoppingUi_ ? OverlayButton::None : self.hitTestButton(mx, my);
+                    self.hoveredBtn_ = releaseHit;
+                    if (wasPressed != OverlayButton::None && !self.stoppingUi_ && releaseHit == wasPressed) {
+                        if (wasPressed == OverlayButton::Stop) {
                             {
                                 std::lock_guard lock(self.stateMutex_);
                                 self.stoppingUi_      = true;
                                 self.lastStoppingPid_ = self.targetEmuPid_;
                                 self.stopClickedTick_ = GetTickCount64();
                             }
+                            self.hoveredBtn_ = OverlayButton::None;
                             self.stopRequested_.store(true);
                             self.syncOverlayOnUiThread();
+                            return 0;
+                        }
+                        if (wasPressed == OverlayButton::Hide) {
+                            self.hoveredBtn_ = OverlayButton::None;
+                            {
+                                std::lock_guard lock(self.stateMutex_);
+                                self.shouldShow_ = false;
+                            }
+                            self.hideRequested_.store(true);
+                            self.hideOverlay(hwnd);
                             return 0;
                         }
                     }
@@ -625,30 +752,56 @@ namespace {
             }
             SetWindowPos(tt, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 
-            const wchar_t* tipText = isChineseSystemLocale() ? L"停止模拟器" : L"Stop Emulator";
-            TTTOOLINFOW ti{};
-            ti.cbSize   = sizeof(ti);
-            ti.uFlags   = TTF_SUBCLASS;
-            ti.hwnd     = ownerHwnd;
-            ti.hinst    = hInst;
-            ti.uId      = 1;
-            ti.lpszText = const_cast<LPWSTR>(tipText);
-            GetClientRect(ownerHwnd, &ti.rect);
-            SendMessageW(tt, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+            const bool isZh = isChineseSystemLocale();
+            const wchar_t* stopTipText = isZh ? L"停止模拟器" : L"Stop Emulator";
+            const wchar_t* hideTipText = isZh ? L"隐藏窗口" : L"Hide Window";
+
+            RECT clientRc{};
+            GetClientRect(ownerHwnd, &clientRc);
+            const int midX = (clientRc.right - clientRc.left) / 2;
+
+            TTTOOLINFOW tiHide{};
+            tiHide.cbSize   = sizeof(tiHide);
+            tiHide.uFlags   = TTF_SUBCLASS;
+            tiHide.hwnd     = ownerHwnd;
+            tiHide.hinst    = hInst;
+            tiHide.uId      = 2;
+            tiHide.lpszText = const_cast<LPWSTR>(hideTipText);
+            tiHide.rect     = RECT{0, 0, midX, clientRc.bottom};
+            SendMessageW(tt, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tiHide));
+
+            TTTOOLINFOW tiStop{};
+            tiStop.cbSize   = sizeof(tiStop);
+            tiStop.uFlags   = TTF_SUBCLASS;
+            tiStop.hwnd     = ownerHwnd;
+            tiStop.hinst    = hInst;
+            tiStop.uId      = 1;
+            tiStop.lpszText = const_cast<LPWSTR>(stopTipText);
+            tiStop.rect     = RECT{midX, 0, clientRc.right, clientRc.bottom};
+            SendMessageW(tt, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tiStop));
+
             SendMessageW(tt, TTM_SETDELAYTIME, TTDT_INITIAL, 300);
             tooltipHwnd_ = tt;
         }
 
-        void updateTooltipRect(HWND ownerHwnd, int w, int h) {
+        void updateTooltipRect(HWND ownerHwnd, int w, int h, int singleBtnW, bool stopping) {
             if (tooltipHwnd_ == nullptr || !IsWindow(tooltipHwnd_)) {
                 return;
             }
-            TTTOOLINFOW ti{};
-            ti.cbSize = sizeof(ti);
-            ti.hwnd   = ownerHwnd;
-            ti.uId    = 1;
-            ti.rect   = RECT{0, 0, w, h};
-            SendMessageW(tooltipHwnd_, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&ti));
+            TTTOOLINFOW tiHide{};
+            tiHide.cbSize = sizeof(tiHide);
+            tiHide.hwnd   = ownerHwnd;
+            tiHide.uId    = 2;
+            tiHide.rect   = stopping ? RECT{0, 0, 0, 0} : RECT{0, 0, singleBtnW, h};
+            SendMessageW(tooltipHwnd_, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&tiHide));
+
+            const int stopLeft = std::max(singleBtnW, w - singleBtnW);
+            TTTOOLINFOW tiStop{};
+            tiStop.cbSize = sizeof(tiStop);
+            tiStop.hwnd   = ownerHwnd;
+            tiStop.uId    = 1;
+            tiStop.rect   = stopping ? RECT{0, 0, 0, 0} : RECT{stopLeft, 0, w, h};
+            SendMessageW(tooltipHwnd_, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&tiStop));
         }
 
         void uiThreadMain() {
@@ -1092,15 +1245,17 @@ namespace {
             const int minCaptionH      = static_cast<int>(std::lround(18.0 * scale));
             const bool hasCaptionBar   = rawTitleBarH >= minCaptionH && rawTitleBarH <= static_cast<int>(std::lround(64.0 * scale));
 
-            const int btnW = stopping
-                               ? static_cast<int>(std::lround((isZh ? 84.0 : 92.0) * scale))
-                               : static_cast<int>(std::lround(36.0 * scale));
+            const int singleBtnW = static_cast<int>(std::lround(36.0 * scale));
+            const int btnGap     = static_cast<int>(std::lround(4.0 * scale));
+            const int btnW       = stopping
+                                     ? static_cast<int>(std::lround((isZh ? 84.0 : 92.0) * scale))
+                                     : (singleBtnW * 2 + btnGap);
             int btnH       = static_cast<int>(std::lround(24.0 * scale));
             int targetX    = 0;
             int targetY    = 0;
 
             if (hasCaptionBar) {
-                // 直接悬浮嵌入在标题栏最右侧空白区（蓝色框框位置），上下右各留微小边距贴合窗口圆角边框
+                // 直接悬浮嵌入在标题栏最右侧空白区（左侧为隐藏窗口按钮，右侧为停止模拟器按钮），上下右各留微小边距贴合窗口圆角边框
                 const int topBorder = std::max(1, static_cast<int>(std::lround(1.0 * scale)));
                 const int usableH   = std::max(minCaptionH, rawTitleBarH - topBorder);
                 const int vMargin   = static_cast<int>(std::lround(3.0 * scale));
@@ -1120,21 +1275,24 @@ namespace {
                 currentOwner_ = emuHwnd;
             }
 
+            const bool stoppingChanged = (stopping != lastDrawnStopping_);
             const bool needRedraw = (btnW != currentW_
                                      || btnH != currentH_
+                                     || singleBtnW != currentSingleBtnW_
                                      || std::fabs(scale - currentScale_) > 0.01
-                                     || stopping != lastDrawnStopping_
+                                     || stoppingChanged
                                      || hasCaptionBar != lastHasCaption_
                                      || !hasDrawnOnce_);
-            const bool sizeChanged = (btnW != currentW_ || btnH != currentH_);
+            const bool sizeChanged = (btnW != currentW_ || btnH != currentH_ || singleBtnW != currentSingleBtnW_);
             currentW_          = btnW;
             currentH_          = btnH;
+            currentSingleBtnW_ = singleBtnW;
             currentScale_      = scale;
             lastHasCaption_    = hasCaptionBar;
             lastDrawnStopping_ = stopping;
 
-            if (sizeChanged) {
-                updateTooltipRect(ov, btnW, btnH);
+            if (sizeChanged || stoppingChanged) {
+                updateTooltipRect(ov, btnW, btnH, singleBtnW, stopping);
             }
 
             if (needRedraw) {
@@ -1235,30 +1393,39 @@ namespace {
             auto* dstPixels  = static_cast<uint32_t*>(layerBitsRaw);
             const auto* tPix = static_cast<const uint32_t*>(textBitsRaw);
 
-            // 背景与关机图标配色：
-            // - 标题栏内常态：近全透明热区（alpha=0.012 确保整块矩形均可响应鼠标悬停与点击）+ 柔和亮白关机图标 ⏻，与原生黑色标题栏浑然一体
-            // - 悬停态：Win11 标志性关闭红 (#c42b1c) + 纯白关机图标 ⏻
-            // - 按下态：深红 (#a62215) + 纯白关机图标 ⏻
-            uint8_t bgR = 255, bgG = 255, bgB = 255;
-            float   bgA = lastHasCaption_ ? 0.012f : 0.78f;
-            if (!lastHasCaption_) {
-                bgR = 30; bgG = 32; bgB = 38;
+            // 双按钮与“正在停止...”胶囊配色：
+            // - 常态一直显示高辨识度圆角背景底色（在浅色/白色与深色系统标题栏下均清晰醒目）：
+            //   左侧「隐藏窗口」常态采用柔和深灰蓝底 (#424854) + 纯白隐藏图标，悬停增亮 (#565E6E)，按下收深 (#323741)；
+            //   右侧「停止模拟器」常态采用醒目警示红底 (#C42B1C) + 纯白关机图标 ⏻，悬停提亮 (#DC3B2B)，按下收深 (#A22013)。
+            const bool hideActiveDown  = (pressedBtn_ == OverlayButton::Hide && hoveredBtn_ == OverlayButton::Hide);
+            const bool hideActiveHover = (!hideActiveDown && pressedBtn_ == OverlayButton::None && hoveredBtn_ == OverlayButton::Hide);
+            uint8_t hideBgR = 66, hideBgG = 72, hideBgB = 84;
+            float   hideBgA = 0.92f;
+            uint8_t hideIcR = 255, hideIcG = 255, hideIcB = 255;
+            if (hideActiveDown) {
+                hideBgR = 50; hideBgG = 55; hideBgB = 65; hideBgA = 0.98f;
+            } else if (hideActiveHover) {
+                hideBgR = 86; hideBgG = 94; hideBgB = 110; hideBgA = 0.97f;
             }
-            uint8_t icR = 216, icG = 220, icB = 228;
 
-            if (stopping) {
-                bgR = 45; bgG = 47; bgB = 54; bgA = 0.92f;
-            } else if (pressed_) {
-                bgR = 166; bgG = 34; bgB = 21; bgA = 0.98f;
-                icR = 255; icG = 255; icB = 255;
-            } else if (hovered_) {
-                bgR = 196; bgG = 43; bgB = 28; bgA = 0.98f;
-                icR = 255; icG = 255; icB = 255;
+            const bool stopActiveDown  = (pressedBtn_ == OverlayButton::Stop && hoveredBtn_ == OverlayButton::Stop);
+            const bool stopActiveHover = (!stopActiveDown && pressedBtn_ == OverlayButton::None && hoveredBtn_ == OverlayButton::Stop);
+            uint8_t stopBgR = 196, stopBgG = 43, stopBgB = 28;
+            float   stopBgA = 0.96f;
+            uint8_t stopIcR = 255, stopIcG = 255, stopIcB = 255;
+            if (stopActiveDown) {
+                stopBgR = 162; stopBgG = 32; stopBgB = 19; stopBgA = 1.0f;
+            } else if (stopActiveHover) {
+                stopBgR = 220; stopBgG = 59; stopBgB = 43; stopBgA = 1.0f;
             }
 
             const float cornerR    = static_cast<float>(4.5 * scale);
-            const float cx         = static_cast<float>(w) * 0.5f;
-            const float cy         = static_cast<float>(h) * 0.5f + 0.3f * fScale;
+            const float singleW    = static_cast<float>(currentSingleBtnW_ > 0 ? currentSingleBtnW_ : (w / 2));
+            const float stopLeftF  = std::max(singleW, static_cast<float>(w) - singleW);
+            const float hideCx     = singleW * 0.5f;
+            const float hideCy     = static_cast<float>(h) * 0.5f;
+            const float stopCx     = (stopLeftF + static_cast<float>(w)) * 0.5f;
+            const float stopCy     = static_cast<float>(h) * 0.5f + 0.3f * fScale;
             const float iconRadius = std::min(static_cast<float>(h) * 0.27f, 6.1f * fScale);
             const float halfStroke = std::max(0.72f, 0.82f * fScale);
 
@@ -1268,27 +1435,50 @@ namespace {
                     const float py = static_cast<float>(y) + 0.5f;
 
                     uint32_t out = 0;
-                    const float boxDist = signedDistRoundedBox(
-                        px, py, 0.5f, 0.5f, static_cast<float>(w) - 0.5f, static_cast<float>(h) - 0.5f, cornerR
-                    );
-                    const float boxCov = std::clamp(0.5f - boxDist, 0.0f, 1.0f);
-                    if (boxCov > 0.001f) {
-                        blendPremultiplied(out, bgR, bgG, bgB, boxCov * bgA);
+                    if (stopping) {
+                        const float boxDist = signedDistRoundedBox(
+                            px, py, 0.5f, 0.5f, static_cast<float>(w) - 0.5f, static_cast<float>(h) - 0.5f, cornerR
+                        );
+                        const float boxCov = std::clamp(0.5f - boxDist, 0.0f, 1.0f);
+                        if (boxCov > 0.001f) {
+                            blendPremultiplied(out, 45, 47, 54, boxCov * 0.92f);
+                            if (tPix != nullptr) {
+                                const uint32_t tp = tPix[y * w + x];
+                                const uint8_t lum = static_cast<uint8_t>(
+                                    std::max({(tp >> 16) & 0xFFu, (tp >> 8) & 0xFFu, tp & 0xFFu})
+                                );
+                                if (lum > 0) {
+                                    const float tAlpha = std::pow(static_cast<float>(lum) / 255.0f, 0.85f);
+                                    blendPremultiplied(out, 236, 194, 98, tAlpha);
+                                }
+                            }
+                        }
+                    } else {
+                        // 1. 左侧「隐藏窗口」按钮
+                        const float hideBoxDist = signedDistRoundedBox(
+                            px, py, 0.5f, 0.5f, singleW - 0.5f, static_cast<float>(h) - 0.5f, cornerR
+                        );
+                        const float hideBoxCov = std::clamp(0.5f - hideBoxDist, 0.0f, 1.0f);
+                        if (hideBoxCov > 0.001f) {
+                            blendPremultiplied(out, hideBgR, hideBgG, hideBgB, hideBoxCov * hideBgA);
+                            const float hDist = signedDistHideEyeIcon(px, py, hideCx, hideCy, halfStroke, fScale);
+                            const float hCov  = std::clamp(0.5f - hDist, 0.0f, 1.0f);
+                            if (hCov > 0.001f) {
+                                blendPremultiplied(out, hideIcR, hideIcG, hideIcB, hCov);
+                            }
+                        }
 
-                        if (!stopping) {
-                            const float pDist = signedDistPowerIcon(px, py, cx, cy, iconRadius, halfStroke, fScale);
+                        // 2. 右侧「停止模拟器」按钮
+                        const float stopBoxDist = signedDistRoundedBox(
+                            px, py, stopLeftF + 0.5f, 0.5f, static_cast<float>(w) - 0.5f, static_cast<float>(h) - 0.5f, cornerR
+                        );
+                        const float stopBoxCov = std::clamp(0.5f - stopBoxDist, 0.0f, 1.0f);
+                        if (stopBoxCov > 0.001f) {
+                            blendPremultiplied(out, stopBgR, stopBgG, stopBgB, stopBoxCov * stopBgA);
+                            const float pDist = signedDistPowerIcon(px, py, stopCx, stopCy, iconRadius, halfStroke, fScale);
                             const float pCov  = std::clamp(0.5f - pDist, 0.0f, 1.0f);
                             if (pCov > 0.001f) {
-                                blendPremultiplied(out, icR, icG, icB, pCov);
-                            }
-                        } else if (tPix != nullptr) {
-                            const uint32_t tp = tPix[y * w + x];
-                            const uint8_t lum = static_cast<uint8_t>(
-                                std::max({(tp >> 16) & 0xFFu, (tp >> 8) & 0xFFu, tp & 0xFFu})
-                            );
-                            if (lum > 0) {
-                                const float tAlpha = std::pow(static_cast<float>(lum) / 255.0f, 0.85f);
-                                blendPremultiplied(out, 236, 194, 98, tAlpha);
+                                blendPremultiplied(out, stopIcR, stopIcG, stopIcB, pCov);
                             }
                         }
                     }
@@ -1343,6 +1533,7 @@ namespace {
         ULONGLONG               stopClickedTick_ = 0;
         std::string             loadingRawJson_;
         std::atomic<bool>       stopRequested_{false};
+        std::atomic<bool>       hideRequested_{false};
 
         // 以下字段仅由 UI 线程读写
         HWND              bannerHwnd_          = nullptr;
@@ -1354,19 +1545,22 @@ namespace {
         ULONGLONG         lastBannerPaintTick_ = 0;
         int               lastBannerW_         = 0;
         int               lastBannerH_         = 0;
-        int           currentW_          = 0;
-        int           currentH_          = 0;
-        double        currentScale_      = 1.0;
-        bool          hasDrawnOnce_      = false;
-        bool          lastHasCaption_    = true;
-        bool          lastDrawnStopping_ = false;
-        bool          hovered_           = false;
-        bool          pressed_           = false;
-        bool          trackingLeave_     = false;
+        int               currentW_            = 0;
+        int               currentH_            = 0;
+        int               currentSingleBtnW_   = 0;
+        double            currentScale_        = 1.0;
+        bool              hasDrawnOnce_        = false;
+        bool              lastHasCaption_      = true;
+        bool              lastDrawnStopping_   = false;
+        OverlayButton     hoveredBtn_          = OverlayButton::None;
+        OverlayButton     pressedBtn_          = OverlayButton::None;
+        bool              trackingLeave_       = false;
         HWINEVENTHOOK locHook_           = nullptr;
         HWINEVENTHOOK sysHook_           = nullptr;
         DWORD         hookedPid_         = 0;
     };
+
+    void syncEmulatorInputBridgeTarget(HWND emuHwnd, DWORD emuPid);
 
     class EmulatorWindowController {
     public:
@@ -1498,42 +1692,53 @@ namespace {
                 }
 
                 if (hideMainWindow) {
-                    // 后台轻量化驻留：保持窗口非最小化与 WS_VISIBLE（确保 Qt / ANGLE 持续输出 VSYNC 帧），
-                    // 摘除任务栏图标并停放到虚拟桌面可视边界右侧之外。
-                    if (IsIconic(emuHwnd)) {
-                        ShowWindow(emuHwnd, SW_SHOWNOACTIVATE);
+                    // 若该模拟器进程当前正由 ViewportDockManager 接管内嵌（活跃展示于标签页或后台等待），
+                    // 仅清理任务栏与侧边悬浮工具栏，绝不将其踢回屏幕外以免与内嵌视口抢夺窗口坐标！
+                    const bool dockedInViewport =
+                        ctx.bestEmuPid != 0 && mcdk_api_viewport_is_pid_docked(ctx.bestEmuPid) == 1;
+                    if (dockedInViewport) {
+                        if (taskbar != nullptr) {
+                            taskbar->DeleteTab(emuHwnd);
+                        }
+                        parkedNow = true;
+                    } else {
+                        // 后台轻量化驻留：保持窗口非最小化与 WS_VISIBLE（确保 Qt / ANGLE 持续输出 VSYNC 帧），
+                        // 摘除任务栏图标并停放到虚拟桌面可视边界右侧之外。
+                        if (IsIconic(emuHwnd)) {
+                            ShowWindow(emuHwnd, SW_SHOWNOACTIVATE);
+                        }
+                        LONG_PTR exStyle = GetWindowLongPtrW(emuHwnd, GWL_EXSTYLE);
+                        const LONG_PTR targetEx = (exStyle & ~static_cast<LONG_PTR>(WS_EX_APPWINDOW))
+                                                | static_cast<LONG_PTR>(WS_EX_TOOLWINDOW);
+                        if (exStyle != targetEx) {
+                            SetWindowLongPtrW(emuHwnd, GWL_EXSTYLE, targetEx);
+                        }
+                        if (taskbar != nullptr) {
+                            taskbar->DeleteTab(emuHwnd);
+                        }
+                        if (!currentlyOffscreen || !IsWindowVisible(emuHwnd)
+                            || (GetWindowLongPtrW(emuHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) {
+                            SetWindowPos(
+                                emuHwnd,
+                                HWND_NOTOPMOST,
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+                            );
+                            SetWindowPos(
+                                emuHwnd,
+                                HWND_BOTTOM,
+                                vx + vw + 160,
+                                vy + 80,
+                                curW,
+                                curH,
+                                SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW
+                            );
+                        }
+                        parkedNow = true;
                     }
-                    LONG_PTR exStyle = GetWindowLongPtrW(emuHwnd, GWL_EXSTYLE);
-                    const LONG_PTR targetEx = (exStyle & ~static_cast<LONG_PTR>(WS_EX_APPWINDOW))
-                                            | static_cast<LONG_PTR>(WS_EX_TOOLWINDOW);
-                    if (exStyle != targetEx) {
-                        SetWindowLongPtrW(emuHwnd, GWL_EXSTYLE, targetEx);
-                    }
-                    if (taskbar != nullptr) {
-                        taskbar->DeleteTab(emuHwnd);
-                    }
-                    if (!currentlyOffscreen || !IsWindowVisible(emuHwnd)
-                        || (GetWindowLongPtrW(emuHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) {
-                        SetWindowPos(
-                            emuHwnd,
-                            HWND_NOTOPMOST,
-                            0,
-                            0,
-                            0,
-                            0,
-                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
-                        );
-                        SetWindowPos(
-                            emuHwnd,
-                            HWND_BOTTOM,
-                            vx + vw + 160,
-                            vy + 80,
-                            curW,
-                            curH,
-                            SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW
-                        );
-                    }
-                    parkedNow = true;
                 } else {
                     // 恢复显示模拟器桌面窗口并居中激活
                     LONG_PTR exStyle = GetWindowLongPtrW(emuHwnd, GWL_EXSTYLE);
@@ -1573,13 +1778,15 @@ namespace {
                 }
             }
 
-            // 同步更新或隐藏模拟器标题栏右侧的悬浮关机图标按钮
+            // 同步更新或隐藏模拟器标题栏右侧的悬浮快捷按钮（隐藏窗口 + 停止模拟器）
+            const bool stopRequested = EmulatorStopOverlay::instance().consumeStopRequested();
+            const bool hideRequested = EmulatorStopOverlay::instance().consumeHideRequested();
             EmulatorStopOverlay::instance().updateTarget(
                 ctx.bestEmuHwnd,
                 ctx.bestEmuPid,
-                !hideMainWindow && ctx.bestEmuHwnd != nullptr && !parkedNow
+                !hideMainWindow && !hideRequested && ctx.bestEmuHwnd != nullptr && !parkedNow
             );
-            const bool stopRequested = EmulatorStopOverlay::instance().consumeStopRequested();
+            syncEmulatorInputBridgeTarget(ctx.bestEmuHwnd, ctx.bestEmuPid);
 
             if (taskbar != nullptr) {
                 taskbar->Release();
@@ -1588,12 +1795,26 @@ namespace {
                 CoUninitialize();
             }
 
+            int outWinW = 0;
+            int outWinH = 0;
+            if (ctx.bestEmuHwnd != nullptr && IsWindow(ctx.bestEmuHwnd)) {
+                RECT finalRc{};
+                if (GetWindowRect(ctx.bestEmuHwnd, &finalRc)) {
+                    outWinW = std::max<int>(0, static_cast<int>(finalRc.right - finalRc.left));
+                    outWinH = std::max<int>(0, static_cast<int>(finalRc.bottom - finalRc.top));
+                }
+            }
+
             std::string json;
-            json.reserve(192);
+            json.reserve(264);
             json.append("{\"ok\":true,\"emuHwnd\":");
             json.append(std::to_string(reinterpret_cast<uintptr_t>(ctx.bestEmuHwnd)));
             json.append(",\"qemuPid\":");
             json.append(std::to_string(ctx.bestEmuPid));
+            json.append(",\"emuWidth\":");
+            json.append(std::to_string(outWinW));
+            json.append(",\"emuHeight\":");
+            json.append(std::to_string(outWinH));
             json.append(",\"hiddenConsoles\":");
             json.append(std::to_string(ctx.hiddenConsoles));
             json.append(",\"hiddenTools\":");
@@ -1602,6 +1823,8 @@ namespace {
             json.append(parkedNow ? "true" : "false");
             json.append(",\"stopRequested\":");
             json.append(stopRequested ? "true" : "false");
+            json.append(",\"hideRequested\":");
+            json.append(hideRequested ? "true" : "false");
             json.push_back('}');
             return json;
         }
@@ -1611,6 +1834,781 @@ namespace {
         int        savedWidth_  = 0;
         int        savedHeight_ = 0;
     };
+
+    std::string wideToUtf8(std::wstring_view wstr) {
+        if (wstr.empty()) {
+            return {};
+        }
+        const int needed = WideCharToMultiByte(
+            CP_UTF8,
+            0,
+            wstr.data(),
+            static_cast<int>(wstr.size()),
+            nullptr,
+            0,
+            nullptr,
+            nullptr
+        );
+        if (needed <= 0) {
+            return {};
+        }
+        std::string out(static_cast<std::size_t>(needed), '\0');
+        WideCharToMultiByte(
+            CP_UTF8,
+            0,
+            wstr.data(),
+            static_cast<int>(wstr.size()),
+            out.data(),
+            needed,
+            nullptr,
+            nullptr
+        );
+        return out;
+    }
+
+    const char* mapWin32KeyToGameKeyName(DWORD vk, DWORD scanCode, DWORD flags) {
+        const bool extended = (flags & LLKHF_EXTENDED) != 0;
+        if (vk >= 'A' && vk <= 'Z') {
+            static constexpr const char* kLetters[26] = {
+                "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m",
+                "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z"
+            };
+            return kLetters[vk - 'A'];
+        }
+        if (vk >= '0' && vk <= '9') {
+            static constexpr const char* kDigits[10] = {
+                "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"
+            };
+            return kDigits[vk - '0'];
+        }
+        if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) {
+            static constexpr const char* kNumDigits[10] = {
+                "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"
+            };
+            return kNumDigits[vk - VK_NUMPAD0];
+        }
+        if (vk >= VK_F1 && vk <= VK_F12) {
+            static constexpr const char* kFnKeys[12] = {
+                "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12"
+            };
+            return kFnKeys[vk - VK_F1];
+        }
+        switch (vk) {
+            case VK_SPACE:      return "space";
+            case VK_RETURN:     return "enter";
+            case VK_ESCAPE:     return "esc";
+            case VK_BACK:       return "backspace";
+            case VK_TAB:        return "tab";
+            case VK_INSERT:     return "insert";
+            case VK_DELETE:     return "delete";
+            case VK_HOME:       return "home";
+            case VK_END:        return "end";
+            case VK_PRIOR:      return "pageup";
+            case VK_NEXT:       return "pagedown";
+            case VK_UP:         return "up";
+            case VK_DOWN:       return "down";
+            case VK_LEFT:       return "left";
+            case VK_RIGHT:      return "right";
+            case VK_LSHIFT:     return "lshift";
+            case VK_RSHIFT:     return "rshift";
+            case VK_SHIFT:      return scanCode == 0x36 ? "rshift" : "lshift";
+            case VK_LCONTROL:   return "lctrl";
+            case VK_RCONTROL:   return "rctrl";
+            case VK_CONTROL:    return extended ? "rctrl" : "lctrl";
+            case VK_LMENU:      return "lalt";
+            case VK_RMENU:      return "ralt";
+            case VK_MENU:       return extended ? "ralt" : "lalt";
+            case VK_OEM_2:
+            case VK_DIVIDE:     return "slash";
+            case VK_OEM_MINUS:
+            case VK_SUBTRACT:   return "minus";
+            case VK_OEM_PLUS:
+            case VK_ADD:        return "equals";
+            case VK_OEM_COMMA:  return "comma";
+            case VK_OEM_PERIOD:
+            case VK_DECIMAL:    return "period";
+            case VK_OEM_1:      return "semicolon";
+            case VK_OEM_7:      return "apostrophe";
+            case VK_OEM_3:      return "grave";
+            case VK_OEM_4:      return "lbracket";
+            case VK_OEM_6:      return "rbracket";
+            case VK_OEM_5:      return "backslash";
+            default:            return nullptr;
+        }
+    }
+
+    constexpr UINT      WM_EMU_INPUT_SYNC_STATE = WM_APP + 20;
+    constexpr UINT      WM_EMU_INPUT_SHUTDOWN   = WM_APP + 21;
+    constexpr UINT_PTR  EMU_INPUT_TIMER_ID      = 7;
+    constexpr wchar_t   IME_BRIDGE_CLASS_NAME[] = L"McdkEmuImeBridgeWnd";
+
+    /**
+     * 安卓模拟器原生窗口无输入法弹窗游戏键盘与中文输入桥接器：
+     * - 非编辑态（hud_screen）：在焦点位于模拟器窗口时通过 WH_KEYBOARD_LL 接管游戏按键并阻断其进入 QEMU，
+     *   既彻底消灭 Windows 中文输入法在模拟器窗口上弹出候选框吞掉 WASD，又绕开 QEMU Qt6 0.02ms 同帧脉冲缺陷，
+     *   实现真实物理 DOWN/UP 零断档移动；
+     * - 编辑态（聊天栏/命令框/告示牌）：将键盘焦点平滑切至 1x1 透明 Owned 输入桥窗口 McdkEmuImeBridgeWnd，
+     *   原生支持电脑中文输入法组词上屏、英文指令输入、Ctrl+V 跨端剪贴板粘贴及回车/Esc 自动退回移动模式。
+     */
+    class EmulatorGameInputBridge {
+    public:
+        static EmulatorGameInputBridge& instance() {
+            static EmulatorGameInputBridge inst;
+            return inst;
+        }
+
+        void updateTargetWindow(HWND emuHwnd, DWORD emuPid) {
+            HWND notifyHwnd = nullptr;
+            {
+                std::lock_guard lock(mutex_);
+                if (shuttingDown_) {
+                    return;
+                }
+                if (targetEmuHwnd_ == emuHwnd && targetEmuPid_ == emuPid) {
+                    return;
+                }
+                targetEmuHwnd_ = emuHwnd;
+                targetEmuPid_  = emuPid;
+                notifyHwnd     = imeHwnd_;
+            }
+            if (notifyHwnd != nullptr && IsWindow(notifyHwnd)) {
+                PostMessageW(notifyHwnd, WM_EMU_INPUT_SYNC_STATE, 0, 0);
+            }
+        }
+
+        void setGameInputState(bool gameInWorld, bool textInputActive) {
+            bool needStartThread = false;
+            HWND notifyHwnd      = nullptr;
+            {
+                std::lock_guard lock(mutex_);
+                if (shuttingDown_) {
+                    return;
+                }
+                const bool changed =
+                    (gameInWorld_ != gameInWorld) || (textInputActive_ != textInputActive);
+                gameInWorld_     = gameInWorld;
+                textInputActive_ = gameInWorld && textInputActive;
+                if (gameInWorld_ && !threadRunning_) {
+                    threadRunning_  = true;
+                    needStartThread = true;
+                } else if (changed) {
+                    notifyHwnd = imeHwnd_;
+                }
+            }
+
+            if (needStartThread) {
+                std::unique_lock tLock(threadMutex_);
+                if (worker_.joinable()) {
+                    worker_.join();
+                }
+                worker_ = std::thread(&EmulatorGameInputBridge::uiThreadMain, this);
+                readyCv_.wait_for(tLock, std::chrono::milliseconds(1500), [this]() {
+                    std::lock_guard sLock(mutex_);
+                    return imeHwnd_ != nullptr || !threadRunning_;
+                });
+                std::lock_guard sLock(mutex_);
+                notifyHwnd = imeHwnd_;
+            }
+
+            if (notifyHwnd != nullptr && IsWindow(notifyHwnd)) {
+                PostMessageW(notifyHwnd, WM_EMU_INPUT_SYNC_STATE, 0, 0);
+            }
+        }
+
+        std::string waitEventsJson(int waitTimeoutMs) {
+            std::unique_lock lock(eventMutex_);
+            if (events_.empty() && waitTimeoutMs > 0 && !shuttingDownFlag_.load(std::memory_order_acquire)) {
+                eventCv_.wait_for(
+                    lock,
+                    std::chrono::milliseconds(std::clamp(waitTimeoutMs, 1, 2000)),
+                    [this]() {
+                        return !events_.empty() || shuttingDownFlag_.load(std::memory_order_acquire);
+                    }
+                );
+            }
+            if (events_.empty()) {
+                return "[]";
+            }
+            nlohmann::json arr = nlohmann::json::array();
+            while (!events_.empty()) {
+                arr.push_back(std::move(events_.front()));
+                events_.pop_front();
+            }
+            return arr.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+        }
+
+        void shutdown() {
+            shuttingDownFlag_.store(true, std::memory_order_release);
+            eventCv_.notify_all();
+            HWND hwndToClose = nullptr;
+            {
+                std::lock_guard lock(mutex_);
+                shuttingDown_    = true;
+                gameInWorld_     = false;
+                textInputActive_ = false;
+                targetEmuHwnd_   = nullptr;
+                targetEmuPid_    = 0;
+                hwndToClose      = imeHwnd_;
+            }
+            if (hwndToClose != nullptr && IsWindow(hwndToClose)) {
+                PostMessageW(hwndToClose, WM_EMU_INPUT_SHUTDOWN, 0, 0);
+            }
+            std::lock_guard tLock(threadMutex_);
+            if (worker_.joinable()) {
+                worker_.join();
+            }
+            {
+                std::lock_guard lock(mutex_);
+                shuttingDown_ = false;
+            }
+            {
+                std::lock_guard eLock(eventMutex_);
+                events_.clear();
+            }
+            shuttingDownFlag_.store(false, std::memory_order_release);
+        }
+
+    private:
+        EmulatorGameInputBridge() = default;
+
+        void pushEvent(nlohmann::json evt) {
+            {
+                std::lock_guard lock(eventMutex_);
+                if (events_.size() >= 256) {
+                    events_.pop_front();
+                }
+                events_.push_back(std::move(evt));
+            }
+            eventCv_.notify_all();
+        }
+
+        bool isEmulatorOrBridgeForeground(HWND fg, HWND& outEmuHwnd, HWND& outImeHwnd, bool& outIsImeBridge) {
+            std::lock_guard lock(mutex_);
+            outEmuHwnd     = targetEmuHwnd_;
+            outImeHwnd     = imeHwnd_;
+            outIsImeBridge = (outImeHwnd != nullptr && fg == outImeHwnd);
+            if (!gameInWorld_ || fg == nullptr || outEmuHwnd == nullptr || !IsWindow(outEmuHwnd)) {
+                return false;
+            }
+            if (outIsImeBridge || fg == outEmuHwnd) {
+                return true;
+            }
+            const HWND root = GetAncestor(fg, GA_ROOT);
+            if (root == outEmuHwnd) {
+                return true;
+            }
+            DWORD fgPid = 0;
+            GetWindowThreadProcessId(fg, &fgPid);
+            return targetEmuPid_ != 0 && fgPid == targetEmuPid_;
+        }
+
+        void releaseAllHeldKeysIfNeeded() {
+            bool hadAny = false;
+            for (bool& held : heldVks_) {
+                if (held) {
+                    held   = false;
+                    hadAny = true;
+                }
+            }
+            if (hadAny) {
+                pushEvent({{"kind", "key"}, {"action", "release_all"}});
+            }
+        }
+
+        static void focusWindowWithThreadAttach(HWND targetHwnd) {
+            if (targetHwnd == nullptr || !IsWindow(targetHwnd)) {
+                return;
+            }
+            const HWND  fgHwnd   = GetForegroundWindow();
+            const DWORD curTid   = GetCurrentThreadId();
+            const DWORD fgTid    = fgHwnd != nullptr ? GetWindowThreadProcessId(fgHwnd, nullptr) : 0;
+            const DWORD dstTid   = GetWindowThreadProcessId(targetHwnd, nullptr);
+            bool attachedFg      = false;
+            bool attachedDst     = false;
+            if (fgTid != 0 && fgTid != curTid) {
+                attachedFg = AttachThreadInput(curTid, fgTid, TRUE) != FALSE;
+            }
+            if (dstTid != 0 && dstTid != curTid && dstTid != fgTid) {
+                attachedDst = AttachThreadInput(curTid, dstTid, TRUE) != FALSE;
+            }
+            SetForegroundWindow(targetHwnd);
+            SetActiveWindow(targetHwnd);
+            SetFocus(targetHwnd);
+            if (attachedDst) {
+                AttachThreadInput(curTid, dstTid, FALSE);
+            }
+            if (attachedFg) {
+                AttachThreadInput(curTid, fgTid, FALSE);
+            }
+        }
+
+        static std::string readClipboardUtf8Text(HWND ownerHwnd) {
+            if (!IsClipboardFormatAvailable(CF_UNICODETEXT) || !OpenClipboard(ownerHwnd)) {
+                return {};
+            }
+            std::string result;
+            HANDLE hData = GetClipboardData(CF_UNICODETEXT);
+            if (hData != nullptr) {
+                const auto* wptr = static_cast<const wchar_t*>(GlobalLock(hData));
+                if (wptr != nullptr) {
+                    std::wstring cleaned;
+                    for (std::size_t i = 0; wptr[i] != L'\0' && cleaned.size() < 4096; ++i) {
+                        const wchar_t ch = wptr[i];
+                        if (ch == L'\r') {
+                            continue;
+                        }
+                        cleaned.push_back(ch);
+                    }
+                    result = wideToUtf8(cleaned);
+                    GlobalUnlock(hData);
+                }
+            }
+            CloseClipboard();
+            return result;
+        }
+
+        static LRESULT CALLBACK lowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
+            if (nCode == HC_ACTION && lParam != 0) {
+                auto& self = instance();
+                const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
+                const DWORD vk = kb->vkCode;
+
+                HWND emuHwnd      = nullptr;
+                HWND imeHwnd      = nullptr;
+                bool isImeBridge  = false;
+                const HWND fgHwnd = GetForegroundWindow();
+                if (self.isEmulatorOrBridgeForeground(fgHwnd, emuHwnd, imeHwnd, isImeBridge)) {
+                    const bool isDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
+                    const bool isUp   = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
+                    if (isDown || isUp) {
+                        const bool winDown =
+                            vk == VK_LWIN || vk == VK_RWIN
+                            || (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0
+                            || (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0;
+                        const bool shiftDown =
+                            vk == VK_LSHIFT || vk == VK_RSHIFT || vk == VK_SHIFT
+                            || (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+                        const bool ctrlDown =
+                            vk == VK_LCONTROL || vk == VK_RCONTROL || vk == VK_CONTROL
+                            || (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+                        const bool altDown =
+                            (kb->flags & LLKHF_ALTDOWN) != 0
+                            || vk == VK_LMENU || vk == VK_RMENU || vk == VK_MENU
+                            || (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+
+                        // 放行 Windows 系统级热键（Win+*、Alt+Tab、Alt+Esc、Alt+F4、Ctrl+Shift+Esc）
+                        const bool isSystemCombo =
+                            winDown
+                            || (altDown && (vk == VK_TAB || vk == VK_ESCAPE || vk == VK_F4 || vk == VK_SPACE))
+                            || (ctrlDown && shiftDown && vk == VK_ESCAPE);
+
+                        if (!isSystemCombo) {
+                            bool textMode = false;
+                            {
+                                std::lock_guard lock(self.mutex_);
+                                textMode = self.textInputActive_;
+                            }
+
+                            if (textMode) {
+                                // 聊天编辑态：若焦点已在透明 IME 桥窗口，原样放行给 Windows IME 组词与 WM_CHAR
+                                if (isImeBridge) {
+                                    return CallNextHookEx(nullptr, nCode, wParam, lParam);
+                                }
+                                // 焦点仍在 QEMU 窗口时请求立即切换焦点到 IME 桥窗口，并代转本次按键防止 QEMU 弹空 IME
+                                if (imeHwnd != nullptr) {
+                                    PostMessageW(imeHwnd, WM_EMU_INPUT_SYNC_STATE, 1, 0);
+                                }
+                                const char* mapped = mapWin32KeyToGameKeyName(vk, kb->scanCode, kb->flags);
+                                if (mapped != nullptr && isDown) {
+                                    self.pushEvent({
+                                        {"kind", "key"},
+                                        {"key", mapped},
+                                        {"action", "press"},
+                                        {"shift", shiftDown},
+                                        {"ctrl", ctrlDown},
+                                        {"alt", altDown},
+                                    });
+                                    return 1;
+                                }
+                            } else {
+                                // 游戏游玩态（非编辑态）：全权接管游戏按键并阻断进入 QEMU（消除 Windows IME 弹窗与 0.02ms 脉冲）
+                                const char* mapped = mapWin32KeyToGameKeyName(vk, kb->scanCode, kb->flags);
+                                if (mapped != nullptr && vk < 256) {
+                                    if (isDown) {
+                                        if (!self.heldVks_[vk]) {
+                                            self.heldVks_[vk] = true;
+                                            self.pushEvent({
+                                                {"kind", "key"},
+                                                {"key", mapped},
+                                                {"vk", static_cast<int>(vk)},
+                                                {"action", "down"},
+                                                {"shift", shiftDown},
+                                                {"ctrl", ctrlDown},
+                                                {"alt", altDown},
+                                            });
+                                        }
+                                    } else {
+                                        self.heldVks_[vk] = false;
+                                        self.pushEvent({
+                                            {"kind", "key"},
+                                            {"key", mapped},
+                                            {"vk", static_cast<int>(vk)},
+                                            {"action", "up"},
+                                            {"shift", shiftDown},
+                                            {"ctrl", ctrlDown},
+                                            {"alt", altDown},
+                                        });
+                                    }
+                                    return 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return CallNextHookEx(nullptr, nCode, wParam, lParam);
+        }
+
+        void positionImeCandidateNearChat(HWND hwnd) {
+            HIMC himc = ImmGetContext(hwnd);
+            if (himc == nullptr) {
+                return;
+            }
+            COMPOSITIONFORM cf{};
+            cf.dwStyle        = CFS_POINT;
+            cf.ptCurrentPos.x = 0;
+            cf.ptCurrentPos.y = 0;
+            ImmSetCompositionWindow(himc, &cf);
+
+            CANDIDATEFORM cand{};
+            cand.dwIndex        = 0;
+            cand.dwStyle        = CFS_CANDIDATEPOS;
+            cand.ptCurrentPos.x = 0;
+            cand.ptCurrentPos.y = 0;
+            ImmSetCandidateWindow(himc, &cand);
+            ImmReleaseContext(hwnd, himc);
+        }
+
+        void syncBridgeStateOnUiThread(HWND hwnd, bool forceFocusIme) {
+            bool inWorld   = false;
+            bool textInput = false;
+            HWND emuHwnd   = nullptr;
+            {
+                std::lock_guard lock(mutex_);
+                inWorld   = gameInWorld_;
+                textInput = textInputActive_;
+                emuHwnd   = targetEmuHwnd_;
+            }
+
+            if (inWorld && emuHwnd != nullptr && IsWindow(emuHwnd)) {
+                if (keyboardHook_ == nullptr) {
+                    keyboardHook_ = SetWindowsHookExW(
+                        WH_KEYBOARD_LL,
+                        &EmulatorGameInputBridge::lowLevelKeyboardProc,
+                        GetModuleHandleW(nullptr),
+                        0
+                    );
+                }
+            } else {
+                if (keyboardHook_ != nullptr) {
+                    UnhookWindowsHookEx(keyboardHook_);
+                    keyboardHook_ = nullptr;
+                }
+                releaseAllHeldKeysIfNeeded();
+            }
+
+            const HWND fgHwnd = GetForegroundWindow();
+            HWND dummyEmu     = nullptr;
+            HWND dummyIme     = nullptr;
+            bool isImeFg      = false;
+            const bool activeFg = isEmulatorOrBridgeForeground(fgHwnd, dummyEmu, dummyIme, isImeFg);
+
+            if (!activeFg) {
+                releaseAllHeldKeysIfNeeded();
+            }
+
+            // 检测鼠标左键在模拟器画面内点击松开：立即通知宿主核验游戏是否通过触屏打开/关闭了聊天框
+            const bool lBtnNow = (GetAsyncKeyState(GetSystemMetrics(SM_SWAPBUTTON) != 0 ? VK_RBUTTON : VK_LBUTTON) & 0x8000) != 0;
+            if (wasMouseDown_ && !lBtnNow && inWorld && emuHwnd != nullptr && IsWindow(emuHwnd)) {
+                POINT pt{};
+                RECT  emuRc{};
+                if (GetCursorPos(&pt) && GetWindowRect(emuHwnd, &emuRc) && PtInRect(&emuRc, pt)) {
+                    lastEmuClickReleaseTick_ = GetTickCount64();
+                    pushEvent({{"kind", "sync_state"}});
+                }
+            }
+            wasMouseDown_ = lBtnNow;
+
+            if (inWorld && textInput && emuHwnd != nullptr && IsWindow(emuHwnd)) {
+                releaseAllHeldKeysIfNeeded();
+                RECT emuRc{};
+                GetWindowRect(emuHwnd, &emuRc);
+                const int bridgeX = emuRc.left + 28;
+                const int bridgeY = std::max<int>(emuRc.top + 16, emuRc.bottom - 52);
+
+                if (GetWindow(hwnd, GW_OWNER) != emuHwnd) {
+                    SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(emuHwnd));
+                }
+                if (!imeContextEnabled_) {
+                    ImmAssociateContextEx(hwnd, nullptr, IACE_DEFAULT);
+                    imeContextEnabled_ = true;
+                }
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOP,
+                    bridgeX,
+                    bridgeY,
+                    1,
+                    1,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW
+                );
+                const ULONGLONG nowTick = GetTickCount64();
+                const bool clickSettled = !lBtnNow && (nowTick - lastEmuClickReleaseTick_) >= 120;
+                if ((activeFg && !isImeFg && clickSettled) || forceFocusIme) {
+                    focusWindowWithThreadAttach(hwnd);
+                    positionImeCandidateNearChat(hwnd);
+                }
+            } else {
+                imeComposing_       = false;
+                pendingHighSurrogate_ = 0;
+                if (imeContextEnabled_) {
+                    ImmAssociateContext(hwnd, nullptr);
+                    imeContextEnabled_ = false;
+                }
+                if (IsWindowVisible(hwnd)) {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+                // 退出聊天框回到游戏世界时：若焦点刚在 IME 桥窗口上，无缝归还给模拟器窗口以便立即按 WASD 移动
+                if (isImeFg && inWorld && emuHwnd != nullptr && IsWindow(emuHwnd)) {
+                    focusWindowWithThreadAttach(emuHwnd);
+                }
+            }
+        }
+
+        static LRESULT CALLBACK imeBridgeWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+            auto& self = instance();
+            switch (msg) {
+                case WM_EMU_INPUT_SYNC_STATE:
+                    self.syncBridgeStateOnUiThread(hwnd, wParam != 0);
+                    return 0;
+                case WM_EMU_INPUT_SHUTDOWN:
+                    DestroyWindow(hwnd);
+                    return 0;
+                case WM_TIMER:
+                    if (wParam == EMU_INPUT_TIMER_ID) {
+                        self.syncBridgeStateOnUiThread(hwnd, false);
+                    }
+                    return 0;
+                case WM_IME_STARTCOMPOSITION:
+                    self.imeComposing_ = true;
+                    self.positionImeCandidateNearChat(hwnd);
+                    break;
+                case WM_IME_COMPOSITION:
+                    self.positionImeCandidateNearChat(hwnd);
+                    break;
+                case WM_IME_ENDCOMPOSITION:
+                    self.imeComposing_ = false;
+                    break;
+                case WM_CHAR: {
+                    const auto ch = static_cast<wchar_t>(wParam);
+                    if (ch >= 0xD800 && ch <= 0xDBFF) {
+                        self.pendingHighSurrogate_ = ch;
+                        return 0;
+                    }
+                    std::wstring wbuf;
+                    if (ch >= 0xDC00 && ch <= 0xDFFF) {
+                        if (self.pendingHighSurrogate_ != 0) {
+                            wbuf.push_back(self.pendingHighSurrogate_);
+                            wbuf.push_back(ch);
+                        }
+                        self.pendingHighSurrogate_ = 0;
+                    } else {
+                        self.pendingHighSurrogate_ = 0;
+                        if (ch >= 32 && ch != 127) {
+                            wbuf.push_back(ch);
+                        }
+                    }
+                    if (!wbuf.empty()) {
+                        const std::string utf8 = wideToUtf8(wbuf);
+                        if (!utf8.empty()) {
+                            self.pushEvent({{"kind", "text"}, {"text", utf8}});
+                        }
+                    }
+                    return 0;
+                }
+                case WM_KEYDOWN:
+                case WM_SYSKEYDOWN: {
+                    if (self.imeComposing_ || wParam == VK_PROCESSKEY) {
+                        break;
+                    }
+                    const DWORD vk   = static_cast<DWORD>(wParam);
+                    const bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+                    const bool ctrl  = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+                    const bool alt   = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+
+                    if (ctrl && !alt) {
+                        if (vk == 'V') {
+                            const std::string clipText = readClipboardUtf8Text(hwnd);
+                            if (!clipText.empty()) {
+                                self.pushEvent({{"kind", "text"}, {"text", clipText}});
+                            }
+                            return 0;
+                        }
+                        if (vk == 'A' || vk == 'C' || vk == 'X') {
+                            const char* mapped = mapWin32KeyToGameKeyName(vk, 0, 0);
+                            if (mapped != nullptr) {
+                                self.pushEvent({
+                                    {"kind", "key"},
+                                    {"key", mapped},
+                                    {"action", "press"},
+                                    {"shift", shift},
+                                    {"ctrl", true},
+                                    {"alt", false},
+                                });
+                            }
+                            return 0;
+                        }
+                    }
+
+                    // 编辑控制与导航键直通连接器（可打印字符统一交给 TranslateMessage -> WM_CHAR 避免重复上屏）
+                    switch (vk) {
+                        case VK_RETURN:
+                        case VK_ESCAPE:
+                        case VK_BACK:
+                        case VK_DELETE:
+                        case VK_TAB:
+                        case VK_UP:
+                        case VK_DOWN:
+                        case VK_LEFT:
+                        case VK_RIGHT:
+                        case VK_HOME:
+                        case VK_END: {
+                            const char* mapped = mapWin32KeyToGameKeyName(vk, 0, 0);
+                            if (mapped != nullptr) {
+                                self.pushEvent({
+                                    {"kind", "key"},
+                                    {"key", mapped},
+                                    {"action", "press"},
+                                    {"shift", shift},
+                                    {"ctrl", ctrl},
+                                    {"alt", alt},
+                                });
+                            }
+                            return 0;
+                        }
+                        default:
+                            break;
+                    }
+                    break;
+                }
+                case WM_DESTROY:
+                    KillTimer(hwnd, EMU_INPUT_TIMER_ID);
+                    if (self.keyboardHook_ != nullptr) {
+                        UnhookWindowsHookEx(self.keyboardHook_);
+                        self.keyboardHook_ = nullptr;
+                    }
+                    self.releaseAllHeldKeysIfNeeded();
+                    PostQuitMessage(0);
+                    return 0;
+                default:
+                    break;
+            }
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+
+        void uiThreadMain() {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            HINSTANCE hInst = GetModuleHandleW(nullptr);
+
+            WNDCLASSEXW wc{};
+            wc.cbSize        = sizeof(wc);
+            wc.lpfnWndProc   = &EmulatorGameInputBridge::imeBridgeWndProc;
+            wc.hInstance     = hInst;
+            wc.lpszClassName = IME_BRIDGE_CLASS_NAME;
+            RegisterClassExW(&wc);
+
+            HWND hwnd = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW,
+                IME_BRIDGE_CLASS_NAME,
+                L"",
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                nullptr,
+                nullptr,
+                hInst,
+                nullptr
+            );
+            if (hwnd != nullptr) {
+                SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
+                ImmAssociateContext(hwnd, nullptr);
+                imeContextEnabled_ = false;
+            }
+
+            {
+                std::lock_guard lock(mutex_);
+                imeHwnd_ = hwnd;
+                if (hwnd == nullptr) {
+                    threadRunning_ = false;
+                }
+            }
+            readyCv_.notify_all();
+
+            if (hwnd == nullptr) {
+                return;
+            }
+
+            SetTimer(hwnd, EMU_INPUT_TIMER_ID, 50, nullptr);
+            syncBridgeStateOnUiThread(hwnd, false);
+
+            MSG msg{};
+            while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            if (keyboardHook_ != nullptr) {
+                UnhookWindowsHookEx(keyboardHook_);
+                keyboardHook_ = nullptr;
+            }
+            {
+                std::lock_guard lock(mutex_);
+                imeHwnd_       = nullptr;
+                threadRunning_ = false;
+            }
+            readyCv_.notify_all();
+        }
+
+        std::mutex                      mutex_;
+        std::mutex                      threadMutex_;
+        std::condition_variable         readyCv_;
+        std::thread                     worker_;
+        bool                            threadRunning_            = false;
+        bool                            shuttingDown_             = false;
+        bool                            gameInWorld_              = false;
+        bool                            textInputActive_          = false;
+        HWND                            targetEmuHwnd_            = nullptr;
+        DWORD                           targetEmuPid_             = 0;
+        HWND                            imeHwnd_                  = nullptr;
+        HHOOK                           keyboardHook_             = nullptr;
+        bool                            imeContextEnabled_        = false;
+        bool                            imeComposing_             = false;
+        wchar_t                         pendingHighSurrogate_     = 0;
+        bool                            wasMouseDown_             = false;
+        ULONGLONG                       lastEmuClickReleaseTick_  = 0;
+        std::array<bool, 256>           heldVks_{};
+
+        std::mutex                      eventMutex_;
+        std::condition_variable         eventCv_;
+        std::deque<nlohmann::json>      events_;
+        std::atomic<bool>               shuttingDownFlag_{false};
+    };
+
+    void syncEmulatorInputBridgeTarget(HWND emuHwnd, DWORD emuPid) {
+        EmulatorGameInputBridge::instance().updateTargetWindow(emuHwnd, emuPid);
+    }
 
 #endif
 
@@ -1650,9 +2648,37 @@ extern "C" void mcdk_api_emu_set_loading_status(const char* status_utf8) noexcep
     }
 }
 
+extern "C" void mcdk_api_emu_set_game_input_state(int game_in_world, int text_input_active) noexcept {
+    try {
+#ifdef _WIN32
+        EmulatorGameInputBridge::instance().setGameInputState(game_in_world != 0, text_input_active != 0);
+#else
+        (void)game_in_world;
+        (void)text_input_active;
+#endif
+    } catch (...) {
+    }
+}
+
+extern "C" const char* mcdk_api_emu_wait_input_events_json(int wait_timeout_ms) noexcept {
+    thread_local std::string tlsEventsJson;
+    try {
+#ifdef _WIN32
+        tlsEventsJson = EmulatorGameInputBridge::instance().waitEventsJson(wait_timeout_ms);
+#else
+        (void)wait_timeout_ms;
+        tlsEventsJson = "[]";
+#endif
+    } catch (...) {
+        tlsEventsJson = "[]";
+    }
+    return tlsEventsJson.c_str();
+}
+
 extern "C" void mcdk_api_emu_shutdown(void) noexcept {
     try {
 #ifdef _WIN32
+        EmulatorGameInputBridge::instance().shutdown();
         EmulatorStopOverlay::instance().shutdown();
 #endif
     } catch (...) {

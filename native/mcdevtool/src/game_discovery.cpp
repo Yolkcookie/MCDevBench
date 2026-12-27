@@ -21,7 +21,10 @@ namespace {
 
         std::vector<std::string> drives;
         for (char* current = buffer; *current != '\0'; current += std::strlen(current) + 1) {
-            drives.emplace_back(current);
+            // 仅扫描本地固定磁盘（DRIVE_FIXED），避免访问断线网络映射盘（DRIVE_REMOTE）或光驱阻塞线程
+            if (GetDriveTypeA(current) == DRIVE_FIXED) {
+                drives.emplace_back(current);
+            }
         }
         return drives;
     }

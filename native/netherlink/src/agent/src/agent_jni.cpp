@@ -438,7 +438,7 @@ public:
         nl::agent::addGameMethods(*methods, hub_, [this] { return statusOnIo(); });
         // 游戏生命周期由 Java 的 AgentController 负责（启动 :game、会话记录、保活锁）；
         // 截图要在 :game 进程里用 PixelCopy 抓窗口，也经 Java 转过去（结果写到 nl/outbox，PC 用 file.fetch 取回）
-        for (const char* method : {"game.launch", "game.stop", "game.shot"}) {
+        for (const char* method : {"game.launch", "game.stop", "game.shot", "game.stream.control"}) {
             (*methods)[method] = [this, name = std::string(method)](const json& params, const nl::link::RpcReply& reply) {
                 forwardToJava(name, params, reply);
             };
@@ -775,7 +775,18 @@ private:
             return;
         }
         jstring jMethod = env->NewStringUTF(method.c_str());
-        jstring jParams = env->NewStringUTF(params.dump(-1, ' ', true, json::error_handler_t::replace).c_str());
+        jstring jParams = jMethod != nullptr
+                            ? env->NewStringUTF(params.dump(-1, ' ', true, json::error_handler_t::replace).c_str())
+                            : nullptr;
+        if (jMethod == nullptr || jParams == nullptr || env->ExceptionCheck()) {
+            if (jMethod != nullptr) env->DeleteLocalRef(jMethod);
+            if (jParams != nullptr) env->DeleteLocalRef(jParams);
+            if (env->ExceptionCheck()) {
+                env->ExceptionDescribe();
+                env->ExceptionClear();
+            }
+            return;
+        }
         env->CallStaticVoidMethod(gBridge, gOnRuntimeEvent, jMethod, jParams);
         env->DeleteLocalRef(jMethod);
         env->DeleteLocalRef(jParams);
@@ -792,10 +803,22 @@ private:
             reply(nl::makeError(nl::ErrorCode::internal_error, "The agent's Java side is not available"));
             return;
         }
+        jstring jMethod = env->NewStringUTF(method.c_str());
+        jstring jParams = jMethod != nullptr
+                            ? env->NewStringUTF(params.dump(-1, ' ', true, json::error_handler_t::replace).c_str())
+                            : nullptr;
+        if (jMethod == nullptr || jParams == nullptr || env->ExceptionCheck()) {
+            if (jMethod != nullptr) env->DeleteLocalRef(jMethod);
+            if (jParams != nullptr) env->DeleteLocalRef(jParams);
+            if (env->ExceptionCheck()) {
+                env->ExceptionDescribe();
+                env->ExceptionClear();
+            }
+            reply(nl::makeError(nl::ErrorCode::internal_error, "Out of memory allocating JNI request strings"));
+            return;
+        }
         const auto id    = ++nextJavaRequest_;
         javaPending_[id] = reply;
-        jstring jMethod  = env->NewStringUTF(method.c_str());
-        jstring jParams  = env->NewStringUTF(params.dump(-1, ' ', true, json::error_handler_t::replace).c_str());
         env->CallStaticVoidMethod(gBridge, gOnRequest, static_cast<jlong>(id), jMethod, jParams);
         env->DeleteLocalRef(jMethod);
         env->DeleteLocalRef(jParams);
@@ -830,6 +853,12 @@ std::string toString(JNIEnv* env, jstring text) {
         return {};
     }
     const char* chars = env->GetStringUTFChars(text, nullptr);
+    if (chars == nullptr) {
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+        return {};
+    }
     std::string value(chars);
     env->ReleaseStringUTFChars(text, chars);
     return value;
@@ -844,8 +873,14 @@ std::string toUtf8(JNIEnv* env, jstring text) {
     if (text == nullptr) {
         return {};
     }
-    const jsize   length = env->GetStringLength(text);
-    const jchar*  chars  = env->GetStringChars(text, nullptr);
+    const jsize  length = env->GetStringLength(text);
+    const jchar* chars  = env->GetStringChars(text, nullptr);
+    if (chars == nullptr) {
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+        return {};
+    }
     std::string   out;
     out.reserve(static_cast<std::size_t>(length));
     for (jsize index = 0; index < length; ++index) {

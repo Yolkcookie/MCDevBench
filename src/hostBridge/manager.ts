@@ -10,6 +10,7 @@ import {
 
 const INSTANCE_ID_KEY = 'hostBridge.instanceId';
 const PORT_KEY = 'hostBridge.port';
+const LEGACY_SECRET_CLEANED_KEY = 'hostBridge.legacySecretCleaned';
 const CREDENTIALS_KEY_PREFIX = 'mcdev-tools.hostBridge.credentials';
 const PRUNE_INTERVAL_MS = 10 * 60 * 1_000;
 
@@ -45,20 +46,40 @@ export class HostBridgeManager implements vscode.Disposable {
         this.pruneTimer.unref?.();
     }
 
+    /**
+     * 同步创建 HostBridgeManager，避免在扩展 activate() 关键路径上阻塞等待系统密钥环（Windows DPAPI）IPC。
+     */
+    public static createSync(
+        context: vscode.ExtensionContext,
+        configStore: McdevConfigStore
+    ): HostBridgeManager {
+        let instanceId = context.workspaceState.get<string>(INSTANCE_ID_KEY);
+        if (!instanceId) {
+            instanceId = crypto.randomUUID();
+            void context.workspaceState.update(INSTANCE_ID_KEY, instanceId);
+        }
+        if (context.workspaceState.get(PORT_KEY) !== undefined) {
+            void context.workspaceState.update(PORT_KEY, undefined);
+        }
+        if (!context.workspaceState.get<boolean>(LEGACY_SECRET_CLEANED_KEY, false)) {
+            const targetId = instanceId;
+            setTimeout(() => {
+                void context.secrets
+                    .delete(`${CREDENTIALS_KEY_PREFIX}.${targetId}`)
+                    .then(
+                        () => context.workspaceState.update(LEGACY_SECRET_CLEANED_KEY, true),
+                        () => undefined
+                    );
+            }, 2500).unref?.();
+        }
+        return new HostBridgeManager(context, configStore, instanceId);
+    }
+
     public static async create(
         context: vscode.ExtensionContext,
         configStore: McdevConfigStore
     ): Promise<HostBridgeManager> {
-        let instanceId = context.workspaceState.get<string>(INSTANCE_ID_KEY);
-        if (!instanceId) {
-            instanceId = crypto.randomUUID();
-            await context.workspaceState.update(INSTANCE_ID_KEY, instanceId);
-        }
-        await Promise.all([
-            context.workspaceState.update(PORT_KEY, undefined),
-            context.secrets.delete(`${CREDENTIALS_KEY_PREFIX}.${instanceId}`)
-        ]);
-        return new HostBridgeManager(context, configStore, instanceId);
+        return HostBridgeManager.createSync(context, configStore);
     }
 
     public onDidChange(listener: (snapshot: HostBridgeSnapshot) => void): DisposableLike {

@@ -1,5 +1,6 @@
 #include "netherlink/agent/game_session.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <fstream>
 #include <system_error>
@@ -71,6 +72,25 @@ void GameSessions::changed(const bool persist) {
     if (onChanged_) {
         onChanged_();
     }
+}
+
+void GameSessions::rememberRetiredSession(const std::string& sessionId) {
+    if (sessionId.empty()) {
+        return;
+    }
+    const auto existing = std::find(retiredSessions_.begin(), retiredSessions_.end(), sessionId);
+    if (existing != retiredSessions_.end()) {
+        retiredSessions_.erase(existing);
+    }
+    retiredSessions_.push_back(sessionId);
+    while (retiredSessions_.size() > kMaxRetiredSessions) {
+        retiredSessions_.pop_front();
+    }
+}
+
+bool GameSessions::isRetiredSession(const std::string& sessionId) const {
+    return !sessionId.empty()
+        && std::find(retiredSessions_.begin(), retiredSessions_.end(), sessionId) != retiredSessions_.end();
 }
 
 void GameSessions::addEvent(Session& target, const std::string& stage, const json& detail) {
@@ -172,6 +192,7 @@ std::string GameSessions::replaceLive(const std::string& reason, const std::stri
     if (!live()) {
         return {};
     }
+    rememberRetiredSession(session_->id);
     finishExit(*session_, reason, message, nullptr);
     changed();
     return session_->id;
@@ -186,6 +207,9 @@ void GameSessions::launched(const json& launch) {
     next.token     = text(launch, "runtime_token");
     next.phase     = kLaunching;
     next.startedAt = now_();
+    if (!next.id.empty()) {
+        std::erase(retiredSessions_, next.id);
+    }
     addEvent(next, "launch_requested", nullptr);
     session_ = std::move(next);
     changed();
@@ -207,6 +231,7 @@ json GameSessions::stop(const bool hasClient) {
     if (!live()) {
         return json{{"stopped", false}};
     }
+    rememberRetiredSession(session_->id);
     session_->stopRequested = true;
     addEvent(*session_, "stop_requested", nullptr);
     if (!hasClient) {
@@ -218,6 +243,7 @@ json GameSessions::stop(const bool hasClient) {
 
 void GameSessions::stopFallback(const std::string& sessionId) {
     if (current(sessionId) && session_->live()) {
+        rememberRetiredSession(sessionId);
         finishExit(*session_, "stopped", "已停止", nullptr);
         changed();
     }
@@ -226,6 +252,10 @@ void GameSessions::stopFallback(const std::string& sessionId) {
 // ---- 游戏进程 --------------------------------------------------------------
 
 json GameSessions::attach(const std::string& sessionId, const int pid, const std::function<std::string()>& openToken) {
+    // 已被显式 stop 或 replaceLive 终结的旧会话若因 Android AMS 栈顶恢复被意外重拉起，必须拒绝接管，防止篡夺新启动会话
+    if (isRetiredSession(sessionId)) {
+        return json{{"rejected", true}, {"reason", "retired"}, {"token", ""}, {"replaced", ""}};
+    }
     std::string replaced;
     if (!session_ || session_->id != sessionId || session_->phase == kExited) {
         if (live()) {

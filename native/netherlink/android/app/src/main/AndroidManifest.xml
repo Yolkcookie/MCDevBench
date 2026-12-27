@@ -132,11 +132,12 @@
             </intent-filter>
         </receiver>
 
-        <!-- 桌面 IDE 经 ADB 发起的纯后台唤醒与免界面静默配对接收器（全程不拉起 Activity，杜绝模拟器跳屏）。 -->
+        <!-- 桌面 IDE 经 ADB 发起的纯后台唤醒与免界面静默配对接收器（全程不拉起 Activity，杜绝模拟器跳屏；受 DUMP 权限保护仅允许 ADB shell 触发）。 -->
         <receiver
             android:name="dev.netherlink.agent.AdbControlReceiver"
             android:enabled="true"
             android:exported="true"
+            android:permission="android.permission.DUMP"
             android:process=":agent">
             <intent-filter>
                 <action android:name="dev.netherlink.agent.ADB_WAKE" />

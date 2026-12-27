@@ -62,6 +62,8 @@ export class ApkTranslatorManager implements vscode.Disposable {
 
     private coordinator?: ApkTranslatorCoordinator;
     private persistentAgentProcess?: cp.ChildProcess;
+    private initEnvTimer?: NodeJS.Timeout;
+    private localEnvInitialized = false;
     private bootAutoConnectChecked = false;
     private disposed = false;
 
@@ -98,7 +100,15 @@ export class ApkTranslatorManager implements vscode.Disposable {
 
     constructor(private readonly context: vscode.ExtensionContext) {
         this.reloadSavedSettings();
-        this.refreshLocalEnvironmentSync();
+        // 延迟至首屏激活之后再探测 ANGLE 目录与本地 base.apk 元数据，避免阻塞 VS Code 窗口启动
+        this.initEnvTimer = setTimeout(() => {
+            this.initEnvTimer = undefined;
+            if (!this.disposed && !this.localEnvInitialized) {
+                this.refreshLocalEnvironmentSync();
+                this.emitState();
+            }
+        }, 350);
+        this.initEnvTimer.unref?.();
     }
 
     public get isZh(): boolean {
@@ -117,7 +127,27 @@ export class ApkTranslatorManager implements vscode.Disposable {
         return this.deviceId;
     }
 
+    public getActiveGamePid(): number {
+        return this.gamePid;
+    }
+
+    /**
+     * 解析并返回当前动态转译器引擎宿主（nl_apk_host.exe / nemc-dev-runner.exe）的真实进程 PID。
+     */
+    public async ensureResolvedGamePid(): Promise<number> {
+        if (this.gamePid > 0 && isNlkGamePhaseLive(this.gamePhase)) {
+            return this.gamePid;
+        }
+        if (this.isSupported && this.shouldPollAgentDaemon()) {
+            await this.queryAgentDaemonStatus();
+        }
+        return this.gamePid > 0 ? this.gamePid : this.daemonPid;
+    }
+
     public getSnapshot(): ApkTranslatorSnapshot {
+        if (!this.localEnvInitialized) {
+            this.refreshLocalEnvironmentSync();
+        }
         const hostBinaryReady = this.checkHostBinariesExist();
         const effectiveRtDir = this.getEffectiveRuntimeDir();
         const gameRunning = isNlkGamePhaseLive(this.gamePhase);
@@ -171,9 +201,34 @@ export class ApkTranslatorManager implements vscode.Disposable {
         this.reloadSavedSettings();
         await this.migrateLegacyExternalApkSettingIfNeeded();
         this.refreshLocalEnvironmentSync();
-        await this.queryAgentDaemonStatus();
+        if (this.shouldPollAgentDaemon()) {
+            await this.queryAgentDaemonStatus();
+        }
         this.emitState();
         return this.getSnapshot();
+    }
+
+    /**
+     * 供后台周期性轮询调用的轻量状态同步：
+     * - 当转译器守护进程未运行且本地无 daemon.json 时零子进程、零磁盘扫描直接返回；
+     * - 仅在守护进程活跃时查询状态，且仅当关键状态字段变化时才触发事件重绘。
+     */
+    public async pollStatusIfActive(): Promise<void> {
+        if (this.disposed || !this.isSupported) {
+            return;
+        }
+        if (!this.localEnvInitialized) {
+            this.refreshLocalEnvironmentSync();
+        }
+        if (!this.shouldPollAgentDaemon()) {
+            return;
+        }
+        const prevKey = `${this.daemonRunning}|${this.daemonPid}|${this.gamePid}|${this.paired}|${this.online}|${this.gamePhase}|${this.windowVisible}`;
+        await this.queryAgentDaemonStatus();
+        const nextKey = `${this.daemonRunning}|${this.daemonPid}|${this.gamePid}|${this.paired}|${this.online}|${this.gamePhase}|${this.windowVisible}`;
+        if (prevKey !== nextKey) {
+            this.emitState();
+        }
     }
 
     /**
@@ -188,11 +243,17 @@ export class ApkTranslatorManager implements vscode.Disposable {
         await this.migrateLegacyExternalApkSettingIfNeeded();
         this.refreshLocalEnvironmentSync();
         if (!this.hasSavedPairingOnDisk() || !this.apkValid || (!this.angleReady && this.jitMode !== 'nemc')) {
-            await this.queryAgentDaemonStatus();
+            if (this.shouldPollAgentDaemon()) {
+                await this.queryAgentDaemonStatus();
+            }
             this.emitState();
             return;
         }
-        this.ensurePersistentAgentProcess();
+        await this.queryAgentDaemonStatus();
+        if (!this.daemonRunning) {
+            this.ensurePersistentAgentProcess();
+            await this.waitForAgentDaemonReady(4000);
+        }
         await this.runApkAgentCli(['start', ...this.buildCliConfigFlags()], 10_000).catch(() => null);
         await this.queryAgentDaemonStatus();
         this.emitState();
@@ -602,6 +663,10 @@ export class ApkTranslatorManager implements vscode.Disposable {
 
     public dispose(): void {
         this.disposed = true;
+        if (this.initEnvTimer) {
+            clearTimeout(this.initEnvTimer);
+            this.initEnvTimer = undefined;
+        }
         this.killPersistentAgentProcess();
         this.windowVisibleEmitter.dispose();
         this.stateEmitter.dispose();
@@ -695,6 +760,7 @@ export class ApkTranslatorManager implements vscode.Disposable {
     }
 
     private refreshLocalEnvironmentSync(): void {
+        this.localEnvInitialized = true;
         const angle = discoverAngleDirectory();
         this.angleReady = angle.ready;
         this.angleDir = angle.angleDir;
@@ -705,6 +771,18 @@ export class ApkTranslatorManager implements vscode.Disposable {
         this.apkDisplayName = managed.displayFileName;
         this.apkValid = managed.installed;
         this.apkSizeMB = managed.apkSizeMB;
+    }
+
+    private shouldPollAgentDaemon(): boolean {
+        if (this.daemonRunning || this.persistentAgentProcess) {
+            return true;
+        }
+        try {
+            const daemonJson = path.join(resolveDefaultApkTranslatorHomeDir(), 'daemon.json');
+            return fs.existsSync(daemonJson);
+        } catch {
+            return false;
+        }
     }
 
     private getEffectiveRuntimeDir(): string {

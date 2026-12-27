@@ -11,11 +11,14 @@ import {
     ChangelogReleaseEntry,
     HIDE_CHANGELOG_ON_UPDATE_SETTING_KEY,
     LAST_SEEN_CHANGELOG_VERSION_KEY,
+    LAST_UPGRADED_CHANGELOG_RANGE_KEY,
+    UpgradedChangelogRangeRecord,
     evaluateAutoOpenChangelogOnActivate,
     parseChangelogMarkdown,
-    selectCurrentVersionChangelogEntry,
+    selectVisibleChangelogEntries,
 } from './changelogCore';
 import { MCDEVBENCH_RELEASES_URL } from './updateChecker';
+import { getNonce } from '../utils';
 
 let activeChangelogPanel: vscode.WebviewPanel | undefined;
 let dismissedUpgradeBannerVersionInSession: string | undefined;
@@ -62,19 +65,48 @@ export async function checkAndAutoOpenChangelogOnActivate(options: {
         previousBrandNotifiedVersion,
     });
 
+    if (decision.previousVersion && decision.previousVersion !== currentVersion) {
+        const rangeRecord: UpgradedChangelogRangeRecord = {
+            forVersion: currentVersion,
+            fromVersion: decision.previousVersion,
+        };
+        await context.globalState.update(LAST_UPGRADED_CHANGELOG_RANGE_KEY, rangeRecord);
+    }
+
     if (lastSeenVersion !== currentVersion) {
         await context.globalState.update(LAST_SEEN_CHANGELOG_VERSION_KEY, currentVersion);
     }
 
     if (decision.shouldOpen) {
         const entries = readChangelogEntries(context.extensionPath);
-        if (selectCurrentVersionChangelogEntry(entries, currentVersion)) {
+        if (selectVisibleChangelogEntries(entries, currentVersion, decision.previousVersion).length > 0) {
             openChangelogPanel(context, {
                 updatedFromVersion: decision.previousVersion,
                 openedByAutoUpgrade: true,
             });
         }
     }
+}
+
+function resolveEffectiveUpdatedFromVersion(
+    context: vscode.ExtensionContext,
+    currentVersion: string,
+    explicitUpdatedFrom?: string
+): string | undefined {
+    if (explicitUpdatedFrom && explicitUpdatedFrom.trim()) {
+        return explicitUpdatedFrom.trim();
+    }
+    const saved = context.globalState.get<UpgradedChangelogRangeRecord | undefined>(LAST_UPGRADED_CHANGELOG_RANGE_KEY);
+    if (
+        saved &&
+        typeof saved.forVersion === 'string' &&
+        typeof saved.fromVersion === 'string' &&
+        saved.forVersion.trim() === currentVersion &&
+        saved.fromVersion.trim() !== currentVersion
+    ) {
+        return saved.fromVersion.trim();
+    }
+    return undefined;
 }
 
 /**
@@ -90,16 +122,17 @@ export function openChangelogPanel(
     const isZh = vscode.env.language.toLowerCase().startsWith('zh');
     const title = isZh ? 'MCDevBench 更新日志' : 'MCDevBench Changelog';
     const currentVersion = getCurrentExtensionVersion();
-
-    if (!options?.openedByAutoUpgrade) {
-        // 用户主动手动打开时无需重复显示自动升级横幅
-    }
+    const effectiveUpdatedFrom = resolveEffectiveUpdatedFromVersion(
+        context,
+        currentVersion,
+        options?.updatedFromVersion
+    );
 
     const collectState = () => ({
         hideChangelogOnUpdate: getMcdevSetting<boolean>(HIDE_CHANGELOG_ON_UPDATE_SETTING_KEY, false) === true,
         showUpgradeBanner:
             Boolean(options?.openedByAutoUpgrade) && dismissedUpgradeBannerVersionInSession !== currentVersion,
-        updatedFromVersion: options?.updatedFromVersion,
+        updatedFromVersion: effectiveUpdatedFrom,
     });
 
     if (activeChangelogPanel) {
@@ -131,6 +164,7 @@ export function openChangelogPanel(
     const entries = readChangelogEntries(context.extensionPath);
 
     panel.webview.html = buildChangelogHtml({
+        cspSource: panel.webview.cspSource,
         iconUri: iconUri.toString(),
         currentVersion,
         entries,
@@ -195,41 +229,43 @@ export function openChangelogPanel(
     });
 }
 
-function renderEntriesHtml(entries: readonly ChangelogReleaseEntry[], currentVersion: string): string {
-    const entry = selectCurrentVersionChangelogEntry(entries, currentVersion);
-    if (!entry) {
-        return `<div class="release-card is-current"><div class="empty-tip">当前为 v${escapeHtml(currentVersion)} 版本，暂无对应更新日志记录。</div></div>`;
+function renderEntriesHtml(visibleEntries: readonly ChangelogReleaseEntry[], currentVersion: string): string {
+    if (visibleEntries.length === 0) {
+        return `<div class="release-card"><div class="empty-tip">当前为 v${escapeHtml(currentVersion)} 版本，暂无对应更新日志记录。</div></div>`;
     }
 
-    const sectionsHtml = entry.sections
-        .map(sec => {
-            const itemsHtml = sec.items
-                .map(item => {
-                    if (item.label) {
-                        return `<li><span class="item-label">${escapeHtml(item.label)}：</span><span>${escapeHtml(item.text)}</span></li>`;
-                    }
-                    return `<li><span>${escapeHtml(item.text)}</span></li>`;
-                })
-                .join('');
-            return `
+    return visibleEntries
+        .map(entry => {
+            const sectionsHtml = entry.sections
+                .map(sec => {
+                    const itemsHtml = sec.items
+                        .map(item => {
+                            if (item.label) {
+                                return `<li><span class="item-label">${escapeHtml(item.label)}：</span><span>${escapeHtml(item.text)}</span></li>`;
+                            }
+                            return `<li><span>${escapeHtml(item.text)}</span></li>`;
+                        })
+                        .join('');
+                    return `
           <div class="release-section">
             <h3>${escapeHtml(sec.heading)}</h3>
             <ul>${itemsHtml}</ul>
           </div>`;
-        })
-        .join('');
+                })
+                .join('');
 
-    return `
-      <div class="release-card is-current">
+            return `
+      <div class="release-card">
         <div class="release-head">
           <div class="release-ver-group">
             <span class="release-ver">v${escapeHtml(entry.version)}</span>
-            <span class="current-tag">当前版本</span>
           </div>
           ${entry.date ? `<span class="release-date">${escapeHtml(entry.date)}</span>` : ''}
         </div>
         ${sectionsHtml}
       </div>`;
+        })
+        .join('\n');
 }
 
 function buildChangelogHtml(params: {
@@ -241,18 +277,28 @@ function buildChangelogHtml(params: {
         readonly showUpgradeBanner: boolean;
         readonly updatedFromVersion?: string;
     };
+    readonly cspSource: string;
 }): string {
-    const { iconUri, currentVersion, entries, initialState } = params;
+    const { cspSource, iconUri, currentVersion, entries, initialState } = params;
+    const nonce = getNonce();
     const initialJson = JSON.stringify(initialState).replace(/</g, '\\u003c');
-    const entriesHtml = renderEntriesHtml(entries, currentVersion);
+    const visibleEntries = selectVisibleChangelogEntries(entries, currentVersion, initialState.updatedFromVersion);
+    const entriesHtml = renderEntriesHtml(visibleEntries, currentVersion);
+    const subtitleText =
+        visibleEntries.length > 1
+            ? '简洁呈现自上次安装版本以来的全部未读更新与体验改进'
+            : '简洁呈现当前版本的核心功能更新与体验改进';
     const upgradeText = initialState.updatedFromVersion
-        ? `MCDevBench 已从 v${escapeHtml(initialState.updatedFromVersion)} 更新至 v${escapeHtml(currentVersion)}，以下是本版本的主要更新内容。`
+        ? visibleEntries.length > 1
+            ? `MCDevBench 已从 v${escapeHtml(initialState.updatedFromVersion)} 跨版本更新至 v${escapeHtml(currentVersion)}，以下汇总了本次跨越的 ${visibleEntries.length} 个版本的全部更新内容。`
+            : `MCDevBench 已从 v${escapeHtml(initialState.updatedFromVersion)} 更新至 v${escapeHtml(currentVersion)}，以下是本版本的主要更新内容。`
         : `MCDevBench 已更新至 v${escapeHtml(currentVersion)}，以下是本版本的主要更新内容。`;
 
     return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}'; style-src ${cspSource} 'unsafe-inline'; img-src ${cspSource} data:; font-src ${cspSource};" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>MCDevBench 更新日志</title>
 <style>
@@ -298,14 +344,6 @@ function buildChangelogHtml(params: {
     margin: 0;
     font-size: 18.5px;
     font-weight: 600;
-  }
-  .ver-badge {
-    font-size: 11.5px;
-    font-weight: 600;
-    padding: 1px 7px;
-    border-radius: 4px;
-    background: var(--vscode-badge-background);
-    color: var(--vscode-badge-foreground);
   }
   .save-toast {
     font-size: 11.5px;
@@ -411,11 +449,8 @@ function buildChangelogHtml(params: {
     padding: 18px 20px;
     border-radius: 8px;
     background: var(--vscode-sideBar-background);
-    border: 1px solid var(--vscode-panel-border, rgba(128,128,128,0.22));
+    border: 1px solid #2B2B2B;
     margin-bottom: 16px;
-  }
-  .release-card.is-current {
-    border-color: color-mix(in srgb, var(--vscode-focusBorder, #0078d4) 45%, var(--vscode-panel-border, rgba(128,128,128,0.22)));
   }
   .release-head {
     display: flex;
@@ -433,14 +468,6 @@ function buildChangelogHtml(params: {
   .release-ver {
     font-size: 15.5px;
     font-weight: 600;
-  }
-  .current-tag {
-    font-size: 11px;
-    font-weight: 500;
-    padding: 1px 7px;
-    border-radius: 4px;
-    color: var(--vscode-testing-iconPassed, #73c991);
-    background: color-mix(in srgb, var(--vscode-testing-iconPassed, #73c991) 15%, transparent);
   }
   .release-date {
     font-size: 12px;
@@ -479,10 +506,9 @@ function buildChangelogHtml(params: {
         <div>
           <div class="title-row">
             <h1>MCDevBench 更新日志</h1>
-            <span class="ver-badge">v${escapeHtml(currentVersion)}</span>
             <span id="saveToast" class="save-toast">已保存</span>
           </div>
-          <p class="subtitle">简洁呈现当前版本的核心功能更新与体验改进</p>
+          <p class="subtitle">${subtitleText}</p>
         </div>
       </div>
       <div class="header-right">
@@ -502,7 +528,7 @@ function buildChangelogHtml(params: {
     ${entriesHtml}
   </div>
 
-  <script>
+  <script nonce="${nonce}">
     const vscode = acquireVsCodeApi();
     let state = ${initialJson};
     let toastTimer = null;

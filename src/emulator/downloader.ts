@@ -457,11 +457,21 @@ async function downloadSingleStream(
         res.pipe(ws);
         ws.on('finish', () => {
             options.signal?.removeEventListener('abort', onAbort);
+            if (!res.complete || (totalBytes > 0 && downloaded !== totalBytes)) {
+                void fs.promises.rm(partFile, { force: true }).catch(() => undefined);
+                reject(
+                    new Error(
+                        `Incomplete HTTP response stream (${downloaded}/${totalBytes > 0 ? totalBytes : '?'} bytes)`
+                    )
+                );
+                return;
+            }
             resolve();
         });
         const fail = (err: Error) => {
             options.signal?.removeEventListener('abort', onAbort);
             ws.destroy();
+            void fs.promises.rm(partFile, { force: true }).catch(() => undefined);
             reject(err);
         };
         res.on('error', fail);

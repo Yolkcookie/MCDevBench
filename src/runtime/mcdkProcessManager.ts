@@ -30,6 +30,7 @@ export interface LaunchManagedMcdkOptions {
     env: NodeJS.ProcessEnv;
     closeOnExit: boolean;
     isDebug: boolean;
+    debugPort?: number;
     dockedByDefault: boolean;
 }
 
@@ -45,12 +46,18 @@ export interface ManagedSessionSnapshot {
     readonly startedAt: number;
     readonly docked: boolean;
     readonly isDebug: boolean;
+    readonly debugPort?: number;
     readonly lineCount: number;
 }
 
 export interface LogAppendEvent {
     readonly sessionId: string;
     readonly lines: readonly ParsedLogLine[];
+}
+
+export interface SessionRebindEvent {
+    readonly oldSessionId: string;
+    readonly newSessionId: string;
 }
 
 interface InternalManagedSession {
@@ -63,6 +70,7 @@ interface InternalManagedSession {
     startedAt: number;
     readonly closeOnExit: boolean;
     readonly isDebug: boolean;
+    readonly debugPort?: number;
     state: 'running' | 'exited';
     exitCode: number | null;
     docked: boolean;
@@ -80,6 +88,7 @@ export class McdkProcessManager implements vscode.Disposable {
     private readonly stateEmitter = new vscode.EventEmitter<readonly ManagedSessionSnapshot[]>();
     private readonly logAppendEmitter = new vscode.EventEmitter<LogAppendEvent>();
     private readonly logClearedEmitter = new vscode.EventEmitter<string>();
+    private readonly sessionReboundEmitter = new vscode.EventEmitter<SessionRebindEvent>();
     private readonly sessionCreatedEmitter = new vscode.EventEmitter<ManagedSessionSnapshot>();
     private readonly sessionExitedEmitter = new vscode.EventEmitter<ManagedSessionSnapshot>();
     private flushTimer?: NodeJS.Timeout;
@@ -89,6 +98,7 @@ export class McdkProcessManager implements vscode.Disposable {
     public readonly onDidChangeSessions = this.stateEmitter.event;
     public readonly onDidAppendLogs = this.logAppendEmitter.event;
     public readonly onDidClearLogs = this.logClearedEmitter.event;
+    public readonly onDidRebindSession = this.sessionReboundEmitter.event;
     public readonly onDidCreateSession = this.sessionCreatedEmitter.event;
     public readonly onDidExitSession = this.sessionExitedEmitter.event;
 
@@ -122,6 +132,9 @@ export class McdkProcessManager implements vscode.Disposable {
             startedAt: Date.now(),
             closeOnExit: options.closeOnExit,
             isDebug: options.isDebug,
+            ...(typeof options.debugPort === 'number' && options.debugPort > 0
+                ? { debugPort: options.debugPort }
+                : {}),
             state: 'running',
             exitCode: null,
             docked: options.dockedByDefault,
@@ -366,6 +379,7 @@ export class McdkProcessManager implements vscode.Disposable {
             session.externalStopHandler = onStop;
         }
         this.sessions.set(newId, session);
+        this.sessionReboundEmitter.fire({ oldSessionId: oldId, newSessionId: newId });
         this.emitSessionsChanged();
         return this.toSnapshot(session);
     }
@@ -536,6 +550,7 @@ export class McdkProcessManager implements vscode.Disposable {
         this.stateEmitter.dispose();
         this.logAppendEmitter.dispose();
         this.logClearedEmitter.dispose();
+        this.sessionReboundEmitter.dispose();
         this.sessionCreatedEmitter.dispose();
         this.sessionExitedEmitter.dispose();
     }
@@ -674,7 +689,7 @@ export class McdkProcessManager implements vscode.Disposable {
                     excess -= 1;
                     continue;
                 }
-                if (unfilteredCount > Math.max(MIN_PROTECTED_UNFILTERED_LINES, MAX_LOG_LINES_PER_SESSION)) {
+                if (unfilteredCount > Math.min(MIN_PROTECTED_UNFILTERED_LINES, MAX_LOG_LINES_PER_SESSION)) {
                     excess -= 1;
                     unfilteredCount -= 1;
                     continue;
@@ -732,6 +747,7 @@ export class McdkProcessManager implements vscode.Disposable {
             startedAt: session.startedAt,
             docked: session.docked,
             isDebug: session.isDebug,
+            ...(session.debugPort ? { debugPort: session.debugPort } : {}),
             lineCount: session.logs.length,
         };
     }

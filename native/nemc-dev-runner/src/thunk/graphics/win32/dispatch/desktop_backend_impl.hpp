@@ -36,6 +36,7 @@ public:
     void SetWindowTitle(std::string_view title) override;
     void SetWindowParked(bool parked) noexcept override;
     bool IsWindowParked() const noexcept override;
+    bool IsWindowOffscreen() const noexcept override;
     void ResizeParkedWindow(std::uint32_t w, std::uint32_t h) noexcept override;
     void EnableLoadingOverlay(bool enabled) noexcept override;
     void SetLoadingOverlayStage(const wchar_t* badge, const wchar_t* title, const wchar_t* detail,

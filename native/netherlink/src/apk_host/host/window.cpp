@@ -53,6 +53,18 @@ namespace apk {
         PostMessageW(hwnd, releaseWindow, 0, 0);
         ui.join();
     }
+    bool Window::isOffscreen() const {
+        if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd)) {
+            return true;
+        }
+        const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        const int vw = (std::max)(800, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+        RECT      rc{};
+        if (!GetWindowRect(hwnd, &rc)) {
+            return true;
+        }
+        return rc.left >= (vx + vw + 40);
+    }
     void Window::setParked(bool parked) {
         if (hwnd) PostMessageW(hwnd, setParkedMsg, parked ? 1 : 0, 0);
     }
@@ -247,7 +259,12 @@ namespace apk {
         HGDIOBJ oldFont = SelectObject(memDc, badgeFont);
         SetTextColor(memDc, RGB(79, 193, 255));
         RECT topLeftRc{cardLeft + padX, curY, cardLeft + cardW - padX, curY + S(20)};
-        DrawTextW(memDc, L"APK Translator \xB7 ARM64 \x2192 x64", -1, &topLeftRc, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        const bool isZhLocale = (PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_CHINESE);
+        const bool isDualLane = dualLaneMode_.load(std::memory_order_acquire);
+        const wchar_t* engineBadge = isDualLane
+            ? (isZhLocale ? L"APK Translator \xB7 \x53cc\x8def\x5e76\x884c" : L"APK Translator \xB7 Dual-Lane Parallel")
+            : (isZhLocale ? L"APK Translator \xB7 \x5355\x8def\x517c\x5bb9" : L"APK Translator \xB7 Single-Lane Compatible");
+        DrawTextW(memDc, engineBadge, -1, &topLeftRc, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
         wchar_t metaText[96]{};
         swprintf_s(metaText, L"%s  \xB7  \x5df2\x7528\x65f6 %us", badge.c_str(), elapsedSec);
@@ -339,7 +356,7 @@ namespace apk {
         DeleteDC(memDc);
     }
     void Window::applyParkedClientSize(HWND h, int clientWidth, int clientHeight) {
-        if (!h || !IsWindow(h) || !isParked()) return;
+        if (!h || !IsWindow(h) || !isParked() || !isOffscreen()) return;
         const int targetW = (std::clamp(clientWidth, 480, 3840) + 1) & ~1;
         const int targetH = (std::clamp(clientHeight, 320, 2160) + 1) & ~1;
 
@@ -397,8 +414,9 @@ namespace apk {
         const int  curW      = (std::max)(480, int(cur.right - cur.left));
         const int  curH      = (std::max)(320, int(cur.bottom - cur.top));
         const bool offscreen = cur.left >= (vx + vw + 40);
+        const auto curStyle  = DWORD(GetWindowLongPtrW(h, GWL_STYLE));
 
-        if (!offscreen && !IsIconic(h)) {
+        if (!offscreen && !IsIconic(h) && (curStyle & WS_POPUP) == 0) {
             savedNormalRect = cur;
         }
 
@@ -426,8 +444,15 @@ namespace apk {
             syncLoadingOverlayGeometry(h);
         } else {
             parkedState.store(false, std::memory_order_release);
+            if (GetWindow(h, GW_OWNER) != nullptr) {
+                SetWindowLongPtrW(h, GWLP_HWNDPARENT, 0);
+            }
+            SetWindowRgn(h, nullptr, TRUE);
+            if ((curStyle & WS_POPUP) != 0 || (curStyle & WS_CAPTION) == 0) {
+                SetWindowLongPtrW(h, GWL_STYLE, LONG_PTR(normalStyle | WS_VISIBLE));
+            }
             LONG_PTR ex       = GetWindowLongPtrW(h, GWL_EXSTYLE);
-            LONG_PTR targetEx = (ex & ~LONG_PTR(WS_EX_TOOLWINDOW)) | LONG_PTR(WS_EX_APPWINDOW);
+            LONG_PTR targetEx = (ex & ~LONG_PTR(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) | LONG_PTR(WS_EX_APPWINDOW);
             if (ex != targetEx) SetWindowLongPtrW(h, GWL_EXSTYLE, targetEx);
             int targetW = (savedNormalRect.right - savedNormalRect.left) >= 480
                             ? int(savedNormalRect.right - savedNormalRect.left)
@@ -734,7 +759,7 @@ namespace apk {
         // 未捕获光标时（PE 触屏 UI 默认态）：左键点击与拖拽直接映射为原生 Android 触摸屏手势（指哪点哪 + 按住拖动 360° 转视角）
         if (!captured) {
             if (msg == WM_LBUTTONDOWN) {
-                if (inGame && !parkedState.load(std::memory_order_relaxed) && GetForegroundWindow() == h
+                if (inGame && !isOffscreen() && GetForegroundWindow() == h
                     && GetFocus() == h) {
                     grab(h);
                     eatClick = captured;

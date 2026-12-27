@@ -101,6 +101,7 @@ public class NlGameActivity extends com.mojang.minecraftpe.MainActivity {
             Bootstrap.record("on_create_failed", Bootstrap.error(error));
             throw error;
         }
+        GameKeyboard.configureActivityWindowSoftInput(this);
         Bootstrap.record("on_create_exit", Bootstrap.detail("finishing", isFinishing()));
         try {
             String worldId = getIntent().getStringExtra(GameContract.EXTRA_WORLD_ID);

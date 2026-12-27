@@ -178,7 +178,7 @@ export function getCurrentExtensionVersion(): string {
     } catch {
         // fallback below
     }
-    return '1.2.0';
+    return '1.4.0';
 }
 
 /**
@@ -943,13 +943,13 @@ export async function reconcileProjectMcdevJsonOnDisk(
     });
 
     if (parseErrors.length > 0 || !isPlainObject(parsed)) {
-        await fs.promises.rm(configPath, { force: true }).catch(() => undefined);
+        // 遇到用户手动编辑保存途中的临时语法错误或 Git 冲突标记时，严禁物理删除原文件，原样保留交由兼容诊断提示
         return {
-            action: 'cleaned_legacy',
-            configExists: false,
-            rawText: '',
+            action: removedOldBackupFile ? 'cleaned_legacy' : 'none',
+            configExists: true,
+            rawText,
             businessConfig: {},
-            removedLegacyV024: true,
+            removedLegacyV024: removedOldBackupFile,
             anomalyReason: 'json_syntax_error',
         };
     }

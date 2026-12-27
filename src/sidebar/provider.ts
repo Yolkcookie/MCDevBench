@@ -52,6 +52,7 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
     private _reviewProcess?: cp.ChildProcess;
     private _messageSubscription?: vscode.Disposable;
     private _gameCountPollTimer?: NodeJS.Timeout;
+    private _initialPollSetupTimer?: NodeJS.Timeout;
     private _quickRefreshTimers: NodeJS.Timeout[] = [];
     private _lastPostedGameCount?: number;
     private _gameCountRefreshInFlight = false;
@@ -205,6 +206,10 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
     }
 
     public dispose(): void {
+        if (this._initialPollSetupTimer) {
+            clearTimeout(this._initialPollSetupTimer);
+            this._initialPollSetupTimer = undefined;
+        }
         this._netherLinkManager?.setPollingActive('sidebar', false);
         this.stopGameCountTimer();
         this.clearQuickRefreshTimers();
@@ -228,11 +233,27 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
 
     private setupGameCountPolling(webviewView: vscode.WebviewView): void {
         this._visibilitySubscription?.dispose();
+        if (this._initialPollSetupTimer) {
+            clearTimeout(this._initialPollSetupTimer);
+            this._initialPollSetupTimer = undefined;
+        }
         if (webviewView.visible) {
-            this.startGameCountTimer();
-            this._netherLinkManager?.setPollingActive('sidebar', true);
+            // 延迟首轮原生进程快照与守护轮询，把 Webview 首帧 HTML/React 挂载与窗口启动渲染资源完全让给 UI
+            this._initialPollSetupTimer = setTimeout(() => {
+                this._initialPollSetupTimer = undefined;
+                if (this._view?.visible) {
+                    void this.refreshRunningGameCount(true);
+                    this.startGameCountTimer();
+                    this._netherLinkManager?.setPollingActive('sidebar', true);
+                }
+            }, 450);
+            this._initialPollSetupTimer.unref?.();
         }
         this._visibilitySubscription = webviewView.onDidChangeVisibility(() => {
+            if (this._initialPollSetupTimer) {
+                clearTimeout(this._initialPollSetupTimer);
+                this._initialPollSetupTimer = undefined;
+            }
             if (webviewView.visible) {
                 void this.refreshRunningGameCount(true);
                 this.startGameCountTimer();
@@ -268,17 +289,8 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
 
     private configureWebview(webview: vscode.Webview): void {
         const roots: vscode.Uri[] = [this._extensionUri];
-        const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
-        if (workspaceFolder) {
+        for (const workspaceFolder of vscode.workspace.workspaceFolders ?? []) {
             roots.push(workspaceFolder.uri);
-            try {
-                const parsed = path.parse(workspaceFolder.uri.fsPath);
-                if (parsed.root) {
-                    roots.push(vscode.Uri.file(parsed.root));
-                }
-            } catch {
-                // The extension root remains sufficient if the workspace root cannot be parsed.
-            }
         }
         webview.options = { enableScripts: true, localResourceRoots: roots };
     }
@@ -562,15 +574,24 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
 
     private async buildSkinPreviewUri(webview: vscode.Webview, filePath: string): Promise<string | undefined> {
         try {
+            if (!/\.png$/i.test(filePath)) {
+                return undefined;
+            }
             const st = await fs.promises.stat(filePath);
             if (!st.isFile()) {
                 return undefined;
             }
-            if (st.size <= 2 * 1024 * 1024) {
+            if (st.size <= 8 * 1024 * 1024) {
                 const buf = await fs.promises.readFile(filePath);
                 return `data:image/png;base64,${buf.toString('base64')}`;
             }
-            return webview.asWebviewUri(vscode.Uri.file(filePath)).toString();
+            const resolvedTarget = path.resolve(filePath);
+            const inWorkspace = (vscode.workspace.workspaceFolders ?? []).some(folder => {
+                const root = path.resolve(folder.uri.fsPath);
+                const rel = path.relative(root, resolvedTarget);
+                return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+            });
+            return inWorkspace ? webview.asWebviewUri(vscode.Uri.file(resolvedTarget)).toString() : undefined;
         } catch {
             return undefined;
         }
@@ -896,6 +917,13 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
                     sessionId,
                 });
             }),
+            this._processManager.onDidRebindSession(evt => {
+                void webview.postMessage({
+                    type: 'runtimeSessionRebound',
+                    oldSessionId: evt.oldSessionId,
+                    newSessionId: evt.newSessionId,
+                });
+            }),
             vscode.workspace.onDidChangeConfiguration(evt => {
                 if (!evt.affectsConfiguration(MCDEV_ROOT_SETTING_KEY)) {
                     return;
@@ -1070,7 +1098,6 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
                 type: 'netherlinkState',
                 snapshot: this._netherLinkManager.getSnapshot(),
             });
-            void this._netherLinkManager.refreshStatus(false);
         }
         if (this._mcpDeployManager) {
             const mcpCfg = snapshot.config.mcp_server_config;
@@ -1090,7 +1117,6 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
                 state: this._pcDevpackUpdateManager.getState(),
             });
         }
-        void this.refreshRunningGameCount(true);
     }
 
     private async handleManualHotReload(msg: any): Promise<void> {
@@ -1373,6 +1399,9 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
         const action = typeof msg?.action === 'string' ? msg.action : '';
         try {
             switch (action) {
+                case 'ensurePreflight':
+                    await emu.ensurePreflightInitialized();
+                    break;
                 case 'refresh':
                     await emu.refreshEnvironment();
                     break;

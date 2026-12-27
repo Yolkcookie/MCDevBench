@@ -154,6 +154,7 @@ int wmain(int argc, wchar_t** argv) {
             // 优先创建窗口，使非隐藏模式启动第 0 秒即可显示桌面窗口与分步加载界面，无需等待大型 APK 解压完成
             apk::Graphics graphics(angle, false, 0, true, interval, cache, hiddenWindow);
             if (auto* w = graphics.nativeWindow()) {
+                w->setDualLaneMode(dual);
                 w->setLoadingStage(
                     L"\x9636\x6bb5 1/4",
                     L"\x6b63\x5728\x89e3\x6790\x5e76\x6302\x8f7d\x5f00\x53d1\x8005 APK \x8d44\x6e90\x5305...",

@@ -2,7 +2,7 @@
     "name": "mcdevbench",
     "displayName": "MCDevBench",
     "description": "网易《我的世界》ModSDK 多平台一体化 VS Code 研发工作台：集成本地 PC 启动、PE 真机投屏、Win64 APK 动态转译器、安卓模拟器、远程 PC 联调、双端热重载、UI/Python/原生性能调试、低配机模拟与 AI MCP 调试桥。",
-    "version": "1.2.0",
+    "version": "1.4.0",
     "license": "MIT AND BSD-3-Clause",
     "author": "Yolkcookie",
     "publisher": "Yolkcookie",
@@ -680,6 +680,7 @@
         "watch:webview": "cd webview && npm run dev",
         "build": "npm run compile && npm run compile:webview",
         "package": "vsce package",
+        "build:package": "node scripts/install-extension.js --package-only",
         "build:install": "node scripts/install-extension.js",
         "watch:install": "node scripts/install-extension.js --watch",
         "mcdk:build": "node scripts/build-mcdk-native.js",
@@ -691,7 +692,7 @@
         "native:build": "cmake --build native/tracy-bridge/build/x64-msvc-release",
         "native:test": "ctest --test-dir native/tracy-bridge/build/x64-msvc-release --output-on-failure",
         "native:install": "cmake --install native/tracy-bridge/build/x64-msvc-release",
-        "test:host-bridge": "npm run compile && node --test out/debugFunctions/parser.test.js out/hostBridge/protocol.test.js out/hostBridge/uiDebugger.test.js out/hostBridge/latestOperationQueue.test.js out/hostBridge/pythonProfiler.test.js out/hostBridge/pythonProfilerReport.test.js out/hostBridge/pythonMemoryProfiler.test.js out/hostBridge/pythonMemoryProfilerReport.test.js out/hostBridge/nativeProfilerPortDiscovery.test.js out/hostBridge/nativeProfilerCapture.test.js out/hostBridge/nativeProfilerReport.test.js out/debugger/ptvsd/buildIdentity.test.js out/debugger/ptvsd/processDetector.test.js out/utils/mcdevDirectory.test.js out/utils/tempCacheCleaner.test.js out/utils/remoteUri.test.js out/world/levelDatGameRules.test.js out/config/logFilterRules.test.js out/config/mcdevCompatibility.test.js out/config/versionFingerprint.test.js out/runtime/logParser.test.js out/netherlink/protocol.test.js out/netherlink/launchProgress.test.js out/netherlink/streamServer.test.js out/emulator/emulatorCore.test.js out/translator/translatorCore.test.js out/perfLimiter/perfLimiter.test.js out/update/updateChecker.test.js out/update/changelogCore.test.js out/update/pcDevpackUpdateChecker.test.js out/mcp/mcpDeployManager.test.js",
+        "test:host-bridge": "npm run compile && node --test out/debugFunctions/parser.test.js out/hostBridge/protocol.test.js out/hostBridge/uiDebugger.test.js out/hostBridge/latestOperationQueue.test.js out/hostBridge/pythonProfiler.test.js out/hostBridge/pythonProfilerReport.test.js out/hostBridge/pythonMemoryProfiler.test.js out/hostBridge/pythonMemoryProfilerReport.test.js out/hostBridge/nativeProfilerPortDiscovery.test.js out/hostBridge/nativeProfilerCapture.test.js out/hostBridge/nativeProfilerReport.test.js out/debugger/ptvsd/buildIdentity.test.js out/debugger/ptvsd/processDetector.test.js out/utils/mcdevDirectory.test.js out/utils/tempCacheCleaner.test.js out/utils/remoteUri.test.js out/world/levelDatGameRules.test.js out/config/logFilterRules.test.js out/config/mcdevCompatibility.test.js out/config/versionFingerprint.test.js out/runtime/logParser.test.js out/netherlink/protocol.test.js out/netherlink/launchProgress.test.js out/netherlink/streamServer.test.js out/emulator/emulatorCore.test.js out/translator/translatorCore.test.js out/perfLimiter/perfLimiter.test.js out/update/updateChecker.test.js out/update/changelogCore.test.js out/update/pcDevpackUpdateChecker.test.js out/mcp/mcpDeployManager.test.js out/viewport/viewportGeometry.test.js",
         "lint": "eslint src --ext ts"
     },
     "dependencies": {

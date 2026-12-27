@@ -771,7 +771,15 @@ namespace MCDevTool::Style::Detail {
                 bool           abandoned             = false;
             };
 
-            CaptureWorker() { std::thread([this] { loop(); }).detach(); }
+            CaptureWorker() {
+                HMODULE pinnedSelf = nullptr;
+                GetModuleHandleExW(
+                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                    reinterpret_cast<LPCWSTR>(&CaptureWorker::run),
+                    &pinnedSelf
+                );
+                std::thread([this] { loop(); }).detach();
+            }
 
             static CaptureResult runFallbackOnCaller(HWND hwnd, CaptureOptions options) {
                 try {

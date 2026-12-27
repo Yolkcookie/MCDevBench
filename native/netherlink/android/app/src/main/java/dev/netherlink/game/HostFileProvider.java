@@ -182,8 +182,14 @@ public final class HostFileProvider extends ContentProvider {
     private static boolean isInsideAllowedRoots(File file, List<File> allowedRoots) {
         try {
             String canonical = file.getCanonicalPath();
-            // 拒绝访问存放配对私钥与凭据的 agent 内部敏感目录
-            if (canonical.contains("/no_backup/") || canonical.contains("/shared_prefs/")) {
+            String name = file.getName();
+            // 拒绝访问存放配对私钥、连接凭据与设备标识的 agent 内部敏感目录及文件
+            if (canonical.contains("/no_backup/")
+                    || canonical.contains("/shared_prefs/")
+                    || canonical.contains("/files/agent/")
+                    || canonical.endsWith("/files/agent")
+                    || "pc-link.json".equals(name)
+                    || "device-id.txt".equals(name)) {
                 return false;
             }
             for (File root : allowedRoots) {

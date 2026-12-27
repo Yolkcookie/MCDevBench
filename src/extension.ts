@@ -11,6 +11,7 @@ import {
 import { prepareWorldGameRulesForLaunch } from './world/levelDatGameRules';
 import { McDevToolsSidebarProvider } from './sidebar';
 import { dynamicLibraryManager } from './native/dynamicLibraryManager';
+import { configureGameDiscoveryExtensionPath } from './native/gameDiscovery';
 import { GameDebuggerPanel, HostBridgeManager, PreparedHostBridgeLaunch } from './hostBridge';
 import { shutdownAllNativeProfilerCaptures } from './hostBridge/nativeProfilerCapture';
 import {
@@ -57,24 +58,14 @@ let mcpDeployManager: McpDeployManager | undefined;
 let extensionUpdateManager: ExtensionUpdateManager | undefined;
 let pcDevpackUpdateManager: PcDevpackUpdateManager | undefined;
 let activeSidebarProvider: McDevToolsSidebarProvider | undefined;
-let pcLaunchChain: Promise<void> = Promise.resolve();
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
     console.log('MCDevBench 扩展已激活');
     extensionContext = context;
+    configureGameDiscoveryExtensionPath(context.extensionPath);
 
-    // 1. 优先校验 VS Code 用户全局 settings.json 中的 "mcdev-bench" 版本指纹块（校验旧 "mcdev-tools" 指纹安全迁移或清理）
-    const globalReconcile = await verifyAndReconcileGlobalSettingsFingerprint(context);
-
-    void migrateLegacyGlobalLogFilterRules().catch((err) => {
-        console.warn('迁移旧版全局日志过滤规则失败:', err);
-    });
-
+    // 1. 首屏零 await 极速完成所有管理器构造、侧边栏视图、命令与调试器注册，绝不阻塞 VS Code 启动界面首帧渲染
     mcdevConfigStore = new McdevConfigStore();
-    // 2. 启动时立即校验当前已打开工作区的 .mcdev.json 版本指纹块（自动清理旧版 v0.2.4 数据并升级当前分支指纹键）
-    for (const folder of vscode.workspace.workspaceFolders ?? []) {
-        void mcdevConfigStore.getSnapshot(folder.uri.fsPath).catch(() => undefined);
-    }
     mcdkProcessManager = new McdkProcessManager(context.extensionPath);
     builtinEmulatorManager = new BuiltinEmulatorManager(context);
     apkTranslatorManager = new ApkTranslatorManager(context);
@@ -90,8 +81,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         netherLinkManager,
         mcdevConfigStore
     );
+    hostBridgeManager = HostBridgeManager.createSync(context, mcdevConfigStore);
+    gameViewportPanel.setHostBridgeManager(hostBridgeManager);
+    gameDebuggerPanel = new GameDebuggerPanel(context.extensionUri, hostBridgeManager, netherLinkManager);
+
     ptvsd.setPtvsdProcessManager(mcdkProcessManager);
     ptvsd.setProcessDetectorExtensionPath(context.extensionPath);
+    ptvsd.setViewportLaunchPreparer(() =>
+        gameViewportPanel ? gameViewportPanel.prepareForEmbeddedPcLaunch() : Promise.resolve(() => undefined)
+    );
     context.subscriptions.push(
         mcdevConfigStore,
         mcdkProcessManager,
@@ -101,7 +99,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         extensionUpdateManager,
         pcDevpackUpdateManager,
         netherLinkManager,
-        gameViewportPanel
+        gameViewportPanel,
+        hostBridgeManager,
+        gameDebuggerPanel
     );
 
     // 立即注册常驻侧边栏提供器，并开启隐藏时保留 Webview 上下文（切换其他插件面板不重置展开状态与输入）
@@ -111,7 +111,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         mcdkProcessManager,
         gameViewportPanel,
         netherLinkManager,
-        undefined,
+        hostBridgeManager,
         builtinEmulatorManager,
         mcpDeployManager,
         apkTranslatorManager,
@@ -176,39 +176,53 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         })
     );
 
-    hostBridgeManager = await HostBridgeManager.create(context, mcdevConfigStore);
-    context.subscriptions.push(hostBridgeManager);
-    sidebarProvider.setHostBridgeManager(hostBridgeManager);
-    gameDebuggerPanel = new GameDebuggerPanel(context.extensionUri, hostBridgeManager, netherLinkManager);
-    context.subscriptions.push(gameDebuggerPanel);
-
-    // 注册保留的核心命令（顶栏按钮与 Ctrl+F5 快捷键）
+    // 注册保留的核心命令（顶栏按钮与 Ctrl+F5 快捷键）与调试提供者
     registerCommands(context);
-    
-    // 注册调试配置提供者（ptvsd 与 mcdbg.exe）
     registerDebugProviders(context);
-    
-    // 监听调试会话结束事件
     registerDebugSessionListener(context);
 
-    // 启动 MCDevBench 扩展自身与 PC 开发包版本检查（每次启动 + 每隔 30 分钟 ETag 条件轮询，发现扩展新版本时弹出 VS Code 通知）
-    extensionUpdateManager.start();
-    pcDevpackUpdateManager.start();
+    // 2. 将磁盘配置指纹校准、旧版迁移、更新日志检测与在线版本检查全部错峰延后到后台异步执行，让出 VS Code 首屏渲染帧
+    let cancelled = false;
+    const deferredBootTimer = setTimeout(() => {
+        if (cancelled) {
+            return;
+        }
+        void (async () => {
+            const globalReconcile = await verifyAndReconcileGlobalSettingsFingerprint(context);
+            if (cancelled) {
+                return;
+            }
+            void migrateLegacyGlobalLogFilterRules().catch(err => {
+                console.warn('迁移旧版全局日志过滤规则失败:', err);
+            });
+            for (const folder of vscode.workspace.workspaceFolders ?? []) {
+                void mcdevConfigStore?.getSnapshot(folder.uri.fsPath).catch(() => undefined);
+            }
 
-    // 检测是否刚完成新版本更新（若已升级至更高版本且未关闭自动展示，则在 VS Code 中自动打开更新日志页面）
-    const previousBrandNotifiedVersion = context.globalState.get<string>(BRAND_MIGRATION_NOTIFIED_KEY, '');
-    void checkAndAutoOpenChangelogOnActivate({
-        context,
-        globalReconcile,
-        previousBrandNotifiedVersion,
-    });
+            // 启动 MCDevBench 扩展自身与 PC 开发包版本检查（内部自带错峰延迟 timer）
+            extensionUpdateManager?.start();
+            pcDevpackUpdateManager?.start();
 
-    // 检测旧版升级或冲突扩展并提示更新至新版 MCDevBench
-    void checkAndNotifyLegacyUpgradeOnActivate({
-        context,
-        globalReconcile,
-        netherLinkManager,
-        configStore: mcdevConfigStore,
+            const previousBrandNotifiedVersion = context.globalState.get<string>(BRAND_MIGRATION_NOTIFIED_KEY, '');
+            void checkAndAutoOpenChangelogOnActivate({
+                context,
+                globalReconcile,
+                previousBrandNotifiedVersion,
+            });
+            void checkAndNotifyLegacyUpgradeOnActivate({
+                context,
+                globalReconcile,
+                netherLinkManager,
+                configStore: mcdevConfigStore,
+            });
+        })();
+    }, 350);
+    deferredBootTimer.unref?.();
+    context.subscriptions.push({
+        dispose: () => {
+            cancelled = true;
+            clearTimeout(deferredBootTimer);
+        },
     });
 }
 
@@ -365,12 +379,10 @@ async function startDebugSession(): Promise<void> {
 }
 
 /**
- * 运行 mcdk.exe（串行化准备流程，防止快速连点覆写会话与配置）
+ * 运行 mcdk.exe（与断点调试启动共享同一串行准备队列，防止快速连点覆写会话与配置）
  */
 function runMcdk(options?: { forceHostBridge?: boolean }): Promise<void> {
-    const task = pcLaunchChain.then(() => runMcdkInternal(options));
-    pcLaunchChain = task.catch(() => undefined);
-    return task;
+    return ptvsd.enqueuePcLaunch(() => runMcdkInternal(options));
 }
 
 async function runMcdkInternal(options?: { forceHostBridge?: boolean }): Promise<void> {
@@ -452,6 +464,10 @@ async function runMcdkInternal(options?: { forceHostBridge?: boolean }): Promise
     }
 
     const embedByDefault = getMcdevSetting<boolean>('viewport.embedByDefault', true);
+    const releaseViewportPrewarm =
+        embedByDefault && gameViewportPanel
+            ? await gameViewportPanel.prepareForEmbeddedPcLaunch()
+            : undefined;
     const sessionLabel = mcdkProcessManager.allocateIndexedLabel(workspaceFolder.name);
 
     let launchedChild;
@@ -472,6 +488,8 @@ async function runMcdkInternal(options?: { forceHostBridge?: boolean }): Promise
             hostBridgeManager.releaseLaunch(bridgeLaunch.registrationId);
         }
         throw error;
+    } finally {
+        releaseViewportPrewarm?.();
     }
     postLaunchGameRulesSync?.();
     activeSidebarProvider?.scheduleGameCountRefresh();
@@ -488,6 +506,7 @@ export async function deactivate(): Promise<void> {
     const procManager = mcdkProcessManager;
     const bridgeManager = hostBridgeManager;
     const configStore = mcdevConfigStore;
+    ptvsd.setViewportLaunchPreparer(undefined);
     extensionUpdateManager = undefined;
     pcDevpackUpdateManager = undefined;
     activeSidebarProvider = undefined;

@@ -127,12 +127,13 @@ Result<std::uint64_t> DynarmicBackend::Impl::ExecuteAtDepth(
 
 #endif // NEMC_HAS_DYNARMIC
 
-DynarmicBackend::DynarmicBackend() : impl_(std::make_unique<Impl>()) {}
+DynarmicBackend::DynarmicBackend() : impl_(std::make_shared<Impl>()) {}
 
 DynarmicBackend::~DynarmicBackend() {
     RequestStopAllThreads();
     JoinAllThreads();
     FlushCodeCachePersistence();
+    impl_->backend_destroyed.store(true, std::memory_order_release);
 #ifdef NEMC_HAS_DYNARMIC
 #ifdef NEMC_HAS_SHARED_CODE_CACHE
     if (impl_->arena_alive) impl_->arena_alive->store(false, std::memory_order_release);
@@ -149,6 +150,8 @@ DynarmicBackend::~DynarmicBackend() {
         detail::FastmemVehRegistry::Instance().Release(impl_->arena);
         impl_->veh_acquired = false;
     }
+    impl_->arena = nullptr;
+    impl_->thunks = nullptr;
 }
 
 std::string DynarmicBackend::Name() const {

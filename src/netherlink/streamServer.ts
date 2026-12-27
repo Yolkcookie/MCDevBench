@@ -622,6 +622,8 @@ export class NetherLinkStreamServer {
         return tokenBufA.length === tokenBufB.length && crypto.timingSafeEqual(tokenBufA, tokenBufB);
     }
 
+    private startPromise?: Promise<NlkStreamEndpointInfo>;
+
     public async ensureStarted(): Promise<NlkStreamEndpointInfo> {
         if (this.disposed) {
             throw new Error('NetherLinkStreamServer is disposed');
@@ -633,48 +635,67 @@ export class NetherLinkStreamServer {
                 token: this.authToken,
             };
         }
+        if (this.startPromise) {
+            return this.startPromise;
+        }
 
-        const srv = http.createServer((req, res) => {
-            const remote = req.socket?.remoteAddress || '';
-            if (remote !== '127.0.0.1' && remote !== '::ffff:127.0.0.1' && remote !== '::1') {
-                res.writeHead(403);
-                res.end();
-                return;
-            }
-            if (this.customHttpHandler) {
-                try {
-                    const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
-                    if (this.customHttpHandler(req, res, parsedUrl)) {
-                        return;
-                    }
-                } catch {
-                    // fallthrough
+        const task = (async (): Promise<NlkStreamEndpointInfo> => {
+            const srv = http.createServer((req, res) => {
+                const remote = req.socket?.remoteAddress || '';
+                if (remote !== '127.0.0.1' && remote !== '::ffff:127.0.0.1' && remote !== '::1') {
+                    res.writeHead(403);
+                    res.end();
+                    return;
                 }
-            }
-            res.writeHead(426, { 'Content-Type': 'text/plain' });
-            res.end('Upgrade Required');
-        });
-
-        srv.on('upgrade', (req, socket, head) => {
-            void this.handleUpgrade(req, socket as net.Socket, head);
-        });
-
-        await new Promise<void>((resolve, reject) => {
-            srv.once('error', reject);
-            srv.listen(0, '127.0.0.1', () => {
-                srv.removeListener('error', reject);
-                resolve();
+                if (this.customHttpHandler) {
+                    try {
+                        const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
+                        if (this.customHttpHandler(req, res, parsedUrl)) {
+                            return;
+                        }
+                    } catch {
+                        // fallthrough
+                    }
+                }
+                res.writeHead(426, { 'Content-Type': 'text/plain' });
+                res.end('Upgrade Required');
             });
-        });
 
-        const addr = srv.address();
-        this.port = typeof addr === 'object' && addr ? addr.port : 0;
-        this.server = srv;
-        return {
-            wsUrl: `ws://127.0.0.1:${this.port}`,
-            port: this.port,
-            token: this.authToken,
-        };
+            srv.on('upgrade', (req, socket, head) => {
+                void this.handleUpgrade(req, socket as net.Socket, head);
+            });
+
+            await new Promise<void>((resolve, reject) => {
+                srv.once('error', reject);
+                srv.listen(0, '127.0.0.1', () => {
+                    srv.removeListener('error', reject);
+                    resolve();
+                });
+            });
+
+            if (this.disposed) {
+                srv.close();
+                throw new Error('NetherLinkStreamServer is disposed');
+            }
+
+            const addr = srv.address();
+            this.port = typeof addr === 'object' && addr ? addr.port : 0;
+            this.server = srv;
+            return {
+                wsUrl: `ws://127.0.0.1:${this.port}`,
+                port: this.port,
+                token: this.authToken,
+            };
+        })();
+
+        this.startPromise = task;
+        try {
+            return await task;
+        } finally {
+            if (this.startPromise === task) {
+                this.startPromise = undefined;
+            }
+        }
     }
 
     public dispose(): void {

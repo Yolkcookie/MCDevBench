@@ -85,11 +85,16 @@ namespace MCDevTool::Debug {
             std::shared_ptr<nlohmann::json> responseValue;
         };
 
+        struct ClientThreadSlot {
+            std::thread                        thread;
+            std::shared_ptr<std::atomic<bool>> finished;
+        };
+
         unsigned short                                      mPort      = 0;
         void*                                               mSocketPtr = nullptr;
         std::vector<void*>                                  mClients;
         std::optional<std::thread>                          mThread;
-        std::vector<std::thread>                            mClientThreads;
+        std::vector<ClientThreadSlot>                       mClientThreads;
         mutable std::mutex                                  mClientsMutex;
         std::mutex                                          mClientThreadsMutex;
         std::mutex                                          mSendMutex;

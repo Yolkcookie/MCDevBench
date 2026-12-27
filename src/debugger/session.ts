@@ -255,11 +255,16 @@ export async function startDebugSessionAndGetConfig(
             outputChannel.append(`[错误] ${data.toString()}`);
         });
 
+        let mcdbgExited = false;
+        let mcdbgExitCode: number | null = null;
         mcdbgProc.on('error', (err) => {
+            mcdbgExited = true;
             vscode.window.showErrorMessage(`启动失败: ${err.message}`);
         });
 
         mcdbgProc.on('exit', (code) => {
+            mcdbgExited = true;
+            mcdbgExitCode = code;
             if (code !== 0 && code !== null) {
                 outputChannel.appendLine(`mcdbg.exe 退出，退出码: ${code}`);
             }
@@ -269,7 +274,7 @@ export async function startDebugSessionAndGetConfig(
         // 等待调试端口可用
         progress.report({ message: `等待调试器就绪，端口: ${port}...` });
 
-        const portReady = await waitForPort(port, timeout, token);
+        const portReady = await waitForPort(port, timeout, token, () => mcdbgExited);
 
         if (token.isCancellationRequested) {
             mcdbgProc.kill();
@@ -278,8 +283,14 @@ export async function startDebugSessionAndGetConfig(
         }
 
         if (!portReady) {
-            vscode.window.showErrorMessage(`等待调试器超时 (${timeout/1000}秒)`);
-            mcdbgProc.kill();
+            if (mcdbgExited) {
+                vscode.window.showErrorMessage(
+                    `调试器进程在端口就绪前已退出${mcdbgExitCode !== null ? ` (退出码: ${mcdbgExitCode})` : ''}`
+                );
+            } else {
+                vscode.window.showErrorMessage(`等待调试器超时 (${timeout/1000}秒)`);
+                mcdbgProc.kill();
+            }
             return undefined;
         }
 

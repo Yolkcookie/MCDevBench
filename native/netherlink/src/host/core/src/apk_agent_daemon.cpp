@@ -342,12 +342,20 @@ public:
     PersistentHostClient(const PersistentHostClient&)            = delete;
     PersistentHostClient& operator=(const PersistentHostClient&) = delete;
 
+    void abort() noexcept {
+        aborted_.store(true, std::memory_order_release);
+        std::lock_guard lk(nativeMu_);
+        if (nativeSock_ != INVALID_SOCKET) {
+            ::shutdown(nativeSock_, SD_BOTH);
+        }
+    }
+
     std::optional<json> call(std::uint16_t port, const std::string& token, std::string_view method, const json& params) {
-        if (port == 0 || token.empty()) {
+        if (port == 0 || token.empty() || aborted_.load(std::memory_order_acquire)) {
             closeSocket();
             return std::nullopt;
         }
-        for (int attempt = 0; attempt < 2; ++attempt) {
+        for (int attempt = 0; attempt < 2 && !aborted_.load(std::memory_order_acquire); ++attempt) {
             if (!ensureConnected(port)) {
                 return std::nullopt;
             }
@@ -401,6 +409,9 @@ public:
 
 private:
     bool ensureConnected(std::uint16_t port) {
+        if (aborted_.load(std::memory_order_acquire)) {
+            return false;
+        }
         if (sock_.is_open() && connectedPort_ == port) {
             return true;
         }
@@ -411,8 +422,18 @@ private:
             return false;
         }
         sock_.set_option(asio::ip::tcp::no_delay(true), ec);
+        const DWORD timeoutMs = 2500;
+        ::setsockopt(sock_.native_handle(), SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
+        ::setsockopt(sock_.native_handle(), SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
+        {
+            std::lock_guard lk(nativeMu_);
+            nativeSock_ = sock_.native_handle();
+            if (aborted_.load(std::memory_order_acquire)) {
+                ::shutdown(nativeSock_, SD_BOTH);
+            }
+        }
         sock_.connect(asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), port), ec);
-        if (ec) {
+        if (ec || aborted_.load(std::memory_order_acquire)) {
             closeSocket();
             return false;
         }
@@ -421,6 +442,10 @@ private:
     }
 
     void closeSocket() {
+        {
+            std::lock_guard lk(nativeMu_);
+            nativeSock_ = INVALID_SOCKET;
+        }
         if (sock_.is_open()) {
             asio::error_code ignored;
             sock_.shutdown(asio::ip::tcp::socket::shutdown_both, ignored);
@@ -429,9 +454,12 @@ private:
         connectedPort_ = 0;
     }
 
-    asio::io_context     io_;
+    asio::io_context      io_;
     asio::ip::tcp::socket sock_;
-    std::uint16_t        connectedPort_ = 0;
+    std::uint16_t         connectedPort_ = 0;
+    std::atomic<bool>     aborted_{false};
+    std::mutex            nativeMu_;
+    SOCKET                nativeSock_ = INVALID_SOCKET;
 };
 
 std::optional<McdkApiBridge::CapturedFrame> decodeCapturedFrameReply(const json& resultObj) {
@@ -533,9 +561,10 @@ private:
             return;
         }
         stopFlag_.store(false, std::memory_order_release);
-        auto weak = weak_from_this();
-        inputWorker_ = std::thread([weak] {
-            PersistentHostClient inputClient;
+        inputClient_   = std::make_shared<PersistentHostClient>();
+        captureClient_ = std::make_shared<PersistentHostClient>();
+        auto weak      = weak_from_this();
+        inputWorker_   = std::thread([weak, inputClient = inputClient_] {
             for (;;) {
                 json cmd;
                 std::shared_ptr<ApkScreenStreamChannel> self;
@@ -560,7 +589,7 @@ private:
                                   : std::pair<std::uint16_t, std::string>{0, {}};
                 bool delivered = false;
                 if (ep.first > 0 && !ep.second.empty()) {
-                    auto resp = inputClient.call(ep.first, ep.second, "host.input", cmd);
+                    auto resp = inputClient->call(ep.first, ep.second, "host.input", cmd);
                     delivered = resp.has_value() && resp->value("ok", false);
                 }
                 if (!delivered && self->api_ && self->resolveGamePid_) {
@@ -572,8 +601,7 @@ private:
             }
         });
 
-        worker_   = std::thread([weak] {
-            PersistentHostClient captureClient;
+        worker_ = std::thread([weak, captureClient = captureClient_] {
             const auto           startedAt = Clock::now();
             std::uint64_t        lastSeq   = 0;
             while (true) {
@@ -598,7 +626,7 @@ private:
 
                 std::optional<McdkApiBridge::CapturedFrame> cap;
                 if (ep.first > 0 && !ep.second.empty()) {
-                    auto resp = captureClient.call(
+                    auto resp = captureClient->call(
                         ep.first,
                         ep.second,
                         "host.capture",
@@ -672,6 +700,12 @@ private:
 
     void stopWorker() {
         stopFlag_.store(true, std::memory_order_release);
+        if (inputClient_) {
+            inputClient_->abort();
+        }
+        if (captureClient_) {
+            captureClient_->abort();
+        }
         inputCv_.notify_all();
         if (inputWorker_.joinable()) {
             if (inputWorker_.get_id() == std::this_thread::get_id()) {
@@ -687,6 +721,8 @@ private:
                 worker_.join();
             }
         }
+        inputClient_.reset();
+        captureClient_.reset();
     }
 
     void onCapturedFrameOnIo(Bytes nlsv, int w, int h, int fw, int fh, int fps) {
@@ -865,8 +901,10 @@ private:
     std::atomic<int>                fps_{35};
     std::atomic<int>                maxEdge_{1920};
     std::atomic<int>                viewportHeight_{0};
-    std::thread                     worker_;
-    std::thread                     inputWorker_;
+    std::thread                             worker_;
+    std::thread                             inputWorker_;
+    std::shared_ptr<PersistentHostClient>   inputClient_;
+    std::shared_ptr<PersistentHostClient>   captureClient_;
     std::mutex                      inputMutex_;
     std::condition_variable         inputCv_;
     std::deque<json>                inputQueue_;
@@ -895,6 +933,9 @@ public:
 
     ~ApkAgentDaemonImpl() override {
         stopWorkerThread();
+#ifdef _WIN32
+        releaseSingleInstanceMutex();
+#endif
     }
 
     Result<void> start() override {
@@ -902,6 +943,12 @@ public:
         fs::create_directories(options_.home, ec);
 
 #ifdef _WIN32
+        if (!acquireSingleInstanceMutex()) {
+            return makeError(
+                ErrorCode::daemon_unavailable,
+                "Another apk-agent instance is already running for " + pathToUtf8(options_.home)
+            );
+        }
         apkHostExe_           = findSiblingBinary(options_.apkHostExecutable, "nl_apk_host.exe");
         nemcRunnerExe_        = findSiblingBinary({}, "nemc-dev-runner.exe");
         const fs::path apiDll = findSiblingBinary(options_.mcdkApiLibrary, "mcdk-api.dll");
@@ -960,6 +1007,9 @@ public:
             fs::remove(infoPath(), ignored);
         }
         writeAgentLog("apk-agent stopped");
+#ifdef _WIN32
+        releaseSingleInstanceMutex();
+#endif
     }
 
     void stopAsync() override {
@@ -2416,6 +2466,51 @@ private:
     fs::path apkHostExe_;
     fs::path nemcRunnerExe_;
 #ifdef _WIN32
+    bool acquireSingleInstanceMutex() {
+        if (singleInstanceMutex_ != nullptr) {
+            return true;
+        }
+        std::error_code ec;
+        std::wstring    normHome = fs::weakly_canonical(options_.home, ec).wstring();
+        if (normHome.empty()) {
+            normHome = options_.home.wstring();
+        }
+        std::uint64_t hash = 14695981039346656037ULL;
+        for (wchar_t ch : normHome) {
+            const wchar_t lower = (ch >= L'A' && ch <= L'Z') ? static_cast<wchar_t>(ch - L'A' + L'a') : ch;
+            const wchar_t norm  = (lower == L'/') ? L'\\' : lower;
+            hash ^= static_cast<std::uint64_t>(norm);
+            hash *= 1099511628211ULL;
+        }
+        wchar_t nameBuf[96]{};
+        swprintf_s(nameBuf, L"Local\\MCDevBench_ApkAgent_%016llx", static_cast<unsigned long long>(hash));
+        HANDLE h = CreateMutexW(nullptr, FALSE, nameBuf);
+        if (h == nullptr) {
+            return false;
+        }
+        const DWORD waitRes = WaitForSingleObject(h, 0);
+        if (waitRes != WAIT_OBJECT_0 && waitRes != WAIT_ABANDONED) {
+            CloseHandle(h);
+            return false;
+        }
+        singleInstanceMutex_ = h;
+        singleInstanceOwned_ = true;
+        return true;
+    }
+
+    void releaseSingleInstanceMutex() {
+        if (singleInstanceMutex_ != nullptr) {
+            if (singleInstanceOwned_) {
+                ReleaseMutex(singleInstanceMutex_);
+                singleInstanceOwned_ = false;
+            }
+            CloseHandle(singleInstanceMutex_);
+            singleInstanceMutex_ = nullptr;
+        }
+    }
+
+    HANDLE                         singleInstanceMutex_ = nullptr;
+    bool                           singleInstanceOwned_ = false;
     std::shared_ptr<McdkApiBridge> apiBridge_;
 #endif
 

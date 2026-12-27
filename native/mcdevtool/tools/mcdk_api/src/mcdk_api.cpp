@@ -95,6 +95,40 @@ extern "C" const char* const* mcdk_api_get_game_exe_paths(size_t* count) noexcep
     }
 }
 
+extern "C" const char* mcdk_api_get_fixed_drives_json(void) noexcept {
+    thread_local std::string tlsDrives;
+    try {
+        tlsDrives.clear();
+        tlsDrives.push_back('[');
+#ifdef _WIN32
+        const DWORD mask = GetLogicalDrives();
+        bool first = true;
+        char root[4] = {'A', ':', '\\', '\0'};
+        for (int bit = 0; bit < 26; ++bit) {
+            if ((mask & (1u << bit)) == 0) {
+                continue;
+            }
+            root[0] = static_cast<char>('A' + bit);
+            if (GetDriveTypeA(root) != DRIVE_FIXED) {
+                continue;
+            }
+            if (!first) {
+                tlsDrives.push_back(',');
+            }
+            first = false;
+            tlsDrives.append("\"");
+            tlsDrives.push_back(root[0]);
+            tlsDrives.append(":\\\\\"");
+        }
+#endif
+        tlsDrives.push_back(']');
+        return tlsDrives.c_str();
+    } catch (...) {
+        tlsDrives = "[]";
+        return tlsDrives.c_str();
+    }
+}
+
 extern "C" const char* mcdk_api_query_processes_json(void) noexcept {
     thread_local std::string tlsBuffer;
     try {

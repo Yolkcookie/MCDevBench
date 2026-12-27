@@ -1,13 +1,28 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import * as vscode from 'vscode';
 import { isRemoteNameActive } from '../utils/remoteUri';
 import { dynamicLibraryManager, invokeKoffiAsync } from './dynamicLibraryManager';
+
+function tryGetVscodeRemoteName(): string | undefined {
+    try {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const vscodeMod = require('vscode') as { env?: { remoteName?: string } };
+        return vscodeMod?.env?.remoteName;
+    } catch {
+        return undefined;
+    }
+}
 
 export const enum NativeViewportDockMode {
     Standalone = 0,
     DockedActive = 1,
     DockedHidden = 2,
+}
+
+export const enum NativeViewportTargetKind {
+    LocalPc = 0,
+    ApkTranslator = 1,
+    AndroidEmulator = 2,
 }
 
 export interface NativeViewportLayoutInput {
@@ -30,8 +45,24 @@ export interface NativeCalibrationCoords {
     hostTop: number;
 }
 
+export interface NativeHostWindowState {
+    cursorX: number;
+    cursorY: number;
+    clientLeft: number;
+    clientTop: number;
+    clientWidth: number;
+    clientHeight: number;
+    leftButtonDown: boolean;
+    hostDpi: number;
+}
+
+export interface NativeFiducialWebviewOffset {
+    leftMargin: number;
+    topMargin: number;
+}
+
 export function isRemoteExtensionHost(): boolean {
-    return isRemoteNameActive(vscode.env.remoteName);
+    return isRemoteNameActive(tryGetVscodeRemoteName());
 }
 
 /**
@@ -55,7 +86,12 @@ function resolveMcdkApiLibraryPath(extensionPath: string): string {
 interface ViewportDockLibBindings {
     readonly updateLayout: any;
     readonly setGameMode: any;
+    readonly setTargetMode: any;
+    readonly isPidDocked: any;
     readonly queryCalibration: any;
+    readonly queryHostState: any;
+    readonly decodeFiducialBgra: any;
+    readonly locateFiducial: any;
     readonly forceResync: any;
     readonly closeGame: any;
     readonly removeGame: any;
@@ -74,8 +110,23 @@ function getViewportBindings(library: any): ViewportDockLibBindings {
             setGameMode: library.func(
                 'int mcdk_api_viewport_set_game_mode(unsigned int pid, int mode)'
             ),
+            setTargetMode: library.func(
+                'int mcdk_api_viewport_set_target_mode(unsigned int pid, int mode, int target_kind)'
+            ),
+            isPidDocked: library.func(
+                'int mcdk_api_viewport_is_pid_docked(unsigned int pid)'
+            ),
             queryCalibration: library.func(
                 'int mcdk_api_viewport_query_calibration(const char *marker, _Out_ int *out_coords)'
+            ),
+            queryHostState: library.func(
+                'int mcdk_api_viewport_query_host_state(const char *marker, _Out_ int *out_state)'
+            ),
+            decodeFiducialBgra: library.func(
+                'int mcdk_api_viewport_decode_fiducial_bgra(const uint8_t *bgra, int buf_w, int buf_h, int cell_w, int rgb0, int rgb1, _Out_ int *out_xy)'
+            ),
+            locateFiducial: library.func(
+                'int mcdk_api_viewport_locate_fiducial(const char *marker, int fid_x, int fid_y, int cell_w, int rgb0, int rgb1, int wv_w, int wv_h, _Out_ int *out_xy)'
             ),
             forceResync: library.func('int mcdk_api_viewport_force_resync()'),
             closeGame: library.func('int mcdk_api_viewport_close_game(unsigned int pid)'),
@@ -99,10 +150,11 @@ export async function updateNativeViewportLayout(
         return false;
     }
 
-    return dynamicLibraryManager.run(libPath, async (library) => {
+    // 同步直接写入内存结构体并唤醒停靠线程（耗时 < 1μs），
+    // 彻底避免高频拖拽拉伸时多个 libuv 异步线程池任务乱序竞争把新尺寸覆盖回旧尺寸
+    return dynamicLibraryManager.run(libPath, (library) => {
         const { updateLayout } = getViewportBindings(library);
-        const res = await invokeKoffiAsync<number>(
-            updateLayout,
+        const res = updateLayout(
             input.hostTitleMarker,
             Math.round(input.relX),
             Math.round(input.relY),
@@ -113,7 +165,7 @@ export async function updateNativeViewportLayout(
             input.dpr,
             input.useFallbackGeometry ? 1 : 0,
             input.visible ? 1 : 0
-        );
+        ) as number;
         return res === 1;
     });
 }
@@ -123,7 +175,21 @@ export async function setNativeViewportGameMode(
     gameOrMcdkPid: number,
     mode: NativeViewportDockMode
 ): Promise<boolean> {
-    if (!isNativeViewportDockSupported || !Number.isInteger(gameOrMcdkPid) || gameOrMcdkPid <= 0) {
+    return setNativeViewportTargetMode(
+        extensionPath,
+        gameOrMcdkPid,
+        mode,
+        NativeViewportTargetKind.LocalPc
+    );
+}
+
+export async function setNativeViewportTargetMode(
+    extensionPath: string,
+    targetPid: number,
+    mode: NativeViewportDockMode,
+    kind: NativeViewportTargetKind
+): Promise<boolean> {
+    if (!isNativeViewportDockSupported || !Number.isInteger(targetPid) || targetPid <= 0) {
         return false;
     }
     const libPath = resolveMcdkApiLibraryPath(extensionPath);
@@ -131,10 +197,28 @@ export async function setNativeViewportGameMode(
         return false;
     }
 
-    return dynamicLibraryManager.run(libPath, async (library) => {
-        const { setGameMode } = getViewportBindings(library);
-        const res = await invokeKoffiAsync<number>(setGameMode, gameOrMcdkPid, mode);
+    // 同步直写哈希表并唤醒停靠线程（< 1μs），保证与 updateNativeViewportLayout 的严格先后时序
+    return dynamicLibraryManager.run(libPath, (library) => {
+        const { setTargetMode } = getViewportBindings(library);
+        const res = setTargetMode(targetPid, mode, kind) as number;
         return res === 1;
+    });
+}
+
+export async function isNativeViewportPidDocked(
+    extensionPath: string,
+    targetPid: number
+): Promise<boolean> {
+    if (!isNativeViewportDockSupported || !Number.isInteger(targetPid) || targetPid <= 0) {
+        return false;
+    }
+    const libPath = resolveMcdkApiLibraryPath(extensionPath);
+    if (!fs.existsSync(libPath)) {
+        return false;
+    }
+    return dynamicLibraryManager.run(libPath, (library) => {
+        const { isPidDocked } = getViewportBindings(library);
+        return (isPidDocked(targetPid) as number) === 1;
     });
 }
 
@@ -142,6 +226,22 @@ export async function queryNativeViewportCalibration(
     extensionPath: string,
     hostTitleMarker: string
 ): Promise<NativeCalibrationCoords | undefined> {
+    const state = await queryNativeViewportHostState(extensionPath, hostTitleMarker);
+    if (!state) {
+        return undefined;
+    }
+    return {
+        cursorX: state.cursorX,
+        cursorY: state.cursorY,
+        hostLeft: state.clientLeft,
+        hostTop: state.clientTop,
+    };
+}
+
+export async function queryNativeViewportHostState(
+    extensionPath: string,
+    hostTitleMarker: string
+): Promise<NativeHostWindowState | undefined> {
     if (!isNativeViewportDockSupported) {
         return undefined;
     }
@@ -151,18 +251,102 @@ export async function queryNativeViewportCalibration(
     }
 
     return dynamicLibraryManager.run(libPath, (library) => {
-        const { queryCalibration } = getViewportBindings(library);
-        const coords = [0, 0, 0, 0];
-        const ok = queryCalibration(hostTitleMarker, coords);
+        const { queryHostState } = getViewportBindings(library);
+        const state = [0, 0, 0, 0, 0, 0, 0, 0];
+        const ok = queryHostState(hostTitleMarker, state);
         if (ok !== 1) {
             return undefined;
         }
         return {
-            cursorX: coords[0],
-            cursorY: coords[1],
-            hostLeft: coords[2],
-            hostTop: coords[3],
+            cursorX: state[0],
+            cursorY: state[1],
+            clientLeft: state[2],
+            clientTop: state[3],
+            clientWidth: state[4],
+            clientHeight: state[5],
+            leftButtonDown: state[6] !== 0,
+            hostDpi: state[7] > 0 ? state[7] : 96,
         };
+    });
+}
+
+export async function locateNativeViewportFiducial(
+    extensionPath: string,
+    input: {
+        readonly hostTitleMarker: string;
+        readonly fiducialLeft: number;
+        readonly fiducialTop: number;
+        readonly fiducialCellPhysW: number;
+        readonly fiducialRgb0: number;
+        readonly fiducialRgb1: number;
+        readonly webviewWidth: number;
+        readonly webviewHeight: number;
+    }
+): Promise<NativeFiducialWebviewOffset | undefined> {
+    if (!isNativeViewportDockSupported || input.fiducialCellPhysW < 2) {
+        return undefined;
+    }
+    const libPath = resolveMcdkApiLibraryPath(extensionPath);
+    if (!fs.existsSync(libPath)) {
+        return undefined;
+    }
+
+    return dynamicLibraryManager
+        .run(libPath, async (library) => {
+            const { locateFiducial } = getViewportBindings(library);
+            const outXY = [0, 0];
+            const ok = await invokeKoffiAsync<number>(
+                locateFiducial,
+                input.hostTitleMarker,
+                Math.round(input.fiducialLeft),
+                Math.round(input.fiducialTop),
+                Math.round(input.fiducialCellPhysW),
+                input.fiducialRgb0 | 0,
+                input.fiducialRgb1 | 0,
+                Math.round(input.webviewWidth),
+                Math.round(input.webviewHeight),
+                outXY
+            );
+            if (ok !== 1) {
+                return undefined;
+            }
+            return {
+                leftMargin: outXY[0],
+                topMargin: outXY[1],
+            };
+        })
+        .catch(() => undefined);
+}
+
+export async function decodeNativeFiducialBgraForTest(
+    extensionPath: string,
+    bgraBuffer: Uint8Array,
+    width: number,
+    height: number,
+    cellPhysW: number,
+    rgb0: number,
+    rgb1: number
+): Promise<{ x: number; y: number } | undefined> {
+    if (!isNativeViewportDockSupported) {
+        return undefined;
+    }
+    const libPath = resolveMcdkApiLibraryPath(extensionPath);
+    if (!fs.existsSync(libPath)) {
+        return undefined;
+    }
+    return dynamicLibraryManager.run(libPath, (library) => {
+        const { decodeFiducialBgra } = getViewportBindings(library);
+        const outXY = [0, 0];
+        const ok = decodeFiducialBgra(
+            bgraBuffer,
+            width,
+            height,
+            cellPhysW,
+            rgb0 | 0,
+            rgb1 | 0,
+            outXY
+        ) as number;
+        return ok === 1 ? { x: outXY[0], y: outXY[1] } : undefined;
     });
 }
 

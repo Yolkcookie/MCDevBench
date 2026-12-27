@@ -57,7 +57,7 @@ namespace {
     namespace fs = std::filesystem;
 
     constexpr const char* BridgeName               = "MCDevBench Jump-Host MCP Bridge (MCDB)";
-    constexpr const char* BridgeVersion            = "1.2.0";
+    constexpr const char* BridgeVersion            = "1.4.0";
     constexpr const char* DefaultHost              = "localhost";
     constexpr int         DefaultPort              = 19133;
     constexpr int         DefaultHostDaemonPort    = 19134;
@@ -763,8 +763,8 @@ namespace {
         }
 
     private:
-        std::mutex writeMutex_;
-        bool       useContentLengthFraming_ = false;
+        std::mutex        writeMutex_;
+        std::atomic<bool> useContentLengthFraming_{false};
     };
 
     class GameMcpClient {
@@ -788,6 +788,11 @@ namespace {
         }
 
         void setNotificationCallback(NotificationCallback cb) { notificationCallback_ = std::move(cb); }
+
+        void stopNotifications() {
+            stopEventStreamListener(false);
+            notificationCallback_ = nullptr;
+        }
 
         void retarget(const std::string& host, int port, const std::string& authToken = {}) {
             if (port <= 0 || port > 65535) {
@@ -1046,6 +1051,11 @@ namespace {
 
         void run() {
             StdioTransport transport;
+            struct NotificationGuard {
+                GameMcpClient& client;
+                ~NotificationGuard() { client.stopNotifications(); }
+            } guard{gameClient_};
+
             gameClient_.setNotificationCallback([&transport](const json& notif) {
                 transport.writeMessage(notif);
             });

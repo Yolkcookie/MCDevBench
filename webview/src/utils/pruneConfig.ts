@@ -194,8 +194,31 @@ export function pruneDefaultConfig(raw: McdevData, defaultWorldName = 'MC_DEV_WO
     delete result.debug_options;
   }
 
-  // 10. 清理已内置接管的 MCP 服务器字段（统一固定使用默认 localhost:19133 并收进跳板复制配置）
-  delete result.mcp_server_config;
+  // 10. 裁剪完全等同于默认 localhost:19133 的 MCP 服务器字段，但完整保留用户的非默认端口、主机或鉴权令牌等自定义配置
+  if (isPlainObject(result.mcp_server_config)) {
+    const mcp: Record<string, any> = { ...result.mcp_server_config };
+    if (mcp.enabled === true) {
+      delete mcp.enabled;
+    }
+    if (mcp.server_ip === 'localhost') {
+      delete mcp.server_ip;
+    }
+    if (mcp.server_port === 19133) {
+      delete mcp.server_port;
+    }
+    for (const k of Object.keys(mcp)) {
+      if (mcp[k] === undefined || mcp[k] === '') {
+        delete mcp[k];
+      }
+    }
+    if (Object.keys(mcp).length === 0) {
+      delete result.mcp_server_config;
+    } else {
+      result.mcp_server_config = mcp;
+    }
+  } else {
+    delete result.mcp_server_config;
+  }
 
   // 11. 清理 mcdev_tools 旧字段（game_debugger 相关选项已全部内置，不再持久化到 .mcdev.json）
   if (isPlainObject(result.mcdev_tools)) {

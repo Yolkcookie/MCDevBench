@@ -177,6 +177,13 @@ export function DebugFunctionsTool({ session, t }: DebugFunctionsToolProps) {
   const dirty = Boolean(draft && JSON.stringify(draft) !== JSON.stringify(persisted));
   const methodAvailable = session?.methods === undefined
     || session.methods.some(method => method.name === 'game/code/execute' && method.modes.includes('request'));
+  const unavailableKey = `${session?.id ?? ''}:${session?.connectionGeneration ?? 0}`;
+  const [dismissedUnavailableKey, setDismissedUnavailableKey] = useState<string>('');
+  useEffect(() => {
+    if (methodAvailable) {
+      setDismissedUnavailableKey('');
+    }
+  }, [methodAvailable]);
   const missingRunValue = draft?.parameters.some(parameter => {
     const config = draft.argumentConfigs[parameter.name];
     if (config?.mode === 'fixed') {
@@ -747,7 +754,20 @@ export function DebugFunctionsTool({ session, t }: DebugFunctionsToolProps) {
                       </button>
                     </div>
                   )}
-                  {!methodAvailable && <div className="debug-function-error">{t.hostBridgeMethodUnavailable}</div>}
+                  {!methodAvailable && dismissedUnavailableKey !== unavailableKey && (
+                    <div className="debug-function-error" role="alert">
+                      <span className="debug-error-text">{t.hostBridgeMethodUnavailable}</span>
+                      <button
+                        type="button"
+                        className="debug-error-dismiss"
+                        title={t.dismissNotice}
+                        aria-label={t.dismissNotice}
+                        onClick={() => setDismissedUnavailableKey(unavailableKey)}
+                      >
+                        <span className="codicon codicon-close" />
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 <footer className="debug-function-run-bar">

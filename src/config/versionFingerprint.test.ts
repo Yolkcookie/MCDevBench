@@ -212,6 +212,15 @@ test('reconcileProjectMcdevJsonOnDisk deletes legacy v0.2.4 data, preserves fore
         assert.deepEqual(wrapped, {
             [fp031]: { world_name: 'FreshWorld' },
         });
+
+        // 6. 当用户手动编辑 .mcdev.json 产生临时语法错误时，严禁物理删除原文件，必须原样保留并返回语法异常标记
+        const brokenJson = '{\n    // 用户正在输入尚未闭合\n    "world_name": "EditingInProgress"\n';
+        fs.writeFileSync(mcdevPath, brokenJson, 'utf8');
+        const rBroken = await reconcileProjectMcdevJsonOnDisk(tmpDir, '0.3.1');
+        assert.equal(rBroken.configExists, true);
+        assert.equal(rBroken.anomalyReason, 'json_syntax_error');
+        assert.equal(fs.existsSync(mcdevPath), true);
+        assert.equal(fs.readFileSync(mcdevPath, 'utf8'), brokenJson);
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }

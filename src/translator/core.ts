@@ -78,11 +78,35 @@ export interface DiscoverAngleOptions {
     readonly programFilesX86?: string;
 }
 
+let cachedDefaultAngleResult: AngleDiscoveryResult | null = null;
+
+function isDefaultDiscoverAngleOptions(options: DiscoverAngleOptions): boolean {
+    return (
+        options.configuredDir === undefined &&
+        options.execPath === undefined &&
+        options.localAppData === undefined &&
+        options.androidHome === undefined &&
+        options.programFiles === undefined &&
+        options.programFilesX86 === undefined
+    );
+}
+
 /**
  * 自动探测本机零下载可用的 Windows x64 ANGLE (OpenGL ES 3.0 -> D3D11) 目录：
  * 优先复用当前 VS Code / Electron 宿主自带的 ANGLE，其次回退安卓模拟器运行时、Android SDK 或 Chromium 浏览器目录。
  */
 export function discoverAngleDirectory(options: DiscoverAngleOptions = {}): AngleDiscoveryResult {
+    const useDefaultCache = isDefaultDiscoverAngleOptions(options);
+    if (useDefaultCache && cachedDefaultAngleResult?.ready && cachedDefaultAngleResult.angleDir) {
+        if (
+            fs.existsSync(path.join(cachedDefaultAngleResult.angleDir, 'libEGL.dll')) &&
+            fs.existsSync(path.join(cachedDefaultAngleResult.angleDir, 'libGLESv2.dll'))
+        ) {
+            return cachedDefaultAngleResult;
+        }
+        cachedDefaultAngleResult = null;
+    }
+
     const candidates: Array<{ dir: string; source: AngleDiscoverySource }> = [];
     const pushCandidate = (dir: string | undefined, source: AngleDiscoverySource): void => {
         const trimmed = (dir || '').trim();
@@ -164,11 +188,15 @@ export function discoverAngleDirectory(options: DiscoverAngleOptions = {}): Angl
         }
         visited.add(key);
         if (isValidX64AngleDirectory(item.dir)) {
-            return {
+            const found: AngleDiscoveryResult = {
                 ready: true,
                 angleDir: item.dir,
                 source: item.source,
             };
+            if (useDefaultCache) {
+                cachedDefaultAngleResult = found;
+            }
+            return found;
         }
     }
 
@@ -177,6 +205,20 @@ export function discoverAngleDirectory(options: DiscoverAngleOptions = {}): Angl
         angleDir: '',
         source: 'none',
     };
+}
+
+interface CachedApkValidationEntry {
+    readonly size: number;
+    readonly mtimeMs: number;
+    readonly result: ApkValidationResult;
+}
+
+const apkValidationCache = new Map<string, CachedApkValidationEntry>();
+const MAX_APK_VALIDATION_CACHE_ENTRIES = 16;
+
+function normalizeApkCacheKey(apkPath: string): string {
+    const resolved = path.resolve(apkPath);
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
 /**
@@ -210,6 +252,12 @@ export function validateDeveloperApkFile(apkPath: string): ApkValidationResult {
                 errorMessageZh: '所选路径不是有效的文件',
                 errorMessageEn: 'Selected path is not a regular file.',
             };
+        }
+
+        const cacheKey = normalizeApkCacheKey(trimmed);
+        const cached = apkValidationCache.get(cacheKey);
+        if (cached && cached.size === stat.size && Math.abs(cached.mtimeMs - stat.mtimeMs) < 2) {
+            return cached.result;
         }
 
         const fileSize = stat.size;
@@ -342,7 +390,7 @@ export function validateDeveloperApkFile(apkPath: string): ApkValidationResult {
         }
 
         if (!hasArm64Lib) {
-            return {
+            const invalidRes: ApkValidationResult = {
                 valid: false,
                 apkSizeMB,
                 hasArm64Lib: false,
@@ -355,14 +403,30 @@ export function validateDeveloperApkFile(apkPath: string): ApkValidationResult {
                     ? 'This APK only contains 32-bit or x86 libraries. Select an ARM64 (arm64-v8a) developer APK.'
                     : 'lib/arm64-v8a/libminecraftpe.so not found in this APK. Select a NetEase Minecraft developer launcher APK.',
             };
+            if (apkValidationCache.size >= MAX_APK_VALIDATION_CACHE_ENTRIES) {
+                const oldestKey = apkValidationCache.keys().next().value;
+                if (oldestKey !== undefined) {
+                    apkValidationCache.delete(oldestKey);
+                }
+            }
+            apkValidationCache.set(cacheKey, { size: stat.size, mtimeMs: stat.mtimeMs, result: invalidRes });
+            return invalidRes;
         }
 
-        return {
+        const validRes: ApkValidationResult = {
             valid: true,
             apkSizeMB,
             hasArm64Lib: true,
             hasOtherArchLib,
         };
+        if (apkValidationCache.size >= MAX_APK_VALIDATION_CACHE_ENTRIES) {
+            const oldestKey = apkValidationCache.keys().next().value;
+            if (oldestKey !== undefined) {
+                apkValidationCache.delete(oldestKey);
+            }
+        }
+        apkValidationCache.set(cacheKey, { size: stat.size, mtimeMs: stat.mtimeMs, result: validRes });
+        return validRes;
     } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         return {
@@ -430,6 +494,8 @@ export function resolveManagedTranslatorApkMetaPath(runtimeDir: string): string 
 
 /**
  * 检测转译器自有存储目录（`<runtimeDir>/app/base.apk`）内已安装的开发者游戏包状态。
+ * 优先对比 `apk-meta.json` 中已持久化的 `(sizeBytes, mtimeMs, validatedArm64)` 指纹，命中时零大文件读取直接返回，
+ * 避免 VS Code 冷启动与后台轮询在主线程反复读取大体积 APK 的数十 MB ZIP 中央目录。
  */
 export function inspectManagedTranslatorApk(runtimeDir: string): ManagedTranslatorApkInfo {
     if (!runtimeDir) {
@@ -441,6 +507,65 @@ export function inspectManagedTranslatorApk(runtimeDir: string): ManagedTranslat
         };
     }
     const apkPath = resolveManagedTranslatorApkPath(runtimeDir);
+    let apkStat: fs.Stats;
+    try {
+        apkStat = fs.statSync(apkPath);
+        if (!apkStat.isFile() || apkStat.size < 22) {
+            return {
+                installed: false,
+                apkPath,
+                displayFileName: '',
+                apkSizeMB: 0,
+            };
+        }
+    } catch {
+        return {
+            installed: false,
+            apkPath,
+            displayFileName: '',
+            apkSizeMB: 0,
+        };
+    }
+
+    interface RawManagedApkMeta {
+        originalFileName?: unknown;
+        sizeBytes?: unknown;
+        mtimeMs?: unknown;
+        validatedArm64?: unknown;
+        installedAt?: unknown;
+    }
+
+    let displayFileName = MANAGED_TRANSLATOR_APK_FILE_NAME;
+    const metaPath = resolveManagedTranslatorApkMetaPath(runtimeDir);
+    let parsedMeta: RawManagedApkMeta | null = null;
+    try {
+        if (fs.existsSync(metaPath)) {
+            parsedMeta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as RawManagedApkMeta;
+            if (typeof parsedMeta?.originalFileName === 'string' && parsedMeta.originalFileName.trim()) {
+                displayFileName = path.basename(parsedMeta.originalFileName.trim());
+            }
+        }
+    } catch {
+        parsedMeta = null;
+    }
+
+    if (
+        parsedMeta &&
+        parsedMeta.validatedArm64 === true &&
+        typeof parsedMeta.sizeBytes === 'number' &&
+        parsedMeta.sizeBytes === apkStat.size &&
+        typeof parsedMeta.mtimeMs === 'number' &&
+        Math.abs(parsedMeta.mtimeMs - apkStat.mtimeMs) < 2
+    ) {
+        const apkSizeMB = Math.round((apkStat.size / (1024 * 1024)) * 10) / 10;
+        return {
+            installed: true,
+            apkPath,
+            displayFileName,
+            apkSizeMB,
+        };
+    }
+
     const check = validateDeveloperApkFile(apkPath);
     if (!check.valid) {
         return {
@@ -450,20 +575,22 @@ export function inspectManagedTranslatorApk(runtimeDir: string): ManagedTranslat
             apkSizeMB: 0,
         };
     }
-    let displayFileName = MANAGED_TRANSLATOR_APK_FILE_NAME;
-    const metaPath = resolveManagedTranslatorApkMetaPath(runtimeDir);
-    try {
-        if (fs.existsSync(metaPath)) {
-            const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as {
-                originalFileName?: unknown;
-            };
-            if (typeof meta?.originalFileName === 'string' && meta.originalFileName.trim()) {
-                displayFileName = path.basename(meta.originalFileName.trim());
-            }
-        }
-    } catch {
-        // ignore metadata read errors
+
+    // 为旧版本已安装但尚未记录 validatedArm64/mtimeMs 的 apk-meta.json 静默补齐指纹缓存，使下次冷启动秒级命中
+    if (parsedMeta) {
+        const upgradedMeta = {
+            originalFileName: displayFileName,
+            sizeBytes: apkStat.size,
+            mtimeMs: apkStat.mtimeMs,
+            validatedArm64: true,
+            installedAt:
+                typeof parsedMeta.installedAt === 'number' ? parsedMeta.installedAt : Date.now(),
+        };
+        void fs.promises
+            .writeFile(metaPath, `${JSON.stringify(upgradedMeta, null, 2)}\n`, 'utf8')
+            .catch(() => undefined);
     }
+
     return {
         installed: true,
         apkPath,
@@ -537,6 +664,8 @@ export async function installDeveloperApkToRuntimeDir(
     const metaPayload = {
         originalFileName,
         sizeBytes: stat.size,
+        mtimeMs: stat.mtimeMs,
+        validatedArm64: true,
         installedAt: Date.now(),
     };
     await fs.promises.writeFile(metaPath, `${JSON.stringify(metaPayload, null, 2)}\n`, 'utf8');

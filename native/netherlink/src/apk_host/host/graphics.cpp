@@ -395,10 +395,10 @@ namespace apk {
         if (n == "eglMakeCurrent") {
             auto ok = EGL(eglMakeCurrent)(handles.at(a), handles.at(b), handles.at(c), handles.at(d));
             if (ok && b) {
-                const bool parked  = driver->window && driver->window->isParked();
-                const int  desired = driver->forcedInterval >= 0
-                                       ? driver->forcedInterval
-                                       : (parked ? 0 : driver->requestedInterval);
+                const bool offscreen = driver->window && driver->window->isOffscreen();
+                const int  desired   = driver->forcedInterval >= 0
+                                         ? driver->forcedInterval
+                                         : (offscreen ? 0 : driver->requestedInterval);
                 if (desired >= 0) {
                     if (driver->forcedInterval >= 0 && !EGL(eglSwapInterval)(handles.at(a), desired)) {
                         throw std::runtime_error("cannot set swap interval");
@@ -415,10 +415,10 @@ namespace apk {
         if (n == "eglDestroyContext") return EGL(eglDestroyContext)(handles.at(a), handles.at(b));
         if (n == "eglDestroySurface") return EGL(eglDestroySurface)(handles.at(a), handles.at(b));
         if (n == "eglSwapInterval") {
-            const bool parked  = driver->window && driver->window->isParked();
-            const int  actual  = driver->forcedInterval >= 0
-                                   ? driver->forcedInterval
-                                   : (parked ? 0 : int(B));
+            const bool offscreen = driver->window && driver->window->isOffscreen();
+            const int  actual    = driver->forcedInterval >= 0
+                                     ? driver->forcedInterval
+                                     : (offscreen ? 0 : int(B));
             auto       ok      = EGL(eglSwapInterval)(handles.at(a), actual);
             if (ok) {
                 driver->requestedInterval  = int(B);
@@ -521,14 +521,14 @@ namespace apk {
                     }
                 }
             }
-            // 后台嵌入标签模式绕开 DWM 对离屏窗口的 20fps 垂直同步降频，加载期全速冲刺，进世界后稳定限帧 60fps
+            // 后台离屏停泊模式绕开 DWM 对离屏窗口的 20fps 垂直同步降频；一旦内嵌进屏幕内标签页则自动启用原生显示器 VSync
             if (driver->window && driver->forcedInterval < 0) {
-                const bool parked  = driver->window->isParked();
-                const int  desired = parked ? 0 : driver->requestedInterval;
+                const bool offscreen = driver->window->isOffscreen();
+                const int  desired   = offscreen ? 0 : driver->requestedInterval;
                 if (desired != driver->activeSwapInterval && EGL(eglSwapInterval)(handles.at(a), desired)) {
                     driver->activeSwapInterval = desired;
                 }
-                if (parked && h.gameTime.realtime()) {
+                if (offscreen && h.gameTime.realtime()) {
                     constexpr auto kTargetFrame = std::chrono::microseconds(16600);
                     const auto     nowBefore    = FrameMeter::Clock::now();
                     if (driver->lastParkedSwap.time_since_epoch().count() != 0) {

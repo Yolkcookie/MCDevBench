@@ -240,75 +240,167 @@ async function computeFileMd5Cached(filePath: string): Promise<string | null> {
     }
 }
 
+type FixedDriveRootsProvider = () => Promise<readonly string[] | null>;
+
+let fixedDriveRootsProvider: FixedDriveRootsProvider | undefined;
+let cachedDefaultInstallations: { readonly at: number; readonly items: LocalInstalledPcDevpack[] } | undefined;
+let inFlightDefaultScan: Promise<LocalInstalledPcDevpack[]> | undefined;
+const DEFAULT_SCAN_CACHE_TTL_MS = 5000;
+
 /**
- * 动态扫描 Windows 各盘符下的 `MCStudioDownload/game/MinecraftPE_Netease/<version>/Minecraft.Windows.exe`，
+ * 注册基于 Win32 `GetLogicalDrives` + `DRIVE_FIXED` 的本地固定磁盘根路径提供器，
+ * 彻底避免在 Windows 上盲扫 A:~Z: 26 个盘符触发断线网络映射盘（SMB/WebDAV）或休眠外置盘阻塞 libuv 线程池。
+ */
+export function registerFixedDriveRootsProvider(provider: FixedDriveRootsProvider | undefined): void {
+    fixedDriveRootsProvider = provider;
+}
+
+function readdirWithTimeout(dirPath: string, timeoutMs: number): Promise<fs.Dirent[] | null> {
+    return new Promise(resolve => {
+        let settled = false;
+        const timer = setTimeout(() => {
+            if (!settled) {
+                settled = true;
+                resolve(null);
+            }
+        }, timeoutMs);
+        timer.unref?.();
+
+        fs.promises
+            .readdir(dirPath, { withFileTypes: true })
+            .then(entries => {
+                if (!settled) {
+                    settled = true;
+                    clearTimeout(timer);
+                    resolve(entries);
+                }
+            })
+            .catch(() => {
+                if (!settled) {
+                    settled = true;
+                    clearTimeout(timer);
+                    resolve(null);
+                }
+            });
+    });
+}
+
+/**
+ * 动态扫描 Windows 本地固定磁盘下的 `MCStudioDownload/game/MinecraftPE_Netease/<version>/Minecraft.Windows.exe`，
  * 按版本号从新到旧排序返回（不依赖原生 DLL 进程级静态缓存，可实时感知运行期间新安装的版本）。
  */
 export async function scanDynamicMcStudioGameInstallations(
     options: {
         readonly candidateRoots?: readonly string[];
+        readonly bypassCache?: boolean;
     } = {}
 ): Promise<LocalInstalledPcDevpack[]> {
-    let roots: string[];
-    if (options.candidateRoots) {
-        roots = [...options.candidateRoots];
-    } else if (process.platform === 'win32') {
-        roots = [];
-        for (let code = 65; code <= 90; code += 1) {
-            const driveLetter = String.fromCharCode(code);
-            roots.push(`${driveLetter}:\\MCStudioDownload\\game\\MinecraftPE_Netease`);
+    const useDefaultRoots = !options.candidateRoots;
+    if (useDefaultRoots && !options.bypassCache) {
+        if (cachedDefaultInstallations && Date.now() - cachedDefaultInstallations.at < DEFAULT_SCAN_CACHE_TTL_MS) {
+            return [...cachedDefaultInstallations.items];
         }
-    } else {
-        return [];
+        if (inFlightDefaultScan) {
+            return inFlightDefaultScan;
+        }
     }
 
-    const found: LocalInstalledPcDevpack[] = [];
-    const seenExe = new Set<string>();
-
-    for (const gameRoot of roots) {
-        let dirEntries: fs.Dirent[];
-        try {
-            dirEntries = await fs.promises.readdir(gameRoot, { withFileTypes: true });
-        } catch {
-            continue;
+    const doScan = async (): Promise<LocalInstalledPcDevpack[]> => {
+        let roots: string[];
+        if (options.candidateRoots) {
+            roots = [...options.candidateRoots];
+        } else if (process.platform === 'win32') {
+            let fixedDrives: readonly string[] | null = null;
+            if (fixedDriveRootsProvider) {
+                fixedDrives = await fixedDriveRootsProvider().catch(() => null);
+            }
+            if (fixedDrives && fixedDrives.length > 0) {
+                roots = fixedDrives.map(drive =>
+                    path.join(drive, 'MCStudioDownload', 'game', 'MinecraftPE_Netease')
+                );
+            } else {
+                roots = [];
+                for (let code = 67; code <= 90; code += 1) {
+                    const driveLetter = String.fromCharCode(code);
+                    roots.push(`${driveLetter}:\\MCStudioDownload\\game\\MinecraftPE_Netease`);
+                }
+            }
+        } else {
+            return [];
         }
-        for (const entry of dirEntries) {
-            if (!entry.isDirectory()) {
+
+        const found: LocalInstalledPcDevpack[] = [];
+        const seenExe = new Set<string>();
+
+        const perRootEntries = await Promise.all(
+            roots.map(async gameRoot => ({
+                gameRoot,
+                dirEntries: options.candidateRoots
+                    ? await fs.promises.readdir(gameRoot, { withFileTypes: true }).catch(() => null)
+                    : await readdirWithTimeout(gameRoot, 1200),
+            }))
+        );
+
+        for (const { gameRoot, dirEntries } of perRootEntries) {
+            if (!dirEntries) {
                 continue;
             }
-            const verName = entry.name.trim();
-            if (!parseDevpackVersion(verName)) {
-                continue;
-            }
-            const exePath = path.join(gameRoot, entry.name, 'Minecraft.Windows.exe');
-            try {
-                const st = await fs.promises.stat(exePath);
-                if (!st.isFile()) {
+            for (const entry of dirEntries) {
+                if (!entry.isDirectory()) {
                     continue;
                 }
-            } catch {
-                continue;
-            }
-            const normExe = process.platform === 'win32' ? path.resolve(exePath).toLowerCase() : path.resolve(exePath);
-            if (!seenExe.has(normExe)) {
-                seenExe.add(normExe);
-                found.push({
-                    version: verName,
-                    executablePath: exePath,
-                });
+                const verName = entry.name.trim();
+                if (!parseDevpackVersion(verName)) {
+                    continue;
+                }
+                const exePath = path.join(gameRoot, entry.name, 'Minecraft.Windows.exe');
+                try {
+                    const st = await fs.promises.stat(exePath);
+                    if (!st.isFile()) {
+                        continue;
+                    }
+                } catch {
+                    continue;
+                }
+                const normExe =
+                    process.platform === 'win32' ? path.resolve(exePath).toLowerCase() : path.resolve(exePath);
+                if (!seenExe.has(normExe)) {
+                    seenExe.add(normExe);
+                    found.push({
+                        version: verName,
+                        executablePath: exePath,
+                    });
+                }
             }
         }
+
+        found.sort((left, right) => {
+            const cmp = compareDevpackVersion(right.version, left.version);
+            if (cmp !== null && cmp !== 0) {
+                return cmp;
+            }
+            return left.executablePath.localeCompare(right.executablePath);
+        });
+
+        if (useDefaultRoots) {
+            cachedDefaultInstallations = {
+                at: Date.now(),
+                items: found,
+            };
+        }
+        return [...found];
+    };
+
+    if (!useDefaultRoots) {
+        return doScan();
     }
-
-    found.sort((left, right) => {
-        const cmp = compareDevpackVersion(right.version, left.version);
-        if (cmp !== null && cmp !== 0) {
-            return cmp;
+    const task = doScan().finally(() => {
+        if (inFlightDefaultScan === task) {
+            inFlightDefaultScan = undefined;
         }
-        return left.executablePath.localeCompare(right.executablePath);
     });
-
-    return found;
+    inFlightDefaultScan = task;
+    return task;
 }
 
 /**

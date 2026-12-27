@@ -161,8 +161,34 @@ const InlineLogPanelComponent: React.FC<Props> = ({
         const appended: InlineLogLine[] = Array.isArray(msg.lines) ? msg.lines : [];
         if (typeof sid === 'string' && appended.length > 0) {
           const existing = logsStoreRef.current[sid] ?? [];
-          logsStoreRef.current[sid] = trimFrontendLogBuffer(existing.concat(appended), 5000);
-          if (sid === activeSessionIdRef.current) {
+          let novel = appended;
+          if (existing.length > 0) {
+            const lastSeq = existing[existing.length - 1].seq;
+            if (appended[0].seq <= lastSeq) {
+              const seen = new Set(existing.map((l) => l.seq));
+              novel = appended.filter((l) => !seen.has(l.seq));
+            }
+          }
+          if (novel.length > 0) {
+            logsStoreRef.current[sid] = trimFrontendLogBuffer(existing.concat(novel), 5000);
+            if (sid === activeSessionIdRef.current) {
+              scheduleLogRender();
+            }
+          }
+        }
+        return;
+      }
+      if (msg.type === 'runtimeSessionRebound') {
+        const oldSid = msg.oldSessionId;
+        const newSid = msg.newSessionId;
+        if (typeof oldSid === 'string' && typeof newSid === 'string' && oldSid !== newSid) {
+          const oldLogs = logsStoreRef.current[oldSid];
+          if (oldLogs && oldLogs.length > 0) {
+            const curNewLogs = logsStoreRef.current[newSid] ?? [];
+            const seen = new Set(oldLogs.map((l) => l.seq));
+            const merged = oldLogs.concat(curNewLogs.filter((l) => !seen.has(l.seq)));
+            logsStoreRef.current[newSid] = trimFrontendLogBuffer(merged, 5000);
+            delete logsStoreRef.current[oldSid];
             scheduleLogRender();
           }
         }

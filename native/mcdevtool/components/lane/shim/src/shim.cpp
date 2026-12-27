@@ -65,6 +65,9 @@ namespace {
         if (!IsEqualGUID(id, FOLDERID_RoamingAppData)) {
             return gOriginal(id, flags, token, path);
         }
+        if (path == nullptr) {
+            return E_INVALIDARG;
+        }
         trace(L"SHGetKnownFolderPath", 0, _ReturnAddress());
         const auto bytes = (gRoot.size() + 1) * sizeof(wchar_t);
         *path            = static_cast<PWSTR>(CoTaskMemAlloc(bytes));
@@ -83,20 +86,23 @@ namespace {
     SpecialPathWFn gSpecialPathW = nullptr;
     SpecialPathAFn gSpecialPathA = nullptr;
 
-    bool copyRoot(LPWSTR out) { return wcscpy_s(out, MAX_PATH, gRoot.c_str()) == 0; }
+    bool copyRoot(LPWSTR out) { return out != nullptr && wcscpy_s(out, MAX_PATH, gRoot.c_str()) == 0; }
 
     bool copyRoot(LPSTR out) {
-        return WideCharToMultiByte(CP_ACP, 0, gRoot.c_str(), -1, out, MAX_PATH, nullptr, nullptr) > 0;
+        return out != nullptr
+            && WideCharToMultiByte(CP_ACP, 0, gRoot.c_str(), -1, out, MAX_PATH, nullptr, nullptr) > 0;
     }
 
     HRESULT WINAPI redirectedFolderPathW(HWND window, int csidl, HANDLE token, DWORD flags, LPWSTR path) {
         if (!isRoamingCsidl(csidl)) return gFolderPathW(window, csidl, token, flags, path);
+        if (path == nullptr) return E_INVALIDARG;
         trace(L"SHGetFolderPathW", csidl, _ReturnAddress());
         return copyRoot(path) ? S_OK : E_FAIL;
     }
 
     HRESULT WINAPI redirectedFolderPathA(HWND window, int csidl, HANDLE token, DWORD flags, LPSTR path) {
         if (!isRoamingCsidl(csidl)) return gFolderPathA(window, csidl, token, flags, path);
+        if (path == nullptr) return E_INVALIDARG;
         trace(L"SHGetFolderPathA", csidl, _ReturnAddress());
         return copyRoot(path) ? S_OK : E_FAIL;
     }

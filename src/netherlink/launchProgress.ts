@@ -6,6 +6,39 @@ import {
 } from './types';
 
 export type CrossPlatformTargetKind = 'apk_translator' | 'emulator' | 'phone' | 'remote_pc';
+export type TranslatorEngineKind = 'dual' | 'single' | 'nemc';
+
+export function formatTranslatorEngineLabel(
+    jitMode: TranslatorEngineKind | undefined,
+    isZh: boolean
+): string {
+    switch (jitMode) {
+        case 'single':
+            return isZh ? '单路兼容' : 'Single-Lane Compatible';
+        case 'nemc':
+            return isZh ? '虚拟内存映射' : 'Virtual Memory Mapping';
+        case 'dual':
+        default:
+            return isZh ? '双路并行' : 'Dual-Lane Parallel';
+    }
+}
+
+export function formatTranslatorLaunchBadgeName(
+    baseName: string | undefined,
+    jitMode: TranslatorEngineKind | undefined,
+    isZh: boolean
+): string {
+    const cleanBase = (baseName || '').trim() || 'APK Translator';
+    if (!jitMode) {
+        return cleanBase;
+    }
+    const engineLabel = formatTranslatorEngineLabel(jitMode, isZh);
+    const suffix = ` · ${engineLabel}`;
+    if (cleanBase.endsWith(suffix)) {
+        return cleanBase;
+    }
+    return `${cleanBase}${suffix}`;
+}
 
 interface StepTemplate {
     readonly id: NetherLinkLaunchStepId;
@@ -49,6 +82,7 @@ export interface BuildLaunchProgressOptions {
     readonly sessionId: string;
     readonly deviceId: string;
     readonly deviceName?: string;
+    readonly translatorJitMode?: TranslatorEngineKind;
     readonly platform: CrossPlatformTargetKind;
     readonly activeStep: NetherLinkLaunchStepId;
     readonly startedAtMs: number;
@@ -164,10 +198,14 @@ export function buildCrossPlatformLaunchProgress(
     }));
 
     const fallback = defaultStageCopy(options.platform, templates[activeIdx].id, options.isZh);
+    const resolvedDeviceName =
+        options.platform === 'apk_translator' && options.translatorJitMode
+            ? formatTranslatorLaunchBadgeName(options.deviceName, options.translatorJitMode, options.isZh)
+            : options.deviceName;
     return {
         sessionId: options.sessionId,
         deviceId: options.deviceId,
-        ...(options.deviceName ? { deviceName: options.deviceName } : {}),
+        ...(resolvedDeviceName ? { deviceName: resolvedDeviceName } : {}),
         platform: options.platform,
         title: options.title?.trim() || fallback.title,
         detail: options.detail?.trim() || fallback.detail,
@@ -185,6 +223,7 @@ export function deriveLiveLaunchProgressFromDevice(options: {
     readonly sessionId: string;
     readonly deviceId: string;
     readonly deviceName?: string;
+    readonly translatorJitMode?: TranslatorEngineKind;
     readonly platform: CrossPlatformTargetKind;
     readonly device?: NlkDeviceSummary;
     readonly startedAtMs: number;

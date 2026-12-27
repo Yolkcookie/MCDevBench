@@ -167,17 +167,21 @@ describe('NetherLink protocol helpers', () => {
         assert.equal(NETHERLINK_ANDROID_PACKAGE, 'dev.mcdevbench.app');
         assert.equal(NETHERLINK_DEFAULT_PORT, 47120);
         assert.equal(NETHERLINK_PAIR_URI_PREFIX, 'mcdevbench://pair?v=1');
-        assert.equal(BUNDLED_NETHERLINK_APK_NAME, 'MCDevBench-1.2.0.apk');
-        assert.equal(BUNDLED_NETHERLINK_VERSION_CODE, 26);
-        assert.equal(BUNDLED_NETHERLINK_MIN_AGENT_VERSION, '1.2.0');
+        assert.equal(BUNDLED_NETHERLINK_APK_NAME, 'MCDevBench-1.4.0.apk');
+        assert.equal(BUNDLED_NETHERLINK_VERSION_CODE, 32);
+        assert.equal(BUNDLED_NETHERLINK_MIN_AGENT_VERSION, '1.4.0');
         assert.equal(isConnectorAgentOutdated('0.2.4'), true);
         assert.equal(isConnectorAgentOutdated('v0.1.2'), true);
         assert.equal(isConnectorAgentOutdated('0.3.0'), true);
         assert.equal(isConnectorAgentOutdated('1.0.0'), true);
         assert.equal(isConnectorAgentOutdated('1.0.1'), true);
         assert.equal(isConnectorAgentOutdated('1.1.0'), true);
-        assert.equal(isConnectorAgentOutdated('1.2.0'), false);
-        assert.equal(isConnectorAgentOutdated('1.2.1'), false);
+        assert.equal(isConnectorAgentOutdated('1.2.0'), true);
+        assert.equal(isConnectorAgentOutdated('1.2.1'), true);
+        assert.equal(isConnectorAgentOutdated('1.3.0'), true);
+        assert.equal(isConnectorAgentOutdated('1.3.1'), true);
+        assert.equal(isConnectorAgentOutdated('1.4.0'), false);
+        assert.equal(isConnectorAgentOutdated('1.4.1'), false);
         assert.equal(isConnectorAgentOutdated(''), false);
     });
 
@@ -493,6 +497,144 @@ describe('NetherLink protocol helpers', () => {
                 rawMcdevJsonText: undefined,
             }),
             false
+        );
+    });
+
+    it('detects in-game save-and-quit world exit accurately across launch, reload, and screen stage overwrite', () => {
+        const { hasCrossPlatformGameLeftWorld } = require('./protocol');
+
+        // 1. 首次启动进档期间（尚未进入过世界）：loading 属于正常加载，绝不误判为退出
+        assert.equal(
+            hasCrossPlatformGameLeftWorld({
+                deviceOnline: true,
+                gamePhase: 'loading',
+                worldEpoch: 0,
+                enteredWorldObserved: false,
+                pendingLaunch: true,
+                busyOperation: 'launch',
+                stopping: false,
+            }),
+            false
+        );
+
+        // 2. 玩家已进入过世界后点击“保存并退出”退回主菜单（即使 launch 仍在途且 stage 已被覆盖为 screen）：立即判定退档
+        assert.equal(
+            hasCrossPlatformGameLeftWorld({
+                deviceOnline: true,
+                gamePhase: 'loading',
+                worldEpoch: 1,
+                enteredWorldObserved: true,
+                pendingLaunch: true,
+                busyOperation: 'launch',
+                stopping: false,
+            }),
+            true
+        );
+
+        // 3. VS Code 窗口重载后接管已进过世界的会话（enteredWorldObserved=false，但 world_epoch >= 1 且非启动/重载期）退回主菜单：立即判定退档
+        assert.equal(
+            hasCrossPlatformGameLeftWorld({
+                deviceOnline: true,
+                gamePhase: 'loading',
+                worldEpoch: 1,
+                enteredWorldObserved: false,
+                pendingLaunch: false,
+                busyOperation: null,
+                stopping: false,
+            }),
+            true
+        );
+
+        // 4. 存档或附加包热重载（sync / reload-world / reload-addons）期间短暂退回 loading：豁免不关闭标签页
+        for (const reloadOp of ['sync', 'reload-world', 'reload-addons']) {
+            assert.equal(
+                hasCrossPlatformGameLeftWorld({
+                    deviceOnline: true,
+                    gamePhase: 'loading',
+                    worldEpoch: 1,
+                    enteredWorldObserved: true,
+                    pendingLaunch: false,
+                    busyOperation: reloadOp,
+                    stopping: false,
+                }),
+                false
+            );
+        }
+
+        // 5. 正在停止中或仍在 in_world：不触发
+        assert.equal(
+            hasCrossPlatformGameLeftWorld({
+                deviceOnline: true,
+                gamePhase: 'loading',
+                worldEpoch: 1,
+                enteredWorldObserved: true,
+                pendingLaunch: false,
+                busyOperation: null,
+                stopping: true,
+            }),
+            false
+        );
+        assert.equal(
+            hasCrossPlatformGameLeftWorld({
+                deviceOnline: true,
+                gamePhase: 'in_world',
+                worldEpoch: 1,
+                enteredWorldObserved: true,
+                pendingLaunch: false,
+                busyOperation: null,
+                stopping: false,
+            }),
+            false
+        );
+    });
+
+    it('hides stream codec/fps/resolution dropdowns for local native-window translator and emulator while keeping phone, remote PC, and remote-host fallback', () => {
+        const { shouldShowDeviceStreamDropdowns } = require('./protocol');
+
+        // 本机 Windows 直连模式：动态转译器与安卓模拟器走原生窗口零拷贝直出，隐藏三个下拉框
+        assert.equal(
+            shouldShowDeviceStreamDropdowns({
+                nativeViewportSupported: true,
+                isManagedApkTranslator: true,
+                isManagedBuiltinEmulator: false,
+            }),
+            false
+        );
+        assert.equal(
+            shouldShowDeviceStreamDropdowns({
+                nativeViewportSupported: true,
+                isManagedApkTranslator: false,
+                isManagedBuiltinEmulator: true,
+            }),
+            false
+        );
+
+        // 移动设备（PE 真机）与远程 PC：正常显示三个下拉框
+        assert.equal(
+            shouldShowDeviceStreamDropdowns({
+                nativeViewportSupported: true,
+                isManagedApkTranslator: false,
+                isManagedBuiltinEmulator: false,
+            }),
+            true
+        );
+
+        // Remote-SSH / Tunnel 等非本机原生窗口内嵌环境：回退走视频流，全部显示三个下拉框
+        assert.equal(
+            shouldShowDeviceStreamDropdowns({
+                nativeViewportSupported: false,
+                isManagedApkTranslator: true,
+                isManagedBuiltinEmulator: false,
+            }),
+            true
+        );
+        assert.equal(
+            shouldShowDeviceStreamDropdowns({
+                nativeViewportSupported: false,
+                isManagedApkTranslator: false,
+                isManagedBuiltinEmulator: true,
+            }),
+            true
         );
     });
 });

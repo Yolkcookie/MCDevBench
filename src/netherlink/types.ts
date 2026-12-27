@@ -41,6 +41,7 @@ export interface NlkDeviceSummary {
     readonly isApkTranslator?: boolean;
     readonly isEmulator?: boolean;
     readonly emulatorRunning?: boolean;
+    readonly usesNativeWindow?: boolean;
     readonly agent_version?: string;
     readonly agentOutdated?: boolean;
     readonly remote?: string;
@@ -225,6 +226,7 @@ export interface NetherLinkStateSnapshot {
     readonly version?: string;
     readonly apkAvailable: boolean;
     readonly apkPath: string;
+    readonly nativeViewportSupported?: boolean;
     readonly daemonRunning: boolean;
     readonly listenEndpoint?: string;
     readonly devices: readonly NlkDeviceSummary[];

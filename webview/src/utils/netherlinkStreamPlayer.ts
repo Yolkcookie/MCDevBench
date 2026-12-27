@@ -298,7 +298,11 @@ export class NetherLinkStreamPlayer {
     this.receivedVideoPackets = 0;
     this.firstVideoPacketAt = 0;
 
+    const myConnectSeq = ++this.connectSeq;
     const supported = await probeSupportedStreamCodecs();
+    if (this.disposed || myConnectSeq !== this.connectSeq) {
+      return;
+    }
     const mode: StreamCodecMode = params.codecMode ?? 'auto';
     let preferredOrder: StreamCodecName[];
     if (mode === 'h265') {
@@ -820,18 +824,20 @@ export class NetherLinkStreamPlayer {
       while (!this.disposed && this.pendingJpegPacket) {
         const next = this.pendingJpegPacket;
         this.pendingJpegPacket = null;
-        const blob = new Blob([next.payload], { type: 'image/jpeg' });
-        const bitmap = await createImageBitmap(blob);
         try {
-          if (!this.disposed) {
-            this.drawDrawableToCanvas(bitmap, next.width, next.height);
+          const blob = new Blob([next.payload], { type: 'image/jpeg' });
+          const bitmap = await createImageBitmap(blob);
+          try {
+            if (!this.disposed) {
+              this.drawDrawableToCanvas(bitmap, next.width, next.height);
+            }
+          } finally {
+            bitmap.close();
           }
-        } finally {
-          bitmap.close();
+        } catch {
+          // 单帧 JPEG 损坏静默跳过，继续处理挂起的最新帧
         }
       }
-    } catch {
-      // 单帧 JPEG 损坏静默跳过
     } finally {
       this.jpegBusy = false;
     }
@@ -898,7 +904,10 @@ export class NetherLinkStreamPlayer {
     }
   }
 
+  private connectSeq = 0;
+
   private closeTransportOnly(): void {
+    this.connectSeq++;
     const prev = this.ws;
     this.ws = null;
     this.pendingJpegPacket = null;

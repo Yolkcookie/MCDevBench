@@ -5,10 +5,18 @@ const path = require('path');
 const ROOT_DIR = path.resolve(__dirname, '..');
 const IS_WIN = process.platform === 'win32';
 
+function quoteWinArg(arg) {
+    const s = String(arg);
+    if (s.startsWith('"') && s.endsWith('"')) {
+        return s;
+    }
+    return /[\s"&|<>^()]/.test(s) ? `"${s.replace(/"/g, '\\"')}"` : s;
+}
+
 function runCommand(command, args, options = {}) {
     return new Promise((resolve, reject) => {
         const child = IS_WIN
-            ? cp.spawn([command, ...args].join(' '), {
+            ? cp.spawn([quoteWinArg(command), ...args.map(quoteWinArg)].join(' '), {
                 cwd: ROOT_DIR,
                 stdio: 'inherit',
                 shell: true,
@@ -38,7 +46,7 @@ function resolveCodeCli() {
     if (whereResult.status === 0 && whereResult.stdout) {
         const firstLine = whereResult.stdout.split(/\r?\n/).map(s => s.trim()).find(Boolean);
         if (firstLine && fs.existsSync(firstLine)) {
-            return `"${firstLine}"`;
+            return firstLine;
         }
     }
     return 'code.cmd';
@@ -96,10 +104,10 @@ async function buildPackageAndInstall(skipInstall = false) {
     console.log(`\n[MCDevBench] 正在编译并打包 ${vsixName} ...`);
     if (fs.existsSync(localVsceBin)) {
         // vsce package 会自动触发 package.json 中的 vscode:prepublish (compile + compile:webview)
-        await runCommand(`"${localVsceBin}"`, ['package', '--out', `"${vsixPath}"`]);
+        await runCommand(localVsceBin, ['package', '--out', vsixPath]);
     } else {
         const npxCmd = IS_WIN ? 'npx.cmd' : 'npx';
-        await runCommand(npxCmd, ['@vscode/vsce', 'package', '--out', `"${vsixPath}"`]);
+        await runCommand(npxCmd, ['@vscode/vsce', 'package', '--out', vsixPath]);
     }
 
     if (skipInstall) {
@@ -110,7 +118,9 @@ async function buildPackageAndInstall(skipInstall = false) {
     const codeCli = resolveCodeCli();
     const selfId = `${String(pkg.publisher || '').toLowerCase()}.${String(pkg.name || '').toLowerCase()}`;
     const legacyExtIds = ['dofes.mcdev-tools', 'yolkcookie.mcdev-tools'].filter(id => id !== selfId);
-    const listRes = cp.spawnSync(`${codeCli} --list-extensions`, { encoding: 'utf8', shell: true });
+    const listRes = IS_WIN
+        ? cp.spawnSync(`${quoteWinArg(codeCli)} --list-extensions`, { encoding: 'utf8', shell: true })
+        : cp.spawnSync(codeCli, ['--list-extensions'], { encoding: 'utf8' });
     if (listRes.status === 0 && listRes.stdout) {
         const installedLower = listRes.stdout
             .split(/\r?\n/)
@@ -119,13 +129,20 @@ async function buildPackageAndInstall(skipInstall = false) {
         for (const legacyId of legacyExtIds) {
             if (installedLower.includes(legacyId)) {
                 console.log(`[MCDevBench] 检测到旧扩展 ID ${legacyId}，正在自动卸载以避免命令与面板冲突...`);
-                cp.spawnSync(`${codeCli} --uninstall-extension ${legacyId}`, { stdio: 'inherit', shell: true });
+                if (IS_WIN) {
+                    cp.spawnSync(`${quoteWinArg(codeCli)} --uninstall-extension ${legacyId}`, {
+                        stdio: 'inherit',
+                        shell: true,
+                    });
+                } else {
+                    cp.spawnSync(codeCli, ['--uninstall-extension', legacyId], { stdio: 'inherit' });
+                }
             }
         }
     }
     console.log(`[MCDevBench] 正在安装扩展到 VS Code (${vsixName}) ...`);
     releaseInstalledExtensionLocks();
-    await runCommand(codeCli, ['--install-extension', `"${vsixPath}"`, '--force']);
+    await runCommand(codeCli, ['--install-extension', vsixPath, '--force']);
     console.log(`[MCDevBench] 编译并自动安装完成: ${pkg.publisher}.${pkg.name}@${pkg.version}`);
 }
 
@@ -148,11 +165,11 @@ function startWatchMode() {
         running = true;
         try {
             if (changedFile) {
-                console.log(`\n[mcdev-tools] 检测到文件变更: ${changedFile}`);
+                console.log(`\n[MCDevBench] 检测到文件变更: ${changedFile}`);
             }
             await buildPackageAndInstall();
         } catch (err) {
-            console.error('[mcdev-tools] 自动编译/安装失败:', err instanceof Error ? err.message : err);
+            console.error('[MCDevBench] 自动编译/安装失败:', err instanceof Error ? err.message : err);
         } finally {
             running = false;
             if (pendingRebuild) {
@@ -187,7 +204,7 @@ function startWatchMode() {
         }
     }
 
-    console.log('[mcdev-tools] 已开启监听自动编译安装模式 (src/, webview/src/, package.json)...');
+    console.log('[MCDevBench] 已开启监听自动编译安装模式 (src/, webview/src/, package.json)...');
     void trigger();
 }
 
@@ -202,6 +219,6 @@ async function main() {
 }
 
 main().catch((error) => {
-    console.error('[mcdev-tools] 执行失败:', error instanceof Error ? error.message : error);
+    console.error('[MCDevBench] 执行失败:', error instanceof Error ? error.message : error);
     process.exit(1);
 });

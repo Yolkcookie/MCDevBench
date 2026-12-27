@@ -573,13 +573,19 @@ namespace {
                 return false;
             }
 
-            WaitForSingleObject(hThread, 5000);
+            const DWORD waitRes = WaitForSingleObject(hThread, 5000);
+            if (waitRes != WAIT_OBJECT_0) {
+                // 远程线程尚未结束：严禁提前释放仍在被 LoadLibraryW 读取的远程路径内存，避免目标游戏进程崩溃
+                CloseHandle(hThread);
+                CloseHandle(hProcess);
+                return false;
+            }
             DWORD exitCode = 0;
-            GetExitCodeThread(hThread, &exitCode);
+            const BOOL gotCode = GetExitCodeThread(hThread, &exitCode);
             CloseHandle(hThread);
             VirtualFreeEx(hProcess, remoteMem, 0, MEM_RELEASE);
             CloseHandle(hProcess);
-            return exitCode != 0;
+            return gotCode != FALSE && exitCode != 0 && exitCode != STILL_ACTIVE;
         }
 
         static bool sendPercent(uint32_t pid, uint32_t pct) {

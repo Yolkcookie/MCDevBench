@@ -1,4 +1,5 @@
 import * as cp from 'child_process';
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as http from 'http';
 import * as net from 'net';
@@ -412,17 +413,24 @@ export class StandaloneMobilePopoutManager implements vscode.Disposable {
         if (pathname === '/popout') {
             const token = parsedUrl.searchParams.get('token') || '';
             const sessionId = (parsedUrl.searchParams.get('session') || '').trim();
-            if (!streamServer.verifyToken(token) || !sessionId) {
+            if (
+                !streamServer.verifyToken(token) ||
+                !sessionId ||
+                !/^[A-Za-z0-9._:-]{1,128}$/.test(sessionId) ||
+                !this.instances.has(sessionId)
+            ) {
                 res.writeHead(401, { 'Content-Type': 'text/plain; charset=utf-8' });
                 res.end('Unauthorized');
                 return true;
             }
             const inst = this.instances.get(sessionId);
             const title = inst?.title || 'Minecraft 跨端视口';
-            const html = this.buildPopoutHtml(sessionId, token, title);
+            const nonce = crypto.randomBytes(16).toString('base64');
+            const html = this.buildPopoutHtml(sessionId, token, title, nonce);
             res.writeHead(200, {
                 'Content-Type': 'text/html; charset=utf-8',
                 'Cache-Control': 'no-store',
+                'Content-Security-Policy': `default-src 'none'; script-src 'self' 'nonce-${nonce}'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self' ws: wss:;`,
             });
             res.end(html);
             return true;
@@ -472,7 +480,12 @@ export class StandaloneMobilePopoutManager implements vscode.Disposable {
             return false;
         }
         const sessionId = (parsedUrl.searchParams.get('session') || '').trim();
-        if (!sessionId) {
+        const token = parsedUrl.searchParams.get('token') || '';
+        if (
+            !sessionId ||
+            !/^[A-Za-z0-9._:-]{1,128}$/.test(sessionId) ||
+            (this.attachedServer && !this.attachedServer.verifyToken(token))
+        ) {
             wsSocket.destroy();
             return true;
         }
@@ -564,15 +577,16 @@ export class StandaloneMobilePopoutManager implements vscode.Disposable {
         return true;
     }
 
-    private buildPopoutHtml(sessionId: string, token: string, title: string): string {
+    private buildPopoutHtml(sessionId: string, token: string, title: string, nonce: string): string {
         const lang = vscode.env.language.toLowerCase().startsWith('zh') ? 'zh' : 'en';
-        const safeSessionJson = JSON.stringify(sessionId);
-        const safeTokenJson = JSON.stringify(token);
+        const safeSessionJson = JSON.stringify(sessionId).replace(/</g, '\\u003c');
+        const safeTokenJson = JSON.stringify(token).replace(/</g, '\\u003c');
 
         return `<!doctype html>
 <html lang="${lang}">
 <head>
 <meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'nonce-${nonce}'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self' ws: wss:;" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>${escapeHtml(title)}</title>
 <link rel="icon" type="image/png" href="/favicon.png" />
@@ -600,7 +614,7 @@ export class StandaloneMobilePopoutManager implements vscode.Disposable {
     margin: 0;
   }
 </style>
-<script>
+<script nonce="${nonce}">
 (function() {
   const sessionId = ${safeSessionJson};
   const token = ${safeTokenJson};
@@ -646,7 +660,7 @@ export class StandaloneMobilePopoutManager implements vscode.Disposable {
 </head>
 <body class="vscode-dark" data-view="game-viewport" data-standalone-session="${escapeHtml(sessionId)}">
   <div id="root"></div>
-  <script type="module" src="/popout-assets/sidebar.js"></script>
+  <script nonce="${nonce}" type="module" src="/popout-assets/sidebar.js"></script>
 </body>
 </html>`;
     }

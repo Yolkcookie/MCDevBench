@@ -228,7 +228,11 @@ private:
         HGDIOBJ old_f = ::SelectObject(mem_dc, f_badge);
         ::SetTextColor(mem_dc, RGB(79, 193, 255));
         RECT top_rc{card_l + pad_x, cur_y, card_l + card_w - pad_x, cur_y + S(20)};
-        ::DrawTextW(mem_dc, L"NEMC-Dev-Runner \xB7 ARM64 \x2192 x64", -1, &top_rc, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        const bool is_zh = (PRIMARYLANGID(::GetUserDefaultUILanguage()) == LANG_CHINESE);
+        const wchar_t* nemc_badge = is_zh
+            ? L"APK Translator \xB7 \x865a\x62df\x5185\x5b58\x6620\x5c04"
+            : L"APK Translator \xB7 Virtual Memory Mapping";
+        ::DrawTextW(mem_dc, nemc_badge, -1, &top_rc, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
         wchar_t meta[96]{};
         swprintf_s(meta, L"%s  \xB7  \x5df2\x7528\x65f6 %us", badge.c_str(), elapsed_sec);

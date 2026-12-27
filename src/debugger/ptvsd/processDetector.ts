@@ -292,54 +292,61 @@ function isProcessAliveFast(pid: number): boolean {
 
 function collectBackgroundAutomationGamePidsSync(): Set<number> {
     const result = new Set<number>();
-    const baseRoot = process.platform === 'win32' && process.env.LOCALAPPDATA
-        ? path.join(process.env.LOCALAPPDATA, 'mcdk', 'projects')
-        : path.join(os.tmpdir(), 'mcdk', 'projects');
-    if (!fs.existsSync(baseRoot)) {
-        return result;
-    }
-    try {
-        for (const projName of fs.readdirSync(baseRoot)) {
-            const sessDir = path.join(baseRoot, projName, 'sessions');
-            if (!fs.existsSync(sessDir)) {
-                continue;
-            }
-            let files: string[];
-            try {
-                files = fs.readdirSync(sessDir);
-            } catch {
-                continue;
-            }
-            for (const file of files) {
-                if (!file.endsWith('.json')) {
+    const baseParent =
+        process.platform === 'win32' && process.env.LOCALAPPDATA
+            ? process.env.LOCALAPPDATA
+            : os.tmpdir();
+    const candidateRoots = [
+        path.join(baseParent, 'MCDevBench', 'projects'),
+        path.join(baseParent, 'mcdk', 'projects'),
+    ];
+    for (const baseRoot of candidateRoots) {
+        if (!fs.existsSync(baseRoot)) {
+            continue;
+        }
+        try {
+            for (const projName of fs.readdirSync(baseRoot)) {
+                const sessDir = path.join(baseRoot, projName, 'sessions');
+                if (!fs.existsSync(sessDir)) {
                     continue;
                 }
+                let files: string[];
                 try {
-                    const raw = fs.readFileSync(path.join(sessDir, file), 'utf8');
-                    const rec = JSON.parse(raw) as {
-                        state?: string;
-                        mcdkPid?: number;
-                        gamePid?: number;
-                        launch?: { background?: boolean };
-                    };
-                    if (
-                        rec &&
-                        rec.state !== 'exited' &&
-                        rec.launch?.background === true &&
-                        typeof rec.gamePid === 'number' &&
-                        rec.gamePid > 0 &&
-                        typeof rec.mcdkPid === 'number' &&
-                        isProcessAliveFast(rec.mcdkPid)
-                    ) {
-                        result.add(rec.gamePid);
-                    }
+                    files = fs.readdirSync(sessDir);
                 } catch {
-                    // 忽略正在替换或损坏的会话文件
+                    continue;
+                }
+                for (const file of files) {
+                    if (!file.endsWith('.json')) {
+                        continue;
+                    }
+                    try {
+                        const raw = fs.readFileSync(path.join(sessDir, file), 'utf8');
+                        const rec = JSON.parse(raw) as {
+                            state?: string;
+                            mcdkPid?: number;
+                            gamePid?: number;
+                            launch?: { background?: boolean };
+                        };
+                        if (
+                            rec &&
+                            rec.state !== 'exited' &&
+                            rec.launch?.background === true &&
+                            typeof rec.gamePid === 'number' &&
+                            rec.gamePid > 0 &&
+                            typeof rec.mcdkPid === 'number' &&
+                            isProcessAliveFast(rec.mcdkPid)
+                        ) {
+                            result.add(rec.gamePid);
+                        }
+                    } catch {
+                        // 忽略正在替换或损坏的会话文件
+                    }
                 }
             }
+        } catch {
+            // 忽略目录枚举异常
         }
-    } catch {
-        // 忽略目录枚举异常
     }
     return result;
 }

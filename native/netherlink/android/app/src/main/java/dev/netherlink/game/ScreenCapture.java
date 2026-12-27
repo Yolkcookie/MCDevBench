@@ -68,66 +68,88 @@ final class ScreenCapture {
             // 游戏画面（含引擎自己画的 UI）在窗口下方的 SurfaceView 图层里；PixelCopy 抓窗口只能得到窗口那一层
             // （实测是纯白），所以优先抓 SurfaceView，找不到时才抓窗口
             SurfaceView surface = findSurface(decor);
-            Bitmap frame;
-            int copied;
-            if (surface != null && surface.getWidth() > 0 && surface.getHeight() > 0) {
-                frame = Bitmap.createBitmap(surface.getWidth(), surface.getHeight(), Bitmap.Config.ARGB_8888);
+            Bitmap frame = null;
+            Bitmap cropped = null;
+            Bitmap output = null;
+            File temp = null;
+            boolean copyTimedOut = false;
+            try {
+                int copied;
+                if (surface != null && surface.getWidth() > 0 && surface.getHeight() > 0) {
+                    frame = Bitmap.createBitmap(surface.getWidth(), surface.getHeight(), Bitmap.Config.ARGB_8888);
+                    frame.setHasAlpha(false);
+                    copied = copy(null, surface, frame);
+                } else {
+                    frame = Bitmap.createBitmap(decor.getWidth(), decor.getHeight(), Bitmap.Config.ARGB_8888);
+                    frame.setHasAlpha(false);
+                    copied = copy(window, null, frame);
+                }
+                if (copied != PixelCopy.SUCCESS) {
+                    copyTimedOut = (copied == PixelCopy.ERROR_TIMEOUT);
+                    return failure("internal_error", "PixelCopy 失败（" + copied + "）");
+                }
+                // 忽略游戏帧缓冲中残留的实体染色蒙版 Alpha 值，按纯不透明 RGBX 处理
                 frame.setHasAlpha(false);
-                copied = copy(null, surface, frame);
-            } else {
-                frame = Bitmap.createBitmap(decor.getWidth(), decor.getHeight(), Bitmap.Config.ARGB_8888);
-                frame.setHasAlpha(false);
-                copied = copy(window, null, frame);
-            }
-            if (copied != PixelCopy.SUCCESS) {
-                frame.recycle();
-                return failure("internal_error", "PixelCopy 失败（" + copied + "）");
-            }
-            // 忽略游戏帧缓冲中残留的实体染色蒙版 Alpha 值，按纯不透明 RGBX 处理
-            frame.setHasAlpha(false);
-            // 先在原始分辨率上裁剪（看局部时细节最多），再缩放
-            int fullWidth = frame.getWidth();
-            int fullHeight = frame.getHeight();
-            int left = (int) Math.floor(region[0] * fullWidth);
-            int top = (int) Math.floor(region[1] * fullHeight);
-            int cropWidth = Math.max(1, Math.min(fullWidth - left, (int) Math.round(region[2] * fullWidth)));
-            int cropHeight = Math.max(1, Math.min(fullHeight - top, (int) Math.round(region[3] * fullHeight)));
-            Bitmap cropped = frame;
-            if (left != 0 || top != 0 || cropWidth != fullWidth || cropHeight != fullHeight) {
-                cropped = Bitmap.createBitmap(frame, left, top, cropWidth, cropHeight);
-                frame.recycle();
-            }
-            double factor = 1;
-            if (scale > 0) {
-                factor = scale;
-            } else if (maxEdge > 0) {
-                factor = Math.min(1.0, (double) maxEdge / Math.max(cropWidth, cropHeight));
-            }
-            Bitmap output = cropped;
-            if (factor < 1) {
-                int width = Math.max(1, (int) Math.round(cropWidth * factor));
-                int height = Math.max(1, (int) Math.round(cropHeight * factor));
-                output = Bitmap.createScaledBitmap(cropped, width, height, true);
-                cropped.recycle();
-            }
-            output.setHasAlpha(false);
-            File target = new File(path);
-            File temp = new File(path + ".tmp");
-            try (FileOutputStream out = new FileOutputStream(temp)) {
-                if (!output.compress(jpg ? Bitmap.CompressFormat.JPEG : Bitmap.CompressFormat.PNG, jpg ? quality : 100, out)) {
-                    return failure("internal_error", "图片编码失败");
+                // 先在原始分辨率上裁剪（看局部时细节最多），再缩放
+                int fullWidth = frame.getWidth();
+                int fullHeight = frame.getHeight();
+                int left = (int) Math.floor(region[0] * fullWidth);
+                int top = (int) Math.floor(region[1] * fullHeight);
+                int cropWidth = Math.max(1, Math.min(fullWidth - left, (int) Math.round(region[2] * fullWidth)));
+                int cropHeight = Math.max(1, Math.min(fullHeight - top, (int) Math.round(region[3] * fullHeight)));
+                cropped = frame;
+                if (left != 0 || top != 0 || cropWidth != fullWidth || cropHeight != fullHeight) {
+                    cropped = Bitmap.createBitmap(frame, left, top, cropWidth, cropHeight);
+                    frame.recycle();
+                    frame = null;
+                }
+                double factor = 1;
+                if (scale > 0) {
+                    factor = scale;
+                } else if (maxEdge > 0) {
+                    factor = Math.min(1.0, (double) maxEdge / Math.max(cropWidth, cropHeight));
+                }
+                output = cropped;
+                if (factor < 1) {
+                    int width = Math.max(1, (int) Math.round(cropWidth * factor));
+                    int height = Math.max(1, (int) Math.round(cropHeight * factor));
+                    output = Bitmap.createScaledBitmap(cropped, width, height, true);
+                    cropped.recycle();
+                    cropped = null;
+                }
+                output.setHasAlpha(false);
+                File target = new File(path);
+                temp = new File(path + ".tmp");
+                try (FileOutputStream out = new FileOutputStream(temp)) {
+                    if (!output.compress(jpg ? Bitmap.CompressFormat.JPEG : Bitmap.CompressFormat.PNG, jpg ? quality : 100, out)) {
+                        return failure("internal_error", "图片编码失败");
+                    }
+                }
+                if (!temp.renameTo(target)) {
+                    return failure("internal_error", "无法写入 " + target);
+                }
+                temp = null;
+                JSONObject result = new JSONObject().put("ok", true).put("width", output.getWidth())
+                        .put("height", output.getHeight()).put("bytes", target.length())
+                        .put("full_width", fullWidth).put("full_height", fullHeight)
+                        // 区域对应的原始画面像素矩形：图上 (u, v) 处的点在全屏上是 (x + u * width / 输出宽, y + v * height / 输出高)
+                        .put("region_px", new JSONObject().put("x", left).put("y", top).put("width", cropWidth).put("height", cropHeight));
+                return result.toString();
+            } finally {
+                if (temp != null && temp.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    temp.delete();
+                }
+                if (output != null && !output.isRecycled()) {
+                    output.recycle();
+                }
+                if (cropped != null && cropped != output && !cropped.isRecycled()) {
+                    cropped.recycle();
+                }
+                if (frame != null && frame != cropped && frame != output && !copyTimedOut && !frame.isRecycled()) {
+                    frame.recycle();
                 }
             }
-            if (!temp.renameTo(target)) {
-                return failure("internal_error", "无法写入 " + target);
-            }
-            JSONObject result = new JSONObject().put("ok", true).put("width", output.getWidth())
-                    .put("height", output.getHeight()).put("bytes", target.length())
-                    .put("full_width", fullWidth).put("full_height", fullHeight)
-                    // 区域对应的原始画面像素矩形：图上 (u, v) 处的点在全屏上是 (x + u * width / 输出宽, y + v * height / 输出高)
-                    .put("region_px", new JSONObject().put("x", left).put("y", top).put("width", cropWidth).put("height", cropHeight));
-            output.recycle();
-            return result.toString();
         } catch (JSONException e) {
             return failure("invalid_argument", "参数不是 JSON 对象");
         } catch (IOException e) {

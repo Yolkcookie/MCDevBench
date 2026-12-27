@@ -26,6 +26,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace apk {
@@ -461,6 +462,13 @@ public:
                 } catch (...) {}
                 activeCmd_.reset();
             }
+        }
+        {
+            std::unique_lock lk(clientsMutex_);
+            for (SOCKET s : activeClients_) {
+                shutdown(s, SD_BOTH);
+            }
+            clientsCv_.wait(lk, [this] { return activeClientThreads_ == 0; });
         }
         if (!opts_.agentHome.empty()) {
             std::error_code ignored;
@@ -1096,6 +1104,15 @@ private:
             if (client == INVALID_SOCKET) {
                 break;
             }
+            {
+                std::lock_guard lk(clientsMutex_);
+                if (stopRequested_.load(std::memory_order_acquire)) {
+                    closesocket(client);
+                    break;
+                }
+                activeClients_.insert(client);
+                ++activeClientThreads_;
+            }
             std::thread([this, client] { handleClientSocket(client); }).detach();
         }
     }
@@ -1104,7 +1121,7 @@ private:
         BOOL noDelay = TRUE;
         setsockopt(client, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&noDelay), sizeof(noDelay));
 
-        for (;;) {
+        for (; !stopRequested_.load(std::memory_order_acquire);) {
             uint8_t hdr[4]{};
             if (!recvExact(client, hdr, 4)) break;
             const uint32_t len =
@@ -1132,6 +1149,12 @@ private:
         }
         shutdown(client, SD_BOTH);
         closesocket(client);
+        {
+            std::lock_guard lk(clientsMutex_);
+            activeClients_.erase(client);
+            if (activeClientThreads_ > 0) --activeClientThreads_;
+        }
+        clientsCv_.notify_all();
     }
 
     Json dispatchControlRequest(const string& method, const Json& params) {
@@ -1348,7 +1371,18 @@ private:
             const uint32_t timeoutMs = uint32_t(std::clamp<int>(params.value("timeout_ms", 650), 20, 3000));
 
             Graphics::RawGlFrame raw;
-            if (!graphics_.requestLiveFrame(raw, afterSeq, timeoutMs)) {
+            bool                 captured = false;
+            uint32_t             waited   = 0;
+            while (!stopRequested_.load(std::memory_order_acquire)) {
+                const uint32_t slice = (std::min)(uint32_t(150), timeoutMs - waited);
+                if (graphics_.requestLiveFrame(raw, afterSeq, (std::max)(uint32_t(20), slice))) {
+                    captured = true;
+                    break;
+                }
+                waited += (std::max)(uint32_t(20), slice);
+                if (waited >= timeoutMs) break;
+            }
+            if (!captured) {
                 return makeErrReply("game_not_running", "No OpenGL ES frame rendered yet in APK translator");
             }
             Bytes jpeg;
@@ -1432,6 +1466,11 @@ private:
     uint64_t                                       nextCmdId_ = 0;
     std::deque<std::shared_ptr<PendingRpcCommand>> cmdQueue_;
     std::shared_ptr<PendingRpcCommand>             activeCmd_;
+
+    std::mutex                  clientsMutex_;
+    std::condition_variable     clientsCv_;
+    std::unordered_set<SOCKET>  activeClients_;
+    std::size_t                 activeClientThreads_ = 0;
 };
 
 } // namespace

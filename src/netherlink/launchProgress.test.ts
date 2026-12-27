@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import {
     buildCrossPlatformLaunchProgress,
     deriveLiveLaunchProgressFromDevice,
+    formatTranslatorLaunchBadgeName,
 } from './launchProgress';
 import { NlkDeviceSummary } from './types';
 
@@ -36,6 +37,27 @@ describe('Cross-platform launch progress & offline status helpers', () => {
         assert.equal(engineProg.steps[1].state, 'done');
         assert.equal(engineProg.steps[2].state, 'active');
         assert.equal(engineProg.steps[3].state, 'pending');
+
+        assert.equal(
+            formatTranslatorLaunchBadgeName('APK Translator', 'dual', true),
+            'APK Translator · 双路并行'
+        );
+        assert.equal(
+            formatTranslatorLaunchBadgeName('APK Translator', 'single', true),
+            'APK Translator · 单路兼容'
+        );
+        assert.equal(
+            formatTranslatorLaunchBadgeName('APK Translator', 'nemc', true),
+            'APK Translator · 虚拟内存映射'
+        );
+        assert.equal(
+            formatTranslatorLaunchBadgeName('APK Translator · 双路并行', 'dual', true),
+            'APK Translator · 双路并行'
+        );
+        assert.equal(
+            formatTranslatorLaunchBadgeName('APK Translator', 'dual', false),
+            'APK Translator · Dual-Lane Parallel'
+        );
     });
 
     it('builds 5-step launch progress for Android emulator including connector stage', () => {

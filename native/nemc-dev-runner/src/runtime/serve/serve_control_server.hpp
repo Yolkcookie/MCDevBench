@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
@@ -21,6 +22,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #ifdef _WIN32
@@ -168,10 +170,17 @@ public:
 
     void Shutdown() {
         stop_requested_.store(true, std::memory_order_release);
-        { std::lock_guard lk(state_mu_); graphics_ = nullptr; }
         if (listen_sock_ != INVALID_SOCKET) { ::closesocket(listen_sock_); listen_sock_ = INVALID_SOCKET; }
         if (accept_thread_.joinable()) accept_thread_.join();
         CancelPendingCommands("APK translator session stopped");
+        {
+            std::unique_lock lk(clients_mu_);
+            for (SOCKET s : active_clients_) {
+                ::shutdown(s, SD_BOTH);
+            }
+            clients_cv_.wait(lk, [this] { return active_client_threads_ == 0; });
+        }
+        { std::lock_guard lk(state_mu_); graphics_ = nullptr; }
         if (!agent_home_.empty()) { std::error_code ec; std::filesystem::remove(agent_home_ / "apk_host.json", ec); }
         if (wsa_started_) { ::WSACleanup(); wsa_started_ = false; }
     }
@@ -244,6 +253,15 @@ private:
         while (!stop_requested_.load(std::memory_order_acquire)) {
             SOCKET client = ::accept(listen_sock_, nullptr, nullptr);
             if (client == INVALID_SOCKET) break;
+            {
+                std::lock_guard lk(clients_mu_);
+                if (stop_requested_.load(std::memory_order_acquire)) {
+                    ::closesocket(client);
+                    break;
+                }
+                active_clients_.insert(client);
+                ++active_client_threads_;
+            }
             std::thread([this, client] { HandleClient(client); }).detach();
         }
     }
@@ -251,7 +269,7 @@ private:
     void HandleClient(SOCKET client) {
         BOOL no_delay = TRUE;
         ::setsockopt(client, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&no_delay), sizeof(no_delay));
-        for (;;) {
+        for (; !stop_requested_.load(std::memory_order_acquire);) {
             std::uint8_t hdr[4]{};
             if (!RecvExact(client, hdr, 4)) break;
             const std::uint32_t len = (std::uint32_t(hdr[0]) << 24) | (std::uint32_t(hdr[1]) << 16) |
@@ -277,6 +295,12 @@ private:
         }
         ::shutdown(client, SD_BOTH);
         ::closesocket(client);
+        {
+            std::lock_guard lk(clients_mu_);
+            active_clients_.erase(client);
+            if (active_client_threads_ > 0) --active_client_threads_;
+        }
+        clients_cv_.notify_all();
     }
 
     Json DispatchRequest(const std::string& method, const Json& params) {
@@ -365,7 +389,20 @@ private:
             std::uint64_t seq = 0;
             std::uint32_t rw = 0, rh = 0;
             std::vector<std::uint8_t> rgba;
-            if (!gfx->WaitAndReadFramebufferRgba(after_seq, timeout_ms, seq, rw, rh, rgba)) {
+            bool captured = false;
+            std::uint32_t waited = 0;
+            while (!stop_requested_.load(std::memory_order_acquire)) {
+                const std::uint32_t slice = std::min<std::uint32_t>(150U, timeout_ms - waited);
+                if (gfx->WaitAndReadFramebufferRgba(after_seq, std::max<std::uint32_t>(20U, slice), seq, rw, rh, rgba)) {
+                    captured = true;
+                    break;
+                }
+                waited += std::max<std::uint32_t>(20U, slice);
+                if (waited >= timeout_ms) break;
+                { std::lock_guard lk(state_mu_); gfx = graphics_; }
+                if (!gfx) break;
+            }
+            if (!captured) {
                 return MakeErrReply("game_not_running", "No OpenGL ES frame rendered yet in NEMC-Dev-Runner");
             }
             std::string b64;
@@ -436,6 +473,11 @@ private:
     std::mutex cmd_mu_;
     std::uint64_t next_cmd_id_ = 0;
     std::deque<std::shared_ptr<PendingRpcCmd>> cmd_queue_;
+
+    std::mutex clients_mu_;
+    std::condition_variable clients_cv_;
+    std::unordered_set<SOCKET> active_clients_;
+    std::size_t active_client_threads_ = 0;
 };
 
 #endif // _WIN32

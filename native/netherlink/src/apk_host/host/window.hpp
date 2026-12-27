@@ -16,8 +16,10 @@ namespace apk {
         HWND       handle() const { return hwnd; }
         bool       closed() const { return closing.load(); }
         bool       isParked() const { return parkedState.load(std::memory_order_acquire); }
+        bool       isOffscreen() const;
         void       setParked(bool parked);
         void       resizeParked(int clientWidth, int clientHeight);
+        void       setDualLaneMode(bool dualLane) { dualLaneMode_.store(dualLane, std::memory_order_release); }
         void       setLoadingStage(const wchar_t* stepBadge, const wchar_t* title, const wchar_t* detail, int stepIdx = 1, int totalSteps = 4);
         void       markInWorld();
         InputQueue input;
@@ -48,6 +50,7 @@ namespace apk {
         RECT                    savedNormalRect{0, 0, 0, 0};
         std::atomic<bool>       closing{};
         std::atomic<bool>       parkedState{};
+        std::atomic<bool>       dualLaneMode_{true};
         std::atomic<bool>       firstFramePresented{};
         std::atomic<bool>       inWorldState{};
         ULONGLONG               createdTickMs_{GetTickCount64()};

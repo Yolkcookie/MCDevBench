@@ -216,10 +216,24 @@
 }
 
 .gv-body {
+  position: relative;
   flex: 1 1 auto;
+  min-width: 0;
   min-height: 0;
   display: flex;
   width: 100%;
+  padding: 3px;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+
+.gv-fiducial-bar {
+  position: absolute;
+  left: 12px;
+  top: 0;
+  pointer-events: none;
+  image-rendering: pixelated;
+  z-index: 1;
 }
 
 .gv-stage {
@@ -258,6 +272,10 @@
   height: 100%;
   object-fit: contain;
   pointer-events: none;
+}
+
+.gv-nlk-canvas.is-translator-fill .gv-stream-canvas {
+  object-fit: fill;
 }
 
 .gv-ime-input {

@@ -150,13 +150,13 @@ struct InputPumpContext {
 };
 
 inline void SyncBridgeInputModes(InputPumpContext& ctx) noexcept {
-    const bool parked = ctx.graphics.IsWindowParked();
-    const InputMode ptr_mode = parked ? InputMode::TouchEmulation : ctx.input_ctx.PointerDispatchMode();
+    const bool offscreen = ctx.graphics.IsWindowOffscreen();
+    const InputMode ptr_mode = offscreen ? InputMode::TouchEmulation : ctx.input_ctx.PointerDispatchMode();
     if (ctx.bridge.input_mode() != ptr_mode) {
         ctx.bridge.SetInputMode(ptr_mode);
         ctx.session.touch_down_active = false;
     }
-    const InputMode kb_mode = parked ? InputMode::NativeKbMouse : ctx.input_ctx.HardwareKeyboardMode();
+    const InputMode kb_mode = offscreen ? InputMode::NativeKbMouse : ctx.input_ctx.HardwareKeyboardMode();
     if (ctx.jvm.input_mode() != kb_mode) ctx.jvm.SetInputMode(kb_mode);
     const bool editing = ctx.jvm.IsTextEditingActive();
     if (editing != ctx.last_text_input_active) {
@@ -164,7 +164,7 @@ inline void SyncBridgeInputModes(InputPumpContext& ctx) noexcept {
         ctx.last_text_input_active = editing;
     }
     if (ctx.windowed) {
-        const bool want_capture = !parked && !editing && ctx.input_ctx.ShouldCapturePointer();
+        const bool want_capture = !offscreen && !editing && ctx.input_ctx.ShouldCapturePointer();
         if (want_capture != ctx.last_pointer_capture) {
             ctx.graphics.SetPointerCapture(want_capture);
             ctx.last_pointer_capture = want_capture;

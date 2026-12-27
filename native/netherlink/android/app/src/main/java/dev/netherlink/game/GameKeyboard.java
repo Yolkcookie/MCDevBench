@@ -1,6 +1,8 @@
 package dev.netherlink.game;
 
 import android.app.Activity;
+import android.content.Context;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -11,7 +13,9 @@ import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.Window;
+import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 
 import org.json.JSONObject;
@@ -33,12 +37,19 @@ import java.util.Map;
 final class GameKeyboard {
     private static final long LIVE_KEY_WATCHDOG_MS = 15_000L;
     private static final long SHOW_KEYBOARD_GRACE_MS = 650L;
+    private static final long QEMU_PULSE_DETECT_THRESHOLD_MS = 18L;
+    private static final long QEMU_PULSE_LATCH_HOLD_MS = 95L;
 
+    private static volatile Boolean cachedEmulatorFlag;
     private static volatile boolean keyboardRequested;
     private static volatile boolean keyboardMultiline;
     private static volatile long lastShowKeyboardUptimeMs;
     private static volatile String latestTopScreen = "";
     private static volatile boolean lastWasChatScreen;
+
+    private static final Handler staticMainHandler = new Handler(Looper.getMainLooper());
+    private static final Map<Integer, Long> physKeyDownWallMs = new HashMap<>();
+    private static final Map<Integer, Runnable> physPulseLatchReleases = new HashMap<>();
 
     private static volatile boolean reflectionResolved;
     private static Field textInputWidgetField;
@@ -206,17 +217,100 @@ final class GameKeyboard {
         return null;
     }
 
+    static boolean isRunningOnEmulator() {
+        Boolean cached = cachedEmulatorFlag;
+        if (cached != null) {
+            return cached;
+        }
+        String hw = Build.HARDWARE != null ? Build.HARDWARE.toLowerCase(Locale.ROOT) : "";
+        String fp = Build.FINGERPRINT != null ? Build.FINGERPRINT.toLowerCase(Locale.ROOT) : "";
+        String prod = Build.PRODUCT != null ? Build.PRODUCT.toLowerCase(Locale.ROOT) : "";
+        String model = Build.MODEL != null ? Build.MODEL.toLowerCase(Locale.ROOT) : "";
+        boolean isEmu = hw.contains("ranchu")
+                || hw.contains("goldfish")
+                || prod.contains("sdk_gphone")
+                || prod.contains("emulator")
+                || prod.contains("vbox86")
+                || fp.startsWith("generic")
+                || model.contains("sdk_gphone")
+                || model.contains("android sdk built for");
+        cachedEmulatorFlag = isEmu;
+        return isEmu;
+    }
+
+    static void configureActivityWindowSoftInput(Activity activity) {
+        if (activity == null || !isRunningOnEmulator()) {
+            return;
+        }
+        Window win = activity.getWindow();
+        if (win != null) {
+            win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
+        }
+    }
+
+    private static void suppressEmulatorSoftKeyboard(Activity activity, EditText widget) {
+        if (activity == null || !isRunningOnEmulator()) {
+            return;
+        }
+        configureActivityWindowSoftInput(activity);
+        if (widget != null) {
+            try {
+                widget.setShowSoftInputOnFocus(false);
+            } catch (Throwable ignored) {
+            }
+            try {
+                Object svc = activity.getSystemService(Context.INPUT_METHOD_SERVICE);
+                if (svc instanceof InputMethodManager && widget.getWindowToken() != null) {
+                    ((InputMethodManager) svc).hideSoftInputFromWindow(widget.getWindowToken(), 0);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static void cancelAllPhysPulseLatches(Activity activity) {
+        if (physPulseLatchReleases.isEmpty() && physKeyDownWallMs.isEmpty()) {
+            return;
+        }
+        physKeyDownWallMs.clear();
+        if (!physPulseLatchReleases.isEmpty()) {
+            Map<Integer, Runnable> copy = new HashMap<>(physPulseLatchReleases);
+            physPulseLatchReleases.clear();
+            long now = SystemClock.uptimeMillis();
+            for (Map.Entry<Integer, Runnable> entry : copy.entrySet()) {
+                staticMainHandler.removeCallbacks(entry.getValue());
+                if (activity instanceof NlGameActivity && !activity.isFinishing() && !activity.isDestroyed()) {
+                    KeyEvent upEvt = new KeyEvent(
+                            now,
+                            now,
+                            KeyEvent.ACTION_UP,
+                            entry.getKey(),
+                            0,
+                            0,
+                            KeyCharacterMap.VIRTUAL_KEYBOARD,
+                            0,
+                            0,
+                            InputDevice.SOURCE_KEYBOARD);
+                    ((NlGameActivity) activity).callSuperDispatchKeyEvent(upEvt);
+                }
+            }
+        }
+    }
+
     static void onShowKeyboard(Activity activity, boolean isMultiline) {
         keyboardMultiline = isMultiline;
         lastShowKeyboardUptimeMs = SystemClock.uptimeMillis();
         keyboardRequested = true;
         if (activity != null) {
             activity.runOnUiThread(() -> {
+                cancelAllPhysPulseLatches(activity);
                 EditText widget = getTextInputWidget(activity);
+                suppressEmulatorSoftKeyboard(activity, widget);
                 if (widget != null && widget.getVisibility() == View.VISIBLE) {
                     if (!widget.hasFocus()) {
                         widget.requestFocus();
                     }
+                    suppressEmulatorSoftKeyboard(activity, widget);
                     // Android EditText.setText("/") 默认将光标置于索引 0（|/），自动移至末尾（/|）以便直接续写指令
                     Editable text = widget.getText();
                     if (text != null
@@ -225,6 +319,9 @@ final class GameKeyboard {
                             && widget.getSelectionEnd() == 0) {
                         widget.setSelection(text.length());
                     }
+                }
+                if (isRunningOnEmulator()) {
+                    staticMainHandler.postDelayed(() -> suppressEmulatorSoftKeyboard(activity, getTextInputWidget(activity)), 65L);
                 }
             });
         }
@@ -339,8 +436,68 @@ final class GameKeyboard {
                 }
                 return true;
             }
+            // 安卓模拟器 QEMU Qt6 默认将宿主机字符键转换为 0.02ms 同帧 DOWN+UP 脉冲，兜底展宽锁存防同帧抵消
+            if (isRunningOnEmulator()
+                    && event.getDeviceId() >= 0
+                    && isPrintableKeyCode(kc)
+                    && kc != KeyEvent.KEYCODE_T
+                    && kc != KeyEvent.KEYCODE_SLASH) {
+                final int act = event.getAction();
+                final long nowWall = SystemClock.uptimeMillis();
+                if (act == KeyEvent.ACTION_DOWN) {
+                    physKeyDownWallMs.put(kc, nowWall);
+                    Runnable latchedRelease = physPulseLatchReleases.remove(kc);
+                    if (latchedRelease != null) {
+                        // 锁存保活期内收到连发脉冲：直接续期而不重复派发 DOWN，维持引擎连续按住移动态
+                        staticMainHandler.removeCallbacks(latchedRelease);
+                        physPulseLatchReleases.put(kc, latchedRelease);
+                        staticMainHandler.postDelayed(latchedRelease, QEMU_PULSE_LATCH_HOLD_MS);
+                        return true;
+                    }
+                } else if (act == KeyEvent.ACTION_UP) {
+                    Long downWall = physKeyDownWallMs.get(kc);
+                    long eventSpan = event.getEventTime() - event.getDownTime();
+                    long wallSpan = downWall != null ? (nowWall - downWall) : 999L;
+                    if ((eventSpan >= 0 && eventSpan < QEMU_PULSE_DETECT_THRESHOLD_MS)
+                            || wallSpan < QEMU_PULSE_DETECT_THRESHOLD_MS) {
+                        Runnable existing = physPulseLatchReleases.remove(kc);
+                        if (existing != null) {
+                            staticMainHandler.removeCallbacks(existing);
+                        }
+                        final int meta = event.getMetaState();
+                        Runnable deferredUp = new Runnable() {
+                            @Override
+                            public void run() {
+                                physPulseLatchReleases.remove(kc);
+                                physKeyDownWallMs.remove(kc);
+                                if (!activity.isFinishing() && !activity.isDestroyed()) {
+                                    long upAt = SystemClock.uptimeMillis();
+                                    KeyEvent synthUp = new KeyEvent(
+                                            upAt,
+                                            upAt,
+                                            KeyEvent.ACTION_UP,
+                                            kc,
+                                            0,
+                                            meta,
+                                            KeyCharacterMap.VIRTUAL_KEYBOARD,
+                                            0,
+                                            0,
+                                            InputDevice.SOURCE_KEYBOARD);
+                                    activity.callSuperDispatchKeyEvent(synthUp);
+                                }
+                            }
+                        };
+                        physPulseLatchReleases.put(kc, deferredUp);
+                        staticMainHandler.postDelayed(deferredUp, QEMU_PULSE_LATCH_HOLD_MS);
+                        return true;
+                    }
+                    physKeyDownWallMs.remove(kc);
+                }
+            }
             return activity.callSuperDispatchKeyEvent(event);
         }
+
+        suppressEmulatorSoftKeyboard(activity, widget);
 
         final int keyCode = event.getKeyCode();
         final int action = event.getAction();
@@ -449,14 +606,14 @@ final class GameKeyboard {
         final String action = params.optString("action", "press").trim().toLowerCase(Locale.ROOT);
         if ("release_all".equals(action)) {
             cancelAllKeys();
-            return "{\"ok\":true}";
+            return "{\"ok\":true,\"text_input\":" + isTextInputActive(activity) + "}";
         }
         final String rawKey = params.optString("key", "").trim().toLowerCase(Locale.ROOT);
         final Integer mapped = KEY_NAME_MAP.get(rawKey);
         final int explicitCode = params.optInt("keyCode", 0);
         final int keyCode = mapped != null ? mapped : explicitCode;
         if (keyCode <= 0) {
-            return "{\"ok\":false}";
+            return "{\"ok\":false,\"text_input\":" + isTextInputActive(activity) + "}";
         }
         final int holdMs = Math.max(0, Math.min(5000, params.optInt("holdMs", 0)));
         final boolean shift = params.optBoolean("shift", false);
@@ -465,7 +622,7 @@ final class GameKeyboard {
         final boolean suppressChar = params.optBoolean("suppress_char", false);
 
         main.post(() -> handleLiveKeyOnUiThread(activity, keyCode, action, holdMs, shift, ctrl, alt, suppressChar));
-        return "{\"ok\":true}";
+        return "{\"ok\":true,\"text_input\":" + isTextInputActive(activity) + "}";
     }
 
     /**
@@ -474,10 +631,10 @@ final class GameKeyboard {
     String dispatchLiveText(Activity activity, JSONObject params) {
         final String text = params.optString("text", "");
         if (text.isEmpty()) {
-            return "{\"ok\":true}";
+            return "{\"ok\":true,\"text_input\":" + isTextInputActive(activity) + "}";
         }
         main.post(() -> insertTextOnUiThread(activity, text, 0));
-        return "{\"ok\":true}";
+        return "{\"ok\":true,\"text_input\":" + isTextInputActive(activity) + "}";
     }
 
     void cancelAllKeys() {

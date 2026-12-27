@@ -158,15 +158,43 @@ namespace mcdk {
             }
             SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0);
 
-            STARTUPINFOW si{};
-            si.cb         = sizeof(si);
-            si.dwFlags    = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-            si.wShowWindow = SW_HIDE;
-            si.hStdOutput = writePipe;
-            si.hStdError  = writePipe;
-            si.hStdInput  = GetStdHandle(STD_INPUT_HANDLE);
+            STARTUPINFOEXW siEx{};
+            siEx.StartupInfo.cb          = sizeof(STARTUPINFOW);
+            siEx.StartupInfo.dwFlags     = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+            siEx.StartupInfo.wShowWindow = SW_HIDE;
+            siEx.StartupInfo.hStdOutput  = writePipe;
+            siEx.StartupInfo.hStdError   = writePipe;
+            siEx.StartupInfo.hStdInput   = INVALID_HANDLE_VALUE;
 
-            PROCESS_INFORMATION pi{};
+            std::vector<BYTE> attrBuf;
+            DWORD             creationFlags = CREATE_NO_WINDOW;
+            SIZE_T            attrSize      = 0;
+            InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
+            if (attrSize > 0) {
+                attrBuf.resize(attrSize);
+                siEx.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrBuf.data());
+                if (InitializeProcThreadAttributeList(siEx.lpAttributeList, 1, 0, &attrSize)) {
+                    if (UpdateProcThreadAttribute(
+                            siEx.lpAttributeList,
+                            0,
+                            PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                            &writePipe,
+                            sizeof(HANDLE),
+                            nullptr,
+                            nullptr
+                        )) {
+                        siEx.StartupInfo.cb = sizeof(STARTUPINFOEXW);
+                        creationFlags |= EXTENDED_STARTUPINFO_PRESENT;
+                    } else {
+                        DeleteProcThreadAttributeList(siEx.lpAttributeList);
+                        siEx.lpAttributeList = nullptr;
+                    }
+                } else {
+                    siEx.lpAttributeList = nullptr;
+                }
+            }
+
+            PROCESS_INFORMATION  pi{};
             std::vector<wchar_t> mutableCmd(cmdLine.begin(), cmdLine.end());
             mutableCmd.push_back(L'\0');
 
@@ -176,12 +204,15 @@ namespace mcdk {
                 nullptr,
                 nullptr,
                 TRUE,
-                CREATE_NO_WINDOW,
+                creationFlags,
                 nullptr,
                 nullptr,
-                &si,
+                &siEx.StartupInfo,
                 &pi
             );
+            if (siEx.lpAttributeList) {
+                DeleteProcThreadAttributeList(siEx.lpAttributeList);
+            }
             CloseHandle(writePipe);
             if (!ok) {
                 CloseHandle(readPipe);
@@ -189,22 +220,49 @@ namespace mcdk {
                 return res;
             }
 
-            std::string captured;
-            char        chunk[4096];
-            DWORD       bytesRead = 0;
-            while (ReadFile(readPipe, chunk, sizeof(chunk), &bytesRead, nullptr) && bytesRead > 0) {
-                captured.append(chunk, bytesRead);
-            }
-            CloseHandle(readPipe);
+            constexpr std::size_t kMaxCapturedBytes = 4 * 1024 * 1024;
+            std::string           captured;
+            std::mutex            capMu;
+            std::thread           reader([readPipe, &captured, &capMu]() {
+                char  chunk[4096];
+                DWORD bytesRead = 0;
+                while (ReadFile(readPipe, chunk, sizeof(chunk), &bytesRead, nullptr) && bytesRead > 0) {
+                    std::lock_guard lk(capMu);
+                    if (captured.size() < kMaxCapturedBytes) {
+                        const std::size_t room = kMaxCapturedBytes - captured.size();
+                        captured.append(chunk, std::min<std::size_t>(bytesRead, room));
+                    }
+                }
+            });
 
             const DWORD waitState = WaitForSingleObject(pi.hProcess, timeoutMs);
             if (waitState == WAIT_TIMEOUT) {
                 TerminateProcess(pi.hProcess, 1);
+                CancelIoEx(readPipe, nullptr);
+                if (reader.joinable()) {
+                    CancelSynchronousIo(reader.native_handle());
+                }
+                CloseHandle(readPipe);
+                if (reader.joinable()) {
+                    reader.join();
+                }
+                std::lock_guard lk(capMu);
                 res.exitCode = -2;
                 res.output   = "Subcommand timed out\n" + captured;
             } else {
                 DWORD code = 1;
                 GetExitCodeProcess(pi.hProcess, &code);
+                // 子进程已退出，若仍有分离的孙进程残留写端句柄，最多等待 150ms 排空尾随输出即打断读取
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                CancelIoEx(readPipe, nullptr);
+                if (reader.joinable()) {
+                    CancelSynchronousIo(reader.native_handle());
+                }
+                CloseHandle(readPipe);
+                if (reader.joinable()) {
+                    reader.join();
+                }
+                std::lock_guard lk(capMu);
                 res.exitCode = static_cast<int>(code);
                 res.output   = std::move(captured);
             }

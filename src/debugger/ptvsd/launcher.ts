@@ -23,10 +23,15 @@ import { saveSession, getAllPersistedSessions, removePersistedSession, clearSess
 import { isForegroundModpcRunning } from './processDetector';
 
 let sharedProcessManager: McdkProcessManager | undefined;
+let viewportLaunchPreparer: (() => Promise<() => void>) | undefined;
 const attachedDapPorts = new Set<number>();
 
 export function setPtvsdProcessManager(manager: McdkProcessManager | undefined): void {
     sharedProcessManager = manager;
+}
+
+export function setViewportLaunchPreparer(preparer: (() => Promise<() => void>) | undefined): void {
+    viewportLaunchPreparer = preparer;
 }
 
 export function notifyDapDisconnected(port: number): void {
@@ -172,26 +177,44 @@ async function tryReattachExistingSession(
     return undefined;
 }
 
+let sharedPcLaunchChain: Promise<void> = Promise.resolve();
+
 /**
- * 等待调试端口就绪
+ * 将本地 PC 普通启动、侧边栏断点调试启动与 F5 启动放入同一串行队列，避免并发争抢首实例锁或调试端口。
+ */
+export function enqueuePcLaunch<T>(fn: () => Promise<T>): Promise<T> {
+    const next = sharedPcLaunchChain.then(fn, fn);
+    sharedPcLaunchChain = next.then(
+        () => undefined,
+        () => undefined
+    );
+    return next;
+}
+
+/**
+ * 等待调试端口就绪（并发感知目标进程早退以立即失败，避免无意义等待至超时）
  */
 async function waitForDebugPort(
     host: string,
     port: number,
     timeout: number,
-    token?: vscode.CancellationToken
+    token?: vscode.CancellationToken,
+    hasProcessExited?: () => boolean
 ): Promise<boolean> {
     const startTime = Date.now();
     const checkInterval = 500;
 
     while (Date.now() - startTime < timeout) {
-        if (token?.isCancellationRequested) {
+        if (token?.isCancellationRequested || hasProcessExited?.()) {
             return false;
         }
 
         const connected = await isDebugPortActive(host, port);
         if (connected) {
             return true;
+        }
+        if (hasProcessExited?.()) {
+            return false;
         }
 
         await new Promise(r => setTimeout(r, checkInterval));
@@ -208,30 +231,32 @@ export async function launchPtvsdDebugSession(
     extensionPath: string,
     hostBridgeManager: HostBridgeManager
 ): Promise<vscode.DebugConfiguration | undefined> {
-    const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
-    if (!workspaceFolder) {
-        vscode.window.showErrorMessage('请先打开工作区');
-        return undefined;
-    }
+    return enqueuePcLaunch(async () => {
+        const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
+        if (!workspaceFolder) {
+            vscode.window.showErrorMessage('请先打开工作区');
+            return undefined;
+        }
 
-    const ptvsdConfig = getDebugConfigFromSettings(launchConfig);
-    const timeout = launchConfig.timeout ?? getMcdevSetting<number>('timeout', 60000);
-    const mcdkPathConfig = launchConfig.mcdkPath ?? getMcdevSetting<string>('mcdkPath', '');
-    const mcdkPath = getMcdkPath(workspaceFolder, mcdkPathConfig, extensionPath);
+        const ptvsdConfig = getDebugConfigFromSettings(launchConfig);
+        const timeout = launchConfig.timeout ?? getMcdevSetting<number>('timeout', 60000);
+        const mcdkPathConfig = launchConfig.mcdkPath ?? getMcdevSetting<string>('mcdkPath', '');
+        const mcdkPath = getMcdkPath(workspaceFolder, mcdkPathConfig, extensionPath);
 
-    const existingSession = await tryReattachExistingSession(ptvsdConfig);
-    if (existingSession) {
-        return existingSession;
-    }
+        const existingSession = await tryReattachExistingSession(ptvsdConfig);
+        if (existingSession) {
+            return existingSession;
+        }
 
-    return spawnAndWaitForPtvsdInstance({
-        workspaceFolder,
-        extensionPath,
-        hostBridgeManager,
-        ptvsdConfig,
-        timeout,
-        mcdkPath,
-        notifySubClient: false,
+        return spawnAndWaitForPtvsdInstance({
+            workspaceFolder,
+            extensionPath,
+            hostBridgeManager,
+            ptvsdConfig,
+            timeout,
+            mcdkPath,
+            notifySubClient: false,
+        });
     });
 }
 
@@ -242,25 +267,27 @@ export async function launchNewInstance(
     extensionPath: string,
     hostBridgeManager: HostBridgeManager
 ): Promise<vscode.DebugConfiguration | undefined> {
-    const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
-    if (!workspaceFolder) {
-        vscode.window.showErrorMessage('请先打开工作区');
-        return undefined;
-    }
+    return enqueuePcLaunch(async () => {
+        const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
+        if (!workspaceFolder) {
+            vscode.window.showErrorMessage('请先打开工作区');
+            return undefined;
+        }
 
-    const ptvsdConfig = getDebugConfigFromSettings();
-    const timeout = getMcdevSetting<number>('timeout', 60000);
-    const mcdkPathConfig = getMcdevSetting<string>('mcdkPath', '');
-    const mcdkPath = getMcdkPath(workspaceFolder, mcdkPathConfig, extensionPath);
+        const ptvsdConfig = getDebugConfigFromSettings();
+        const timeout = getMcdevSetting<number>('timeout', 60000);
+        const mcdkPathConfig = getMcdevSetting<string>('mcdkPath', '');
+        const mcdkPath = getMcdkPath(workspaceFolder, mcdkPathConfig, extensionPath);
 
-    return spawnAndWaitForPtvsdInstance({
-        workspaceFolder,
-        extensionPath,
-        hostBridgeManager,
-        ptvsdConfig,
-        timeout,
-        mcdkPath,
-        notifySubClient: true,
+        return spawnAndWaitForPtvsdInstance({
+            workspaceFolder,
+            extensionPath,
+            hostBridgeManager,
+            ptvsdConfig,
+            timeout,
+            mcdkPath,
+            notifySubClient: true,
+        });
     });
 }
 
@@ -332,7 +359,15 @@ async function spawnAndWaitForPtvsdInstance(params: {
         throw new Error('McdkProcessManager is not initialized');
     }
 
+    const embedByDefault = isEmbedViewportByDefault();
+    const releaseViewportPrewarm =
+        embedByDefault && viewportLaunchPreparer
+            ? await viewportLaunchPreparer()
+            : undefined;
+
     let stopLaunchedProcess: () => void;
+    let childExitedEarly = false;
+    let childEarlyExitCode: number | null = null;
     try {
         const launched = sharedProcessManager.launch({
             label: sharedProcessManager.allocateIndexedLabel(workspaceFolder.name),
@@ -342,13 +377,19 @@ async function spawnAndWaitForPtvsdInstance(params: {
             env,
             closeOnExit: false,
             isDebug: true,
-            dockedByDefault: isEmbedViewportByDefault(),
+            debugPort: session.debugPort,
+            dockedByDefault: embedByDefault,
         });
         // 游戏子进程退出时自动释放调试端口与持久化记录，防止首选端口永久泄漏
-        launched.child.once('close', () => {
+        launched.child.once('close', code => {
+            childExitedEarly = true;
+            childEarlyExitCode = code;
             attachedDapPorts.delete(session.debugPort);
             removeSession(session.debugPort);
             void removePersistedSession(session.debugPort);
+        });
+        launched.child.once('error', () => {
+            childExitedEarly = true;
         });
         if (bridgeLaunch) {
             hostBridgeManager.trackProcess(bridgeLaunch.registrationId, launched.child);
@@ -360,6 +401,8 @@ async function spawnAndWaitForPtvsdInstance(params: {
         }
         removeSession(session.debugPort);
         throw error;
+    } finally {
+        releaseViewportPrewarm?.();
     }
     postLaunchGameRulesSync?.();
 
@@ -372,7 +415,13 @@ async function spawnAndWaitForPtvsdInstance(params: {
         async (progress, token): Promise<vscode.DebugConfiguration | undefined> => {
             progress.report({ message: `等待游戏启动并初始化调试器 (端口: ${session.debugPort})...` });
 
-            const portReady = await waitForDebugPort(ptvsdConfig.ip, session.debugPort, timeout, token);
+            const portReady = await waitForDebugPort(
+                ptvsdConfig.ip,
+                session.debugPort,
+                timeout,
+                token,
+                () => childExitedEarly
+            );
 
             if (token.isCancellationRequested) {
                 stopLaunchedProcess();
@@ -385,13 +434,25 @@ async function spawnAndWaitForPtvsdInstance(params: {
             }
 
             if (!portReady) {
-                vscode.window.showErrorMessage(
-                    `等待调试器超时 (${timeout / 1000}秒)。\n` +
-                        '可能的原因：\n' +
-                        '1. 游戏启动较慢，请尝试增加 timeout 配置\n' +
-                        '2. 游戏版本不支持 ptvsd 调试'
-                );
+                stopLaunchedProcess();
+                if (bridgeLaunch) {
+                    hostBridgeManager.releaseLaunch(bridgeLaunch.registrationId);
+                }
                 removeSession(session.debugPort);
+                if (childExitedEarly) {
+                    vscode.window.showErrorMessage(
+                        `游戏或启动器在调试端口就绪前已退出${
+                            childEarlyExitCode !== null ? ` (退出码: ${childEarlyExitCode})` : ''
+                        }，请查看运行日志面板了解详情。`
+                    );
+                } else {
+                    vscode.window.showErrorMessage(
+                        `等待调试器超时 (${timeout / 1000}秒)，已自动终止挂起的启动会话。\n` +
+                            '可能的原因：\n' +
+                            '1. 游戏启动较慢，请尝试增加 timeout 配置\n' +
+                            '2. 游戏版本不支持 ptvsd 调试'
+                    );
+                }
                 return undefined;
             }
 

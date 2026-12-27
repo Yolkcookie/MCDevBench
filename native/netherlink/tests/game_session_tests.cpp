@@ -383,6 +383,38 @@ void timelineIsCapped() {
     CHECK(!sessions.snapshot(false).contains("events"));
 }
 
+void retiredSessionsCannotHijackNewLaunch() {
+    Fixture fixture;
+    auto    sessions = fixture.make();
+    sessions.launched(launchResult("s-old", "w1"));
+    sessions.attach("s-old", 100, fixture.opener());
+    sessions.runtimeWorld(true, "w1");
+
+    // 显式停止旧会话 s-old
+    const auto stopped = sessions.stop(true);
+    CHECK(stopped["stopped"] == true && stopped["session"] == "s-old");
+    sessions.gameDied("s-old");
+    CHECK(sessions.snapshot()["phase"] == "exited");
+
+    // Android AMS 若意外用旧 Intent 重拉起了已停止的 s-old，必须拒绝登记，不得复活旧会话
+    const auto rejectedAfterStop = sessions.attach("s-old", 101, fixture.opener());
+    CHECK(rejectedAfterStop.value("rejected", false) == true);
+    CHECK(sessions.snapshot()["phase"] == "exited");
+
+    // 紧接着启动新会话 s-new 时，迟到的旧 s-old 进程更不得反客为主替换掉正在启动的 s-new
+    sessions.launched(launchResult("s-new", "w2"));
+    CHECK(sessions.sessionId() == "s-new" && sessions.snapshot()["phase"] == "launching");
+    const auto rejectedDuringNewLaunch = sessions.attach("s-old", 102, fixture.opener());
+    CHECK(rejectedDuringNewLaunch.value("rejected", false) == true);
+    CHECK(sessions.sessionId() == "s-new" && sessions.snapshot()["phase"] == "launching");
+
+    // 真正的 s-new 进程正常登记并进入世界
+    const auto attachedNew = sessions.attach("s-new", 200, fixture.opener());
+    CHECK(attachedNew.value("rejected", false) == false);
+    CHECK(attachedNew["token"] == "launch-token");
+    CHECK(sessions.sessionId() == "s-new" && sessions.snapshot()["phase"] == "loading");
+}
+
 } // namespace
 
 int main() {
@@ -398,5 +430,6 @@ int main() {
     agentRestartEdgeCases();
     readsJavaWrittenSessions();
     timelineIsCapped();
+    retiredSessionsCannotHijackNewLaunch();
     return nl::test::finish("game_session_tests");
 }

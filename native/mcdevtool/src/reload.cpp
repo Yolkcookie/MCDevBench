@@ -28,7 +28,7 @@ namespace MCDevTool::HotReload {
         HANDLE            hDir = INVALID_HANDLE_VALUE;
         OVERLAPPED        ov{};
         std::vector<BYTE> buffer;
-        HANDLE            eventHandle = nullptr;
+        bool              pending = false;
 
         // 禁止拷贝，但允许移动
         WatchItem()                            = default;
@@ -39,18 +39,14 @@ namespace MCDevTool::HotReload {
           hDir(std::exchange(other.hDir, INVALID_HANDLE_VALUE)),
           ov(other.ov),
           buffer(std::move(other.buffer)),
-          eventHandle(std::exchange(other.eventHandle, nullptr)) {
-            // 重置 ov 的 hEvent 指向自己
-            ov.hEvent = eventHandle;
-        }
+          pending(std::exchange(other.pending, false)) {}
         WatchItem& operator=(WatchItem&& other) noexcept {
             if (this != &other) {
-                dir         = std::move(other.dir);
-                hDir        = std::exchange(other.hDir, INVALID_HANDLE_VALUE);
-                ov          = other.ov;
-                buffer      = std::move(other.buffer);
-                eventHandle = std::exchange(other.eventHandle, nullptr);
-                ov.hEvent   = eventHandle;
+                dir     = std::move(other.dir);
+                hDir    = std::exchange(other.hDir, INVALID_HANDLE_VALUE);
+                ov      = other.ov;
+                buffer  = std::move(other.buffer);
+                pending = std::exchange(other.pending, false);
             }
             return *this;
         }
@@ -67,8 +63,9 @@ namespace MCDevTool::HotReload {
     // ------------------------------------------------------------
 
     static bool startWatch(WatchItem& item) {
+        ZeroMemory(&item.ov, sizeof(item.ov));
         DWORD bytesReturned = 0;
-        return ReadDirectoryChangesW(
+        const BOOL ok       = ReadDirectoryChangesW(
             item.hDir,
             item.buffer.data(),
             static_cast<DWORD>(item.buffer.size()),
@@ -78,6 +75,12 @@ namespace MCDevTool::HotReload {
             &item.ov,
             nullptr
         );
+        if (ok || GetLastError() == ERROR_IO_PENDING) {
+            item.pending = true;
+            return true;
+        }
+        item.pending = false;
+        return false;
     }
 
     // ------------------------------------------------------------
@@ -104,9 +107,6 @@ namespace MCDevTool::HotReload {
             item.dir = fs::absolute(dir);
             item.buffer.resize(BUFFER_SIZE);
 
-            item.eventHandle = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-            if (!item.eventHandle) continue;
-
             item.hDir = CreateFileW(
                 item.dir.wstring().c_str(),
                 FILE_LIST_DIRECTORY,
@@ -118,16 +118,11 @@ namespace MCDevTool::HotReload {
             );
 
             if (item.hDir == INVALID_HANDLE_VALUE) {
-                CloseHandle(item.eventHandle);
                 continue;
             }
 
-            ZeroMemory(&item.ov, sizeof(item.ov));
-            item.ov.hEvent = item.eventHandle;
-
             // 注意：不在这里调用 startWatch，移动到线程内部首次调用
             // 因为异步操作会使用 OVERLAPPED 结构的地址，移动后地址会变
-
             items.emplace_back(std::move(item));
         }
 
@@ -135,27 +130,28 @@ namespace MCDevTool::HotReload {
             return std::nullopt;
         }
 
-        // 后台监听线程
+        // 后台监听线程：基于 IOCP 突破 WaitForMultipleObjects 64 句柄上限，并在退出前用 CancelIoEx 安全排空所有异步 IRP
         return std::thread([items = std::move(items), onFileChanged, shouldWatchFile = std::move(shouldWatchFile), stopFlag]() mutable {
-            std::vector<HANDLE> waitHandles;
-            waitHandles.reserve(items.size() + 1);
-
-            // 创建用于停止的事件
-            HANDLE stopEvent = nullptr;
-            if (stopFlag) {
-                stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-                if (stopEvent) {
-                    waitHandles.push_back(stopEvent);
+            HANDLE iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 1);
+            if (!iocp) {
+                for (auto& i : items) {
+                    if (i.hDir != INVALID_HANDLE_VALUE) {
+                        CloseHandle(i.hDir);
+                    }
                 }
+                return;
             }
 
-            for (auto& i : items) {
-                waitHandles.push_back(i.eventHandle);
-            }
-
-            // 在线程内首次启动监听（此时 items 已经不会再移动）
-            for (auto& i : items) {
-                if (!startWatch(i)) {
+            std::size_t pendingCount = 0;
+            for (std::size_t idx = 0; idx < items.size(); ++idx) {
+                auto& i = items[idx];
+                if (!CreateIoCompletionPort(i.hDir, iocp, static_cast<ULONG_PTR>(idx + 1), 0)) {
+                    std::cerr << "[ERROR] Failed to bind IOCP for: " << i.dir << std::endl;
+                    continue;
+                }
+                if (startWatch(i)) {
+                    ++pendingCount;
+                } else {
                     std::cerr << "[ERROR] Failed to start watch for: " << i.dir << std::endl;
                 }
             }
@@ -164,123 +160,129 @@ namespace MCDevTool::HotReload {
             std::unordered_map<std::wstring, std::chrono::steady_clock::time_point> lastTriggerTime;
             std::mutex                                                              debounceMapMutex;
 
-            // 如果有 stopFlag，启动一个辅助线程来检测并触发 stopEvent
-            std::thread stopChecker;
-            if (stopFlag && stopEvent) {
-                stopChecker = std::thread([stopFlag, stopEvent]() {
-                    while (!stopFlag->load()) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            while (pendingCount > 0 && (!stopFlag || !stopFlag->load())) {
+                DWORD       bytes   = 0;
+                ULONG_PTR   compKey = 0;
+                LPOVERLAPPED ovPtr  = nullptr;
+                const BOOL  dequeued = GetQueuedCompletionStatus(iocp, &bytes, &compKey, &ovPtr, 50);
+
+                if (!dequeued) {
+                    const DWORD err = GetLastError();
+                    if (err == WAIT_TIMEOUT && ovPtr == nullptr) {
+                        continue;
                     }
-                    SetEvent(stopEvent);
-                });
-            }
-
-            const DWORD itemStartIndex = stopEvent ? 1 : 0;
-
-            while (true) {
-                DWORD result =
-                    WaitForMultipleObjects(static_cast<DWORD>(waitHandles.size()), waitHandles.data(), FALSE, INFINITE);
-
-                if (result == WAIT_FAILED) {
-                    std::cerr << "[ERROR] WAIT_FAILED, GetLastError=" << GetLastError() << std::endl;
-                    break;
-                }
-
-                DWORD index = result - WAIT_OBJECT_0;
-
-                // 检查是否是停止事件
-                if (stopEvent && index == 0) {
-                    break;
-                }
-
-                // 调整索引以匹配 items
-                DWORD itemIndex = index - itemStartIndex;
-                if (itemIndex >= items.size()) {
+                    if (ovPtr != nullptr && compKey >= 1 && compKey <= items.size()) {
+                        items[compKey - 1].pending = false;
+                        if (pendingCount > 0) {
+                            --pendingCount;
+                        }
+                    }
+                    if (stopFlag && stopFlag->load()) {
+                        break;
+                    }
                     continue;
                 }
 
-                auto& item = items[itemIndex];
-
-                DWORD bytes = 0;
-                if (!GetOverlappedResult(item.hDir, &item.ov, &bytes, FALSE)) {
-                    continue;
+                if (compKey == 0 || compKey > items.size()) {
+                    break;
                 }
 
-                BYTE* ptr = item.buffer.data();
-                auto  now = std::chrono::steady_clock::now();
+                auto& item   = items[compKey - 1];
+                item.pending = false;
+                if (pendingCount > 0) {
+                    --pendingCount;
+                }
 
-                while (true) {
-                    auto* fni = reinterpret_cast<FILE_NOTIFY_INFORMATION*>(ptr);
+                if (stopFlag && stopFlag->load()) {
+                    break;
+                }
 
-                    std::wstring name(fni->FileName, fni->FileNameLength / sizeof(wchar_t));
+                if (bytes >= sizeof(FILE_NOTIFY_INFORMATION)) {
+                    BYTE* ptr = item.buffer.data();
+                    auto  now = std::chrono::steady_clock::now();
 
-                    fs::path fullPath = item.dir / name;
+                    while (true) {
+                        auto* fni = reinterpret_cast<FILE_NOTIFY_INFORMATION*>(ptr);
+                        std::wstring name(fni->FileName, fni->FileNameLength / sizeof(wchar_t));
+                        fs::path fullPath = item.dir / name;
 
-                    // std::wcerr << L"[DEBUG] Action=" << fni->Action << L" File=" << fullPath.wstring() << std::endl;
+                        if (fni->Action == FILE_ACTION_MODIFIED && (!shouldWatchFile || shouldWatchFile(fullPath))) {
+                            std::wstring pathKey       = fullPath.wstring();
+                            bool         shouldTrigger = false;
 
-                    // 仅处理文件修改事件 (FILE_ACTION_MODIFIED)
-                    // 当监听 FILE_NOTIFY_CHANGE_LAST_WRITE 时，Action 仍然是 FILE_ACTION_MODIFIED
-                    if (fni->Action == FILE_ACTION_MODIFIED && (!shouldWatchFile || shouldWatchFile(fullPath))) {
-                        std::wstring pathKey       = fullPath.wstring();
-                        bool         shouldTrigger = false;
+                            {
+                                std::lock_guard<std::mutex> lock(debounceMapMutex);
+                                auto                        it = lastTriggerTime.find(pathKey);
+                                if (it == lastTriggerTime.end()) {
+                                    shouldTrigger            = true;
+                                    lastTriggerTime[pathKey] = now;
+                                } else {
+                                    auto elapsed =
+                                        std::chrono::duration_cast<std::chrono::milliseconds>(now - it->second).count();
+                                    if (elapsed >= DEBOUNCE_MS) {
+                                        shouldTrigger = true;
+                                        it->second    = now;
+                                    }
+                                }
+                            }
 
-                        {
-                            std::lock_guard<std::mutex> lock(debounceMapMutex);
-                            auto                        it = lastTriggerTime.find(pathKey);
-                            if (it == lastTriggerTime.end()) {
-                                shouldTrigger            = true;
-                                lastTriggerTime[pathKey] = now;
-                            } else {
-                                auto elapsed =
-                                    std::chrono::duration_cast<std::chrono::milliseconds>(now - it->second).count();
-                                if (elapsed >= DEBOUNCE_MS) {
-                                    shouldTrigger = true;
-                                    it->second    = now;
+                            if (shouldTrigger) {
+                                try {
+                                    onFileChanged(fullPath);
+                                } catch (const std::exception& e) {
+                                    std::cerr << "Error in onFileChanged callback: " << e.what() << std::endl;
                                 }
                             }
                         }
 
-                        if (shouldTrigger) {
-                            try {
-                                onFileChanged(fullPath);
-                            } catch (const std::exception& e) {
-                                std::cerr << "Error in onFileChanged callback: " << e.what() << std::endl;
-                            }
+                        if (fni->NextEntryOffset == 0) {
+                            break;
                         }
+                        ptr += fni->NextEntryOffset;
                     }
-
-                    if (fni->NextEntryOffset == 0) {
-                        break;
-                    }
-
-                    ptr += fni->NextEntryOffset;
                 }
 
-                // 重新投递监听
-                ZeroMemory(&item.ov, sizeof(item.ov));
-                item.ov.hEvent = item.eventHandle;
-                startWatch(item);
+                if (!stopFlag || !stopFlag->load()) {
+                    if (startWatch(item)) {
+                        ++pendingCount;
+                    }
+                }
             }
 
-            // 等待 stopChecker 线程结束
-            if (stopChecker.joinable()) {
-                stopChecker.join();
+            // 退出前取消所有仍在途的异步目录监听 IRP，并等待内核完成包全部排空后再释放句柄与内存
+            for (auto& i : items) {
+                if (i.pending && i.hDir != INVALID_HANDLE_VALUE) {
+                    CancelIoEx(i.hDir, &i.ov);
+                }
             }
-
-            // cleanup
-            if (stopEvent) {
-                CloseHandle(stopEvent);
+            while (pendingCount > 0) {
+                DWORD        bytes   = 0;
+                ULONG_PTR    compKey = 0;
+                LPOVERLAPPED ovPtr   = nullptr;
+                const BOOL   ok      = GetQueuedCompletionStatus(iocp, &bytes, &compKey, &ovPtr, 2000);
+                if (!ok && ovPtr == nullptr) {
+                    break;
+                }
+                if (compKey >= 1 && compKey <= items.size() && items[compKey - 1].pending) {
+                    items[compKey - 1].pending = false;
+                    --pendingCount;
+                } else if (ovPtr != nullptr) {
+                    --pendingCount;
+                }
             }
 
             for (auto& i : items) {
                 if (i.hDir != INVALID_HANDLE_VALUE) {
+                    if (i.pending) {
+                        DWORD ignoredBytes = 0;
+                        GetOverlappedResult(i.hDir, &i.ov, &ignoredBytes, TRUE);
+                        i.pending = false;
+                    }
                     CloseHandle(i.hDir);
-                }
-
-                if (i.eventHandle) {
-                    CloseHandle(i.eventHandle);
+                    i.hDir = INVALID_HANDLE_VALUE;
                 }
             }
+            CloseHandle(iocp);
         });
     }
 

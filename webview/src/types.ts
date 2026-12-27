@@ -384,6 +384,7 @@ export interface NlkDeviceSummary {
   isApkTranslator?: boolean;
   isEmulator?: boolean;
   emulatorRunning?: boolean;
+  usesNativeWindow?: boolean;
   agent_version?: string;
   agentOutdated?: boolean;
   remote?: string;
@@ -487,6 +488,7 @@ export interface NetherLinkStateSnapshot {
   version?: string;
   apkAvailable: boolean;
   apkPath: string;
+  nativeViewportSupported?: boolean;
   daemonRunning: boolean;
   listenEndpoint?: string;
   devices: NlkDeviceSummary[];

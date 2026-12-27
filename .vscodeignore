@@ -1,5 +1,6 @@
 .vscode/**
 .vscode-test/**
+.github/**
 .record/**
 src/**
 .gitignore
@@ -19,4 +20,5 @@ scripts/**
 temps/**
 WEBVIEW_REFACTOR.md
 AGENTS.md
+CLAUDE.md
 *.vsix

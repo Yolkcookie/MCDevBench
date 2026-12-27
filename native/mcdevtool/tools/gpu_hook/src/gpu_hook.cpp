@@ -190,6 +190,12 @@ namespace {
 BOOL APIENTRY DllMain(HMODULE hMod, DWORD reason, LPVOID lpReserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hMod);
+        HMODULE pinnedSelf = nullptr;
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            reinterpret_cast<LPCWSTR>(&DllMain),
+            &pinnedSelf
+        );
         LARGE_INTEGER freq{};
         QueryPerformanceFrequency(&freq);
         g_qpfFreq = freq.QuadPart;

@@ -37,7 +37,7 @@ public:
         : socket_(std::move(socket)), hubTimer_(socket_.get_executor()), hub_(std::move(hub)), serial_(serial) {}
 
     void start(std::chrono::milliseconds helloTimeout);
-    void send(std::string_view text);
+    bool send(std::string_view text);
     void close();
 
     [[nodiscard]] bool          authenticated() const noexcept { return authenticated_; }
@@ -105,9 +105,14 @@ public:
             return;
         }
         const std::int64_t id = nextId_++;
-        auto               timer = std::make_shared<asio::steady_timer>(io_, timeout);
+        const std::string  serialized = proto::serialize(proto::RpcRequest{id, std::move(method), std::move(params)});
+        if (!active_->send(serialized)) {
+            callback(makeError(ErrorCode::invalid_argument,
+                               "The request payload exceeds the maximum runtime frame limit or the connection closed"));
+            return;
+        }
+        auto timer = std::make_shared<asio::steady_timer>(io_, timeout);
         pending_.emplace(id, Pending{std::move(callback), timer, active_->serial()});
-        active_->send(proto::serialize(proto::RpcRequest{id, std::move(method), std::move(params)}));
         timer->async_wait([weak = weak_from_this(), id](const asio::error_code& error) {
             if (error) {
                 return; // 已取消：响应先到
@@ -315,15 +320,19 @@ void Connection::doRead() {
     });
 }
 
-void Connection::send(const std::string_view text) {
+bool Connection::send(const std::string_view text) {
+    if (closed_) {
+        return false;
+    }
     auto frame = proto::encodeJsonFrame(text);
-    if (!frame || closed_) {
-        return;
+    if (!frame) {
+        return false;
     }
     writes_.push_back(std::move(frame).value());
     if (writes_.size() == 1) {
         doWrite();
     }
+    return true;
 }
 
 void Connection::doWrite() {

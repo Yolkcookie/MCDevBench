@@ -1,6 +1,7 @@
 package dev.netherlink.agent;
 
 import android.app.ActivityManager;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Bundle;
@@ -112,7 +113,7 @@ public final class GameLauncher {
                     : worldId.equals(GameContract.DEFAULT_WORLD_ID) ? GameContract.DEFAULT_WORLD_NAME : worldId;
             Intent intent = new Intent()
                     .setClassName(context, GameContract.DECLARED_ACTIVITY)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK)
                     .putExtra(GameContract.EXTRA_SESSION_ID, sessionId)
                     .putExtra(GameContract.EXTRA_SESSION_DIR, sessionDir.getAbsolutePath())
                     .putExtra(GameContract.EXTRA_RUNTIME_APK, runtime.sourceDir)
@@ -163,6 +164,47 @@ public final class GameLauncher {
         return 0;
     }
 
+    /**
+     * 从 Android AMS 任务列表中销毁所有残留的 :game Activity 任务栈：
+     * 避免直接 killProcess 栈顶前台 Activity 时被系统误判为前台崩溃并在数毫秒内用旧 Intent 自动重启僵尸游戏进程。
+     */
+    public static void finishGameAppTasks(Context context) {
+        ActivityManager manager = context.getSystemService(ActivityManager.class);
+        if (manager == null) {
+            return;
+        }
+        List<ActivityManager.AppTask> tasks;
+        try {
+            tasks = manager.getAppTasks();
+        } catch (RuntimeException ignored) {
+            return;
+        }
+        if (tasks == null) {
+            return;
+        }
+        for (ActivityManager.AppTask task : tasks) {
+            if (task == null) {
+                continue;
+            }
+            try {
+                ActivityManager.RecentTaskInfo info = task.getTaskInfo();
+                if (info == null) {
+                    continue;
+                }
+                ComponentName base = info.baseActivity != null
+                        ? info.baseActivity
+                        : (info.baseIntent != null ? info.baseIntent.getComponent() : null);
+                ComponentName top = info.topActivity;
+                boolean isGameTask = (base != null && GameContract.DECLARED_ACTIVITY.equals(base.getClassName()))
+                        || (top != null && GameContract.DECLARED_ACTIVITY.equals(top.getClassName()));
+                if (isGameTask) {
+                    task.finishAndRemoveTask();
+                }
+            } catch (RuntimeException ignored) {
+            }
+        }
+    }
+
     public static void killGameProcess(Context context) {
         ActivityManager manager = context.getSystemService(ActivityManager.class);
         List<ActivityManager.RunningAppProcessInfo> processes = manager.getRunningAppProcesses();
@@ -182,6 +224,7 @@ public final class GameLauncher {
      * 没有游戏进程时立即返回 true；超时返回 false。在调用线程上同步等待，通常只需约 100 ms。
      */
     static boolean killGameProcessAndWait(Context context, long timeoutMs) {
+        finishGameAppTasks(context);
         killGameProcess(context);
         long deadline = SystemClock.uptimeMillis() + timeoutMs;
         while (findGamePid(context) != 0) {
@@ -189,6 +232,8 @@ public final class GameLauncher {
                 return false;
             }
             SystemClock.sleep(GAME_EXIT_POLL_MS);
+            finishGameAppTasks(context);
+            killGameProcess(context);
         }
         return true;
     }

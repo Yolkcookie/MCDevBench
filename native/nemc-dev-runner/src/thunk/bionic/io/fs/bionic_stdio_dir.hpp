@@ -108,16 +108,19 @@ inline void RegisterStdioAndDirThunks(const std::shared_ptr<BionicContext>& ctx)
     });
 
     (void)t.Register("fclose", "libc.so", [hub, st_state](GuestCpuState& st) {
+        std::FILE* fp = nullptr;
         int linked_fd = -1;
         {
             std::lock_guard lk(st_state->mu);
             if (auto it = st_state->files.find(st.x[0]); it != st_state->files.end()) {
+                fp = it->second.fp;
                 linked_fd = it->second.linked_fd;
-                if (it->second.fp) std::fclose(it->second.fp);
                 st_state->files.erase(it);
             }
         }
+        // 先关闭关联的沙盒 fd（内部持 io_mu 排空并发读写并解除借用引用），再释放底层 std::FILE*
         if (linked_fd >= 0) (void)hub->fs().Close(linked_fd);
+        if (fp) std::fclose(fp);
         st.x[0] = 0;
     });
 

@@ -38,13 +38,22 @@ export class McpDeployManager implements vscode.Disposable {
     private serverHost = 'localhost';
     private serverPort = 19133;
     private authToken = '';
+    private startupSyncTimer?: NodeJS.Timeout;
 
     constructor(private readonly context: vscode.ExtensionContext) {
-        // 若用户此前已部署过跳板 MCP，在插件激活时静默同步最新二进制（含代码诊断引擎，版本升级永不脱节）
-        void this.silentRefreshInstalledBridgeIfPresent();
+        // 若用户此前已部署过跳板 MCP，延迟至 VS Code 首屏渲染完成后在后台静默同步最新二进制，不抢占启动期磁盘 IO
+        this.startupSyncTimer = setTimeout(() => {
+            this.startupSyncTimer = undefined;
+            void this.silentRefreshInstalledBridgeIfPresent();
+        }, 3500);
+        this.startupSyncTimer.unref?.();
     }
 
     public dispose(): void {
+        if (this.startupSyncTimer) {
+            clearTimeout(this.startupSyncTimer);
+            this.startupSyncTimer = undefined;
+        }
         this.stateEmitter.dispose();
     }
 

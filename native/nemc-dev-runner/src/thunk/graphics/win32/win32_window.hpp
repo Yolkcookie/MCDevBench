@@ -132,13 +132,21 @@ struct Win32SurfaceWindow {
     Win32LoadingOverlay loading_overlay;
 
     void SetPointerCapture(bool captured) noexcept {
-        if (parked_.load(std::memory_order_acquire)) captured = false;
+        if (IsOffscreen()) captured = false;
         pointer_capture.SetDesiredCapture(captured);
         if (IsUiThread()) pointer_capture.SyncOnUiThread(hwnd);
     }
 
     [[nodiscard]] bool IsPointerCaptured() const noexcept { return pointer_capture.IsCaptured(); }
     [[nodiscard]] bool IsParked() const noexcept { return desired_parked_.load(std::memory_order_acquire); }
+    [[nodiscard]] bool IsOffscreen() const noexcept {
+        if (!hwnd || !::IsWindow(hwnd) || !::IsWindowVisible(hwnd) || ::IsIconic(hwnd)) return true;
+        RECT rc{};
+        if (!::GetWindowRect(hwnd, &rc)) return true;
+        const int vx = ::GetSystemMetrics(SM_XVIRTUALSCREEN);
+        const int vw = std::max(800, ::GetSystemMetrics(SM_CXVIRTUALSCREEN));
+        return rc.left >= (vx + vw + 40);
+    }
     [[nodiscard]] bool IsTextInputActive() const noexcept { return desired_text_input_.load(std::memory_order_acquire); }
     [[nodiscard]] bool IsUiThread() const noexcept { return ui_thread_id != 0 && ::GetCurrentThreadId() == ui_thread_id; }
 
@@ -351,7 +359,8 @@ private:
         ::GetWindowRect(hwnd, &cur);
         const int cur_w = std::max(480, static_cast<int>(cur.right - cur.left));
         const int cur_h = std::max(320, static_cast<int>(cur.bottom - cur.top));
-        if (cur.left < vx + vw + 40 && !::IsIconic(hwnd)) saved_normal_rect_ = cur;
+        const DWORD cur_style = static_cast<DWORD>(::GetWindowLongPtrW(hwnd, GWL_STYLE));
+        if (cur.left < vx + vw + 40 && !::IsIconic(hwnd) && (cur_style & WS_POPUP) == 0) saved_normal_rect_ = cur;
 
         if (target) {
             pointer_capture.SetDesiredCapture(false);
@@ -365,6 +374,11 @@ private:
             parked_.store(true, std::memory_order_release);
         } else {
             parked_.store(false, std::memory_order_release);
+            if (::GetWindow(hwnd, GW_OWNER) != nullptr) ::SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, 0);
+            ::SetWindowRgn(hwnd, nullptr, TRUE);
+            if ((cur_style & WS_POPUP) != 0 || (cur_style & WS_CAPTION) == 0) {
+                ::SetWindowLongPtrW(hwnd, GWL_STYLE, LONG_PTR(WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | WS_VISIBLE));
+            }
             LONG_PTR ex = ::GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             LONG_PTR next_ex = (ex & ~LONG_PTR(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) | LONG_PTR(WS_EX_APPWINDOW);
             if (ex != next_ex) ::SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
@@ -385,38 +399,25 @@ private:
             ::SetWindowPos(hwnd, HWND_NOTOPMOST, cx, cy, tw, th, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
             const DWORD fg_tid = fg ? ::GetWindowThreadProcessId(fg, nullptr) : 0;
             const DWORD cur_tid = ::GetCurrentThreadId();
-            bool attached = false;
-            if (fg_tid != 0 && fg_tid != cur_tid) {
-                attached = ::AttachThreadInput(fg_tid, cur_tid, TRUE) != FALSE;
-            }
-            ::BringWindowToTop(hwnd);
-            ::SetForegroundWindow(hwnd);
-            ::SetActiveWindow(hwnd);
-            ::SetFocus(hwnd);
-            if (attached) {
-                ::AttachThreadInput(fg_tid, cur_tid, FALSE);
-            }
+            const bool attached = (fg_tid != 0 && fg_tid != cur_tid) && (::AttachThreadInput(fg_tid, cur_tid, TRUE) != FALSE);
+            ::BringWindowToTop(hwnd); ::SetForegroundWindow(hwnd); ::SetActiveWindow(hwnd); ::SetFocus(hwnd);
+            if (attached) ::AttachThreadInput(fg_tid, cur_tid, FALSE);
         }
     }
 
     void SyncParkedSizeOnUiThread() noexcept {
         if (!hwnd || !parked_size_dirty_.exchange(false, std::memory_order_acq_rel)) return;
-        if (!parked_.load(std::memory_order_acquire)) return;
+        if (!parked_.load(std::memory_order_acquire) || !IsOffscreen()) return;
         const int target_w = static_cast<int>(pending_parked_w_.load(std::memory_order_relaxed));
         const int target_h = static_cast<int>(pending_parked_h_.load(std::memory_order_relaxed));
         if (target_w <= 0 || target_h <= 0) return;
-
         RECT cur_client{};
-        if (::GetClientRect(hwnd, &cur_client) && cur_client.right == target_w && cur_client.bottom == target_h) {
-            return;
-        }
-        const int vx = ::GetSystemMetrics(SM_XVIRTUALSCREEN);
-        const int vy = ::GetSystemMetrics(SM_YVIRTUALSCREEN);
+        if (::GetClientRect(hwnd, &cur_client) && cur_client.right == target_w && cur_client.bottom == target_h) return;
+        const int vx = ::GetSystemMetrics(SM_XVIRTUALSCREEN), vy = ::GetSystemMetrics(SM_YVIRTUALSCREEN);
         const int vw = std::max(800, ::GetSystemMetrics(SM_CXVIRTUALSCREEN));
         RECT box{0, 0, target_w, target_h};
-        const DWORD style = static_cast<DWORD>(::GetWindowLongPtrW(hwnd, GWL_STYLE));
-        const DWORD ex_style = static_cast<DWORD>(::GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
-        AdjustClientRectForDpi(box, style, ex_style, hwnd);
+        AdjustClientRectForDpi(box, static_cast<DWORD>(::GetWindowLongPtrW(hwnd, GWL_STYLE)),
+                               static_cast<DWORD>(::GetWindowLongPtrW(hwnd, GWL_EXSTYLE)), hwnd);
         ::SetWindowPos(hwnd, HWND_BOTTOM, vx + vw + 160, vy + 80,
                        box.right - box.left, box.bottom - box.top, SWP_NOACTIVATE | SWP_NOZORDER);
     }
@@ -426,12 +427,8 @@ private:
         const bool active = desired_text_input_.load(std::memory_order_acquire);
         if (active == applied_text_input_) return;
         applied_text_input_ = active;
-        if (active) {
-            Win32Imm32::Enable(hwnd);
-        } else {
-            Win32Imm32::Disable(hwnd);
-            input_queue.ResetImeComposition();
-        }
+        if (active) Win32Imm32::Enable(hwnd);
+        else { Win32Imm32::Disable(hwnd); input_queue.ResetImeComposition(); }
     }
 
     std::mutex title_mu_;
@@ -440,12 +437,9 @@ private:
     std::atomic<bool> parked_{false};
     std::atomic<bool> desired_parked_{false};
     std::atomic<bool> parked_dirty_{false};
-    std::atomic<std::uint32_t> pending_parked_w_{1280};
-    std::atomic<std::uint32_t> pending_parked_h_{720};
-    std::atomic<bool> parked_size_dirty_{false};
+    std::atomic<std::uint32_t> pending_parked_w_{1280}, pending_parked_h_{720};
+    std::atomic<bool> parked_size_dirty_{false}, desired_text_input_{false}, text_input_dirty_{false};
     RECT saved_normal_rect_{0, 0, 0, 0};
-    std::atomic<bool> desired_text_input_{false};
-    std::atomic<bool> text_input_dirty_{false};
     bool applied_text_input_ = false;
 };
 

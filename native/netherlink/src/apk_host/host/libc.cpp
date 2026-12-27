@@ -55,28 +55,37 @@ namespace apk {
                     result += format[i++];
                     continue;
                 }
-                if (format.at(++i) == '%') {
+                ++i;
+                if (i >= format.size()) {
+                    result += '%';
+                    break;
+                }
+                if (format[i] == '%') {
                     result += '%';
                     ++i;
                     continue;
                 }
                 string spec = "%";
-                while (string_view("-+#0 123456789.").find(format.at(i)) != string_view::npos) {
+                while (i < format.size() && string_view("-+#0 123456789.").find(format[i]) != string_view::npos) {
                     if (spec.size() > 10) throw std::runtime_error("invalid printf width");
                     spec += format[i++];
                 }
-                if (format.at(i) == '*' && spec.back() == '.') {
+                if (i < format.size() && format[i] == '*' && spec.back() == '.') {
                     auto precision = uint32_t(next());
                     if (precision > 999) throw std::runtime_error("printf precision");
                     spec += std::to_string(precision);
                     ++i;
                 }
                 bool wide = false;
-                while (format.at(i) == 'l' || format.at(i) == 'z') {
+                while (i < format.size() && (format[i] == 'l' || format[i] == 'z' || format[i] == 'h' || format[i] == 'j' || format[i] == 't')) {
+                    if (format[i] != 'h') wide = true;
                     ++i;
-                    wide = true;
                 }
-                char kind = format.at(i++);
+                if (i >= format.size()) {
+                    result += spec;
+                    break;
+                }
+                char kind = format[i++];
                 if (kind == 's') {
                     auto p   = next();
                     auto str = p ? h.text(p) : "(null)";
@@ -608,14 +617,25 @@ namespace apk {
         }
         if (n == "strftime" || n == "strftime_l") {
             auto    v = get<Tm>(d);
-            std::tm tm{v.sec, v.min, v.hour, v.day, v.month, v.year, v.weekday, v.yearday, v.dst};
-            auto    fmt = text(c);
+            std::tm tm{
+                std::clamp(v.sec, 0, 60),
+                std::clamp(v.min, 0, 59),
+                std::clamp(v.hour, 0, 23),
+                std::clamp(v.day, 1, 31),
+                std::clamp(v.month, 0, 11),
+                std::clamp(v.year, -1899, 8099),
+                std::clamp(v.weekday, 0, 6),
+                std::clamp(v.yearday, 0, 365),
+                v.dst,
+            };
+            auto fmt = text(c);
             // Reject unsupported conversions before the MSVC invalid-parameter handler.
             for (size_t i = 0; i < fmt.size(); ++i) {
                 if (fmt[i] != '%') continue;
-                if (fmt.at(++i) == '#') ++i;
-                if (string_view("%aAbBcCdDeFgGhHIjmMnprRStTuUVwWxXyYZz").find(fmt.at(i)) == string_view::npos)
-                    throw std::runtime_error("strftime conversion: " + fmt);
+                ++i;
+                if (i < fmt.size() && fmt[i] == '#') ++i;
+                if (i >= fmt.size() || string_view("%aAbBcCdDeFgGhHIjmMnprRStTuUVwWxXyYZz").find(fmt[i]) == string_view::npos)
+                    return 0;
             }
             if (!b || b > 65536) return 0;
             Bytes buf(b);
@@ -656,7 +676,25 @@ namespace apk {
             return 2;
         }
         if (n == "setjmp" || n == "_setjmp") {
-            if (jumps.size() > 256) throw std::runtime_error("jump limit");
+            if (jumps.size() >= 256 && jumps.find(a) == jumps.end()) {
+                // 优先回收已弹出栈帧的历史 setjmp 记录（ARM64 栈向下增长，saved.sp < curSp 表示该栈帧早已返回）
+                const Addr curSp = state().sp;
+                for (auto it = jumps.begin(); it != jumps.end();) {
+                    if (it->second.sp < curSp) {
+                        it = jumps.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                if (jumps.size() >= 256 && !jumps.empty()) {
+                    auto victim = std::min_element(
+                        jumps.begin(),
+                        jumps.end(),
+                        [](const auto& lhs, const auto& rhs) { return lhs.second.sp < rhs.second.sp; }
+                    );
+                    jumps.erase(victim);
+                }
+            }
             jumps[a] = state();
             return 0;
         }

@@ -711,6 +711,10 @@ final class ScreenStreamer {
 
                     int copyCode = performPixelCopy(sv != null ? null : window, sv, targetBmp);
                     if (copyCode != PixelCopy.SUCCESS) {
+                        if (copyCode == PixelCopy.ERROR_TIMEOUT) {
+                            // 超时情况下系统渲染线程可能仍在异步向 targetBmp 写入，将其脱离槽位交由 GC 安全回收，绝不提前 recycle
+                            slots[chosenIdx] = null;
+                        }
                         SystemClock.sleep(25L);
                         continue;
                     }
@@ -737,17 +741,25 @@ final class ScreenStreamer {
                 Log.w(TAG, "采集循环结束: " + t.getMessage());
             } finally {
                 stop();
+                synchronized (slotLock) {
+                    pendingSlot = null;
+                    slotLock.notifyAll();
+                }
                 Thread sub = submitThread;
+                boolean submitExited = true;
                 if (sub != null && sub != Thread.currentThread()) {
                     try {
-                        sub.join(250L);
+                        sub.join(3000L);
                     } catch (InterruptedException ignored) {
                         Thread.currentThread().interrupt();
                     }
+                    submitExited = !sub.isAlive();
                 }
                 for (int i = 0; i < slots.length; i++) {
                     if (slots[i] != null) {
-                        slots[i].recycle();
+                        if (submitExited) {
+                            slots[i].recycle();
+                        }
                         slots[i] = null;
                     }
                 }

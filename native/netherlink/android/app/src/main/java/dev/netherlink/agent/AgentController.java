@@ -221,6 +221,7 @@ final class AgentController {
                 return new JSONObject().put("ok", true).put("stopped", false);
             }
             final String id = stopped.optString("session");
+            GameLauncher.finishGameAppTasks(app);
             GameLauncher.killGameProcess(app);
             if (hasClient) {
                 // 等 binder 死亡通知；收不到时兜底结束
@@ -252,7 +253,10 @@ final class AgentController {
                 }
             }
             JSONObject attached = session("attach", args("session", sessionId, "pid", pid));
-            if (attached == null || !attached.has("token")) {
+            if (attached != null && attached.optBoolean("rejected")) {
+                return failure("session_retired", "游戏会话已停止或已被新会话替换");
+            }
+            if (attached == null || !attached.has("token") || attached.optString("token").isEmpty()) {
                 return failure("internal_error", "agent 无法登记游戏会话");
             }
             unlinkClient(); // 旧的游戏进程（被替换的会话，或同一会话之前的登记）

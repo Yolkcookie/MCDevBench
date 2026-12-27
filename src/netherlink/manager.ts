@@ -37,6 +37,7 @@ import {
     classifyPairingAddresses,
     convertNlkLogRecord,
     extractPairingOffer,
+    hasCrossPlatformGameLeftWorld,
     isApkSignatureConflictError,
     isApkTranslatorDevice,
     isConnectorAgentOutdated,
@@ -52,6 +53,7 @@ import {
     pickTargetDevice,
     resolvePairingCompletion,
     shouldPromptEmulatorInfiniteWorldWarning,
+    shouldShowDeviceStreamDropdowns,
     summarizeSyncResult,
 } from './protocol';
 import {
@@ -64,12 +66,19 @@ import {
     resolveNlkHomeDir,
 } from './streamServer';
 import type { BuiltinEmulatorManager } from '../emulator';
-import { setEmulatorWindowLoadingStatus } from '../emulator/nativeWindow';
+import {
+    EmulatorNativeInputEvent,
+    setEmulatorGameInputStateNative,
+    setEmulatorWindowLoadingStatus,
+    waitEmulatorInputEventsNative,
+} from '../emulator/nativeWindow';
+import { isRemoteNameActive } from '../utils/remoteUri';
 import type { ApkTranslatorManager } from '../translator';
 import {
     CrossPlatformTargetKind,
     buildCrossPlatformLaunchProgress,
     deriveLiveLaunchProgressFromDevice,
+    formatTranslatorLaunchBadgeName,
 } from './launchProgress';
 import {
     NetherLinkLaunchProgress,
@@ -104,6 +113,7 @@ const SELECTED_DEVICE_KEY = 'netherlink.selectedDeviceId';
 const DEVICE_ORDER_GLOBAL_KEY = 'netherlink.deviceOrder';
 const REMOTE_DEVICE_NAME_SETTING_KEY = 'netherlink.remoteDeviceName';
 const STATUS_POLL_INTERVAL_MS = 2500;
+const ACTIVE_GAME_STATUS_POLL_INTERVAL_MS = 1000;
 const LOG_POLL_INTERVAL_MS = 1200;
 const AUTO_CONNECTOR_SCAN_INTERVAL_MS = 4500;
 const AUTO_PAIR_SERIAL_COOLDOWN_MS = 15_000;
@@ -157,15 +167,26 @@ export class NetherLinkManager implements vscode.Disposable {
     private readonly busyByDevice = new Map<string, string>();
     private readonly stoppingDeviceIds = new Set<string>();
     private readonly enteredWorldDeviceIds = new Set<string>();
+    private readonly userExitedWorldDeviceIds = new Set<string>();
+    private readonly pendingLaunchBaselineByDevice = new Map<
+        string,
+        { previousSession: string | null; previousPhase: string; fresh: boolean }
+    >();
+    private readonly offlineSessionSinceByDevice = new Map<string, number>();
     private pairingBaselineOnlineIds = new Set<string>();
     private readonly daemonControl = new DaemonControlClient();
     private readonly cancelControl = new DaemonControlClient();
+    private readonly emuInputControl = new DaemonControlClient();
+    private emuNativeInputTargetId = '';
+    private emuNativeTextInputActive = false;
+    private emuNativeInputLoopRunning = false;
     private readonly streamServer: NetherLinkStreamServer;
     private readonly activeStreamCodecs: Record<string, string> = {};
     private readonly saveWatcherDisposable: vscode.Disposable;
     private readonly configWatcherDisposable: vscode.Disposable;
 
     private statusPollTimer?: NodeJS.Timeout;
+    private currentStatusPollIntervalMs = 0;
     private logPollTimer?: NodeJS.Timeout;
     private saveSyncDebounceTimer?: NodeJS.Timeout;
     private usbPairWatchTimer?: NodeJS.Timeout;
@@ -183,6 +204,7 @@ export class NetherLinkManager implements vscode.Disposable {
     private autoPairScanInFlight = false;
     private infiniteWorldPromptInFlight = false;
     private lastAutoPairScanAtMs = 0;
+    private lastEmittedSnapshotJson = '';
     private disposed = false;
 
     private cachedVersion?: string;
@@ -546,20 +568,34 @@ export class NetherLinkManager implements vscode.Disposable {
     }
 
     private setSessionLaunchProgress(progress: NetherLinkLaunchProgress): void {
-        this.launchProgressBySession.set(progress.sessionId, progress);
-        if (progress.platform === 'emulator' && this.isManagedBuiltinEmulatorDevice(progress.deviceId)) {
+        const normalizedProgress =
+            progress.platform === 'apk_translator'
+                ? {
+                      ...progress,
+                      deviceName: formatTranslatorLaunchBadgeName(
+                          progress.deviceName,
+                          this.apkTranslator?.getSnapshot().jitMode ?? 'dual',
+                          this.isZh
+                      ),
+                  }
+                : progress;
+        this.launchProgressBySession.set(normalizedProgress.sessionId, normalizedProgress);
+        if (
+            normalizedProgress.platform === 'emulator' &&
+            this.isManagedBuiltinEmulatorDevice(normalizedProgress.deviceId)
+        ) {
             const isStreamStep =
-                progress.steps[progress.stepIndex - 1]?.id === 'connect_stream';
+                normalizedProgress.steps[normalizedProgress.stepIndex - 1]?.id === 'connect_stream';
             const statusPayload = isStreamStep
                 ? ''
                 : JSON.stringify({
-                      deviceName: progress.deviceName || 'Android 15',
-                      stepIndex: progress.stepIndex,
-                      totalSteps: progress.totalSteps,
-                      startedAtMs: progress.startedAtMs,
-                      title: progress.title,
-                      detail: progress.detail,
-                      steps: progress.steps,
+                      deviceName: normalizedProgress.deviceName || 'Android 15',
+                      stepIndex: normalizedProgress.stepIndex,
+                      totalSteps: normalizedProgress.totalSteps,
+                      startedAtMs: normalizedProgress.startedAtMs,
+                      title: normalizedProgress.title,
+                      detail: normalizedProgress.detail,
+                      steps: normalizedProgress.steps,
                   });
             void setEmulatorWindowLoadingStatus(this.context.extensionPath, statusPayload);
         }
@@ -628,6 +664,9 @@ export class NetherLinkManager implements vscode.Disposable {
         }
         let emuSnap = this.builtinEmulator?.getSnapshot();
         const transSnap = this.apkTranslator?.getSnapshot();
+        const translatorGraphicsReady = Boolean(
+            transSnap && (transSnap.jitMode === 'nemc' || transSnap.angleReady)
+        );
         const target =
             this.devices.length > 0
                 ? pickLaunchTargetDevice(this.devices, this.selectedDeviceId)
@@ -638,7 +677,7 @@ export class NetherLinkManager implements vscode.Disposable {
                 (!target &&
                     transSnap?.supported &&
                     transSnap.hostBinaryReady &&
-                    transSnap.angleReady &&
+                    translatorGraphicsReady &&
                     transSnap.apkValid)
         );
         const wantBuiltinEmulator = Boolean(
@@ -658,7 +697,7 @@ export class NetherLinkManager implements vscode.Disposable {
                         : 'Bundled APK translator binaries are missing.',
                 };
             }
-            if (!transSnap.angleReady) {
+            if (!translatorGraphicsReady) {
                 return {
                     launched: false,
                     revealMode: 'translator',
@@ -832,7 +871,6 @@ export class NetherLinkManager implements vscode.Disposable {
                 );
 
                 await this.launchGame({
-                    fresh: false,
                     deviceId: curDeviceId,
                     startedAtMs,
                     preserveWindowMode: true,
@@ -1001,6 +1039,7 @@ export class NetherLinkManager implements vscode.Disposable {
                 }
 
                 // 阶段 B：确保模拟器的 MCDevBench 连接器已安装、唤醒并连入设备列表
+                await this.refreshStatusGuaranteed(true);
                 let onlineEmuDev = this.devices.find(
                     d => d.online && this.isManagedBuiltinEmulatorDevice(d.id)
                 );
@@ -1103,7 +1142,6 @@ export class NetherLinkManager implements vscode.Disposable {
                 );
 
                 await this.launchGame({
-                    fresh: false,
                     deviceId: curDeviceId,
                     startedAtMs,
                     preserveWindowMode: true,
@@ -1298,11 +1336,24 @@ export class NetherLinkManager implements vscode.Disposable {
                     this.isManagedBuiltinEmulatorDevice(d.id)
             )
         );
-        const enrichedDevices = this.devices.map(dev =>
-            dev.isEmulator
-                ? { ...dev, emulatorRunning: this.computeDeviceEmulatorRunning(dev) }
-                : dev
-        );
+        const nativeViewportSupported =
+            process.platform === 'win32' &&
+            process.arch === 'x64' &&
+            !isRemoteNameActive(vscode.env.remoteName);
+        const enrichedDevices = this.devices.map(dev => {
+            const usesNativeWindow = !shouldShowDeviceStreamDropdowns({
+                nativeViewportSupported,
+                isManagedApkTranslator: this.isManagedApkTranslatorDevice(dev.id),
+                isManagedBuiltinEmulator: this.isManagedBuiltinEmulatorDevice(dev.id),
+            });
+            return {
+                ...dev,
+                usesNativeWindow,
+                ...(dev.isEmulator
+                    ? { emulatorRunning: this.computeDeviceEmulatorRunning(dev) }
+                    : {}),
+            };
+        });
         const launchProgressBySession: Record<string, NetherLinkLaunchProgress> = {};
         for (const [sid, prog] of this.launchProgressBySession.entries()) {
             launchProgressBySession[sid] = prog;
@@ -1313,6 +1364,7 @@ export class NetherLinkManager implements vscode.Disposable {
             version: this.cachedVersion,
             apkAvailable: fs.existsSync(apkPath),
             apkPath,
+            nativeViewportSupported,
             daemonRunning: this.daemonRunning,
             listenEndpoint: this.listenEndpoint,
             devices: enrichedDevices,
@@ -1430,6 +1482,18 @@ export class NetherLinkManager implements vscode.Disposable {
                 if (this.disposed) {
                     return;
                 }
+                // 若正由 runCrossPlatformWithAutoBoot 串行编排自动启动并进游戏，交由主链路统一建立连接，
+                // 避免后台异步并发执行 daemon stop 或重复发送 ADB_PAIR 切断正在进行的 nlk launch
+                if (this.inFlightAutoBootSessions.size > 0) {
+                    return;
+                }
+                await this.refreshStatusGuaranteed(true);
+                const alreadyOnline = this.devices.some(
+                    d => d.online && this.isManagedBuiltinEmulatorDevice(d.id)
+                );
+                if (alreadyOnline) {
+                    return;
+                }
                 // 若 daemon 在内置 adb 部署前启动、尚未识别到 adb，自动重启 daemon 以加载 NLK_ADB
                 if (this.daemonRunning && (!this.usbStatus?.adb || !fs.existsSync(this.usbStatus.adb)) && fs.existsSync(adbPath)) {
                     await this.runNlk(['daemon', 'stop'], { timeoutMs: 5000 }).catch(() => undefined);
@@ -1437,7 +1501,7 @@ export class NetherLinkManager implements vscode.Disposable {
                     this.daemonStartedAtMs = 0;
                 }
                 this.autoPairCooldownBySerial.delete(serial);
-                await this.refreshStatus(true);
+                await this.refreshStatusGuaranteed(true);
                 await this.reconcileInstalledAdbConnectors(true);
             }),
             emulator.onDidInstallConnector(async ({ serial }) => {
@@ -1803,13 +1867,23 @@ export class NetherLinkManager implements vscode.Disposable {
         return this.refreshStatus(forceStartDaemon);
     }
 
+    private statusRefreshInFlightForced = false;
+
     public async refreshStatus(forceStartDaemon = false): Promise<NetherLinkStateSnapshot> {
         if (this.disposed) {
             return this.getSnapshot();
         }
         if (this.statusRefreshPromise) {
+            if (forceStartDaemon && !this.statusRefreshInFlightForced) {
+                await this.statusRefreshPromise.catch(() => undefined);
+                if (this.disposed) {
+                    return this.getSnapshot();
+                }
+                return this.refreshStatus(true);
+            }
             return this.statusRefreshPromise;
         }
+        this.statusRefreshInFlightForced = forceStartDaemon;
         const task = this.doRefreshStatus(forceStartDaemon);
         this.statusRefreshPromise = task;
         this.statusRefreshInFlight = true;
@@ -1818,6 +1892,7 @@ export class NetherLinkManager implements vscode.Disposable {
         } finally {
             if (this.statusRefreshPromise === task) {
                 this.statusRefreshPromise = undefined;
+                this.statusRefreshInFlightForced = false;
             }
             this.statusRefreshInFlight = false;
         }
@@ -1835,7 +1910,15 @@ export class NetherLinkManager implements vscode.Disposable {
         try {
             let handledViaTcp = false;
             const liveInfo = readNlkDaemonInfo();
-            if (!forceStartDaemon && liveInfo && liveInfo.keepAliveCapable && liveInfo.streamCapable && !this.isRunningDaemonOutdated(nlkPath)) {
+            if (!forceStartDaemon && !liveInfo) {
+                // 本地无 daemon.json 说明后台守护进程未运行：空闲轮询直接零子进程短路返回，不在后台每 2.5 秒派生 nlk.exe
+                handledViaTcp = true;
+                this.daemonRunning = false;
+                this.daemonStartedAtMs = 0;
+                if (this.devices.some(d => d.online)) {
+                    this.devices = this.devices.map(d => ({ ...d, online: false }));
+                }
+            } else if (!forceStartDaemon && liveInfo && liveInfo.keepAliveCapable && liveInfo.streamCapable && !this.isRunningDaemonOutdated(nlkPath)) {
                 const statusReply = await this.daemonControl.call<Record<string, unknown>>('daemon.status', {}, 4000).catch(() => null);
                 if (statusReply?.ok && statusReply.result) {
                     handledViaTcp = true;
@@ -1895,13 +1978,16 @@ export class NetherLinkManager implements vscode.Disposable {
             await this.refreshRemotePcAgentStatus(!this.pcAgentBootChecked);
             if (this.apkTranslator) {
                 await this.apkTranslator.ensureOnlineIfPreviouslyPaired();
-                await this.apkTranslator.refreshEnvironment();
+                await this.apkTranslator.pollStatusIfActive();
             }
             this.pcAgentBootChecked = true;
             this.reconcileExternalLogSessions();
             this.reconcileTimers();
             void this.reconcileUsbAutoTunnel();
-            if (Date.now() - this.lastAutoPairScanAtMs >= AUTO_CONNECTOR_SCAN_INTERVAL_MS) {
+            if (
+                this.shouldBackgroundScanAdbConnectors() &&
+                Date.now() - this.lastAutoPairScanAtMs >= AUTO_CONNECTOR_SCAN_INTERVAL_MS
+            ) {
                 void this.reconcileInstalledAdbConnectors(false);
             }
         } finally {
@@ -1909,6 +1995,17 @@ export class NetherLinkManager implements vscode.Disposable {
             this.emitState();
         }
         return this.getSnapshot();
+    }
+
+    private shouldBackgroundScanAdbConnectors(): boolean {
+        if (this.pairingOffer?.open || this.usbPairingActive) {
+            return true;
+        }
+        const emuState = this.builtinEmulator?.getSnapshot().vmState;
+        if (emuState === 'running' || emuState === 'starting') {
+            return true;
+        }
+        return this.devices.some(d => !d.online && !d.isRemotePc && !d.isApkTranslator);
     }
 
     public async startPairing(viaUsb = false): Promise<NetherLinkPairingOffer | null> {
@@ -2160,6 +2257,7 @@ export class NetherLinkManager implements vscode.Disposable {
 
             // 预建会话并推送初始“同步模组与世界配置”阶段进度，使内嵌页面 / 独立窗口立刻打开并显示清晰步骤
             this.enteredWorldDeviceIds.delete(resolvedDeviceId);
+            this.userExitedWorldDeviceIds.delete(resolvedDeviceId);
             this.pendingLaunchSessions.add(sessionId);
             this.activeExternalSessions.add(sessionId);
             if (this.processManager) {
@@ -2217,11 +2315,18 @@ export class NetherLinkManager implements vscode.Disposable {
                 '--config',
                 nlkConfig.configPath,
             ];
-            if (options?.fresh || (!options?.preserveWindowMode && nlkConfig.effectiveResetWorld)) {
+            const shouldLaunchFresh = options?.fresh ?? nlkConfig.effectiveResetWorld;
+            if (shouldLaunchFresh) {
                 args.push('--fresh');
             } else {
                 args.push('--reuse');
             }
+            const preLaunchDev = this.devices.find(d => d.id === resolvedDeviceId) ?? devObj;
+            this.pendingLaunchBaselineByDevice.set(resolvedDeviceId, {
+                previousSession: preLaunchDev?.game?.session ?? null,
+                previousPhase: preLaunchDev?.game?.phase ?? 'none',
+                fresh: shouldLaunchFresh,
+            });
 
             // 启动阻塞等待进入世界期间每 500ms 高频刷新状态并同步最新底层加载阶段（挂载 APK / JIT 转译 / 进入世界）
             const syncLiveStage = () => {
@@ -2275,6 +2380,9 @@ export class NetherLinkManager implements vscode.Disposable {
                     );
                 }
                 if (!res.envelope?.ok) {
+                    if (this.userExitedWorldDeviceIds.delete(resolvedDeviceId)) {
+                        return;
+                    }
                     throw new Error(
                         res.envelope?.error?.message ||
                             res.stderr.trim() ||
@@ -2323,6 +2431,9 @@ export class NetherLinkManager implements vscode.Disposable {
             } catch (err) {
                 this.pendingLaunchSessions.delete(sessionId);
                 this.clearSessionLaunchProgress(sessionId);
+                if (this.userExitedWorldDeviceIds.delete(resolvedDeviceId)) {
+                    return;
+                }
                 const latestDev = this.devices.find(d => d.id === resolvedDeviceId);
                 if (!latestDev?.online || !isNlkGamePhaseLive(latestDev.game?.phase)) {
                     this.activeExternalSessions.delete(sessionId);
@@ -2330,6 +2441,8 @@ export class NetherLinkManager implements vscode.Disposable {
                     this.processManager?.markExternalSessionExited(sessionId, 1);
                 }
                 throw err;
+            } finally {
+                this.pendingLaunchBaselineByDevice.delete(resolvedDeviceId);
             }
         });
     }
@@ -3088,6 +3201,7 @@ export class NetherLinkManager implements vscode.Disposable {
         if (this.statusPollTimer) {
             clearInterval(this.statusPollTimer);
             this.statusPollTimer = undefined;
+            this.currentStatusPollIntervalMs = 0;
         }
         if (this.logPollTimer) {
             clearInterval(this.logPollTimer);
@@ -3123,9 +3237,13 @@ export class NetherLinkManager implements vscode.Disposable {
         for (const d of this.translatorDisposables.splice(0)) {
             d.dispose();
         }
+        this.emuNativeInputTargetId = '';
+        this.emuNativeTextInputActive = false;
+        void setEmulatorGameInputStateNative(this.context.extensionPath, false, false);
         this.streamServer.dispose();
         this.daemonControl.dispose();
         this.cancelControl.dispose();
+        this.emuInputControl.dispose();
         this.saveWatcherDisposable.dispose();
         this.configWatcherDisposable.dispose();
         this.manualCaptureEmitter.dispose();
@@ -3255,17 +3373,18 @@ export class NetherLinkManager implements vscode.Disposable {
     private async syncObservedUsbDevices(): Promise<void> {
         let changed = false;
         for (const dev of this.devices) {
-            if (dev.online && dev.route === 'usb') {
+            if (dev.online && (dev.route === 'usb' || dev.isEmulator)) {
                 if (!this.usbPairedDeviceIds.has(dev.id)) {
                     this.usbPairedDeviceIds.add(dev.id);
                     changed = true;
                 }
             } else if (
                 dev.online &&
+                !dev.isEmulator &&
                 (dev.route === 'lan' || dev.route === 'remote') &&
                 !this.usbPairingActive
             ) {
-                // 设备已改走局域网连接且未在进行 USB 配对：释放 USB 绑定标记以便自动关闭闲置隧道
+                // 非模拟器设备已改走局域网连接且未在进行 USB 配对：释放 USB 绑定标记以便自动关闭闲置隧道
                 if (this.usbPairedDeviceIds.delete(dev.id)) {
                     changed = true;
                 }
@@ -3278,6 +3397,18 @@ export class NetherLinkManager implements vscode.Disposable {
 
     private shouldKeepUsbTunnelActive(): boolean {
         if (this.usbPairingActive && this.pairingOffer?.open) {
+            return true;
+        }
+        if (this.inFlightAutoBootSessions.size > 0 || this.pendingLaunchSessions.size > 0) {
+            return true;
+        }
+        // 只要受管安卓模拟器处于启动或运行状态（或存在在线模拟器设备），必须始终维持 adb reverse 隧道开启，
+        // 防止侧边栏折叠或单局游戏退出时触发 nlk usb off 撤掉隧道导致模拟器频繁闪断掉线
+        const emuVmState = this.builtinEmulator?.getSnapshot().vmState;
+        if (emuVmState === 'running' || emuVmState === 'starting') {
+            return true;
+        }
+        if (this.devices.some(d => d.online && d.isEmulator)) {
             return true;
         }
         const hasLiveGameOnUsb = this.devices.some(
@@ -3333,20 +3464,38 @@ export class NetherLinkManager implements vscode.Disposable {
     }
 
     private reconcileTimers(): void {
-        const shouldPollStatus = !this.disposed && this.activePollSources.size > 0;
-        if (shouldPollStatus && !this.statusPollTimer) {
-            this.statusPollTimer = setInterval(() => {
-                void this.refreshStatus(false);
-            }, STATUS_POLL_INTERVAL_MS);
-            this.statusPollTimer.unref?.();
-        } else if (!shouldPollStatus && this.statusPollTimer) {
-            clearInterval(this.statusPollTimer);
-            this.statusPollTimer = undefined;
-        }
-
         const hasLiveAndroidGame = !this.disposed && this.devices.some(
             d => d.online && isNlkGamePhaseLive(d.game?.phase)
         );
+        const hasActiveSessionLifecycle =
+            !this.disposed &&
+            (this.activeExternalSessions.size > 0 ||
+                this.pendingLaunchSessions.size > 0 ||
+                this.inFlightAutoBootSessions.size > 0 ||
+                hasLiveAndroidGame);
+        const shouldPollStatus =
+            !this.disposed && (this.activePollSources.size > 0 || hasActiveSessionLifecycle);
+        const desiredPollMs = hasActiveSessionLifecycle
+            ? ACTIVE_GAME_STATUS_POLL_INTERVAL_MS
+            : STATUS_POLL_INTERVAL_MS;
+
+        if (shouldPollStatus) {
+            if (!this.statusPollTimer || this.currentStatusPollIntervalMs !== desiredPollMs) {
+                if (this.statusPollTimer) {
+                    clearInterval(this.statusPollTimer);
+                }
+                this.currentStatusPollIntervalMs = desiredPollMs;
+                this.statusPollTimer = setInterval(() => {
+                    void this.refreshStatus(false);
+                }, desiredPollMs);
+                this.statusPollTimer.unref?.();
+            }
+        } else if (this.statusPollTimer) {
+            clearInterval(this.statusPollTimer);
+            this.statusPollTimer = undefined;
+            this.currentStatusPollIntervalMs = 0;
+        }
+
         if (hasLiveAndroidGame && !this.logPollTimer) {
             this.logPollTimer = setInterval(() => {
                 void this.pollActiveDeviceLogs();
@@ -3369,30 +3518,46 @@ export class NetherLinkManager implements vscode.Disposable {
         for (const device of this.devices) {
             const sessionId = `netherlink-${device.id}`;
             if (device.online && device.game?.phase === 'in_world') {
-                this.enteredWorldDeviceIds.add(device.id);
+                const launchBase = this.pendingLaunchBaselineByDevice.get(device.id);
+                const isStalePreFreshWorld = Boolean(
+                    launchBase &&
+                        launchBase.fresh &&
+                        launchBase.previousPhase === 'in_world' &&
+                        launchBase.previousSession &&
+                        device.game?.session === launchBase.previousSession
+                );
+                if (!isStalePreFreshWorld) {
+                    this.enteredWorldDeviceIds.add(device.id);
+                }
             }
 
-            // 用户在游戏内点击「保存并退出」离开存档（非启动/重载/同步期间从 in_world 退回 loading）：
-            // 立即标记会话退出以关闭右侧标签页（避免停留在“正在加载”界面），并后台结束残余空壳游戏进程
-            const hasEnteredBefore =
-                this.enteredWorldDeviceIds.has(device.id) ||
-                ((device.game?.world_epoch ?? 0) >= 1 && device.game?.stage === 'world_left');
-            const leftWorldInGame =
-                device.online &&
-                device.game?.phase === 'loading' &&
-                hasEnteredBefore &&
-                !this.pendingLaunchSessions.has(sessionId) &&
-                !this.busyByDevice.has(device.id) &&
-                !this.stoppingDeviceIds.has(device.id);
+            // 用户在游戏内点击「保存并退出」离开存档（非首次进档加载、非存档/附加包重载期间从 in_world 退回 loading）：
+            // 立即标记会话退出以秒关右侧标签页（绝不回退显示“正在加载”卡片），并后台结束残余主界面空壳游戏进程
+            const leftWorldInGame = hasCrossPlatformGameLeftWorld({
+                deviceOnline: Boolean(device.online),
+                gamePhase: device.game?.phase,
+                worldEpoch: device.game?.world_epoch,
+                enteredWorldObserved: this.enteredWorldDeviceIds.has(device.id),
+                pendingLaunch: this.pendingLaunchSessions.has(sessionId),
+                busyOperation: this.busyByDevice.get(device.id) ?? null,
+                stopping: this.stoppingDeviceIds.has(device.id),
+            });
 
             if (leftWorldInGame) {
                 this.enteredWorldDeviceIds.delete(device.id);
+                this.pendingLaunchBaselineByDevice.delete(device.id);
+                const hadInFlightLaunch =
+                    this.pendingLaunchSessions.delete(sessionId) ||
+                    this.busyByDevice.get(device.id) === 'launch';
+                if (hadInFlightLaunch) {
+                    this.userExitedWorldDeviceIds.add(device.id);
+                }
+                this.clearSessionLaunchProgress(sessionId);
                 if (this.activeExternalSessions.has(sessionId)) {
                     this.activeExternalSessions.delete(sessionId);
                     this.sessionLabelsByDevice.delete(device.id);
                     this.logCursors.delete(device.id);
                     this.cachedRotations.delete(device.id);
-                    this.clearSessionLaunchProgress(sessionId);
                     this.processManager.markExternalSessionExited(sessionId, 0);
                 }
                 void this.stopGame(device.id).catch(() => undefined);
@@ -3404,6 +3569,7 @@ export class NetherLinkManager implements vscode.Disposable {
                 !this.stoppingDeviceIds.has(device.id) &&
                 isNlkGamePhaseLive(device.game?.phase)
             ) {
+                this.offlineSessionSinceByDevice.delete(device.id);
                 seenLiveIds.add(sessionId);
                 this.activeExternalSessions.add(sessionId);
                 let assignedLabel = this.sessionLabelsByDevice.get(device.id);
@@ -3439,8 +3605,34 @@ export class NetherLinkManager implements vscode.Disposable {
                     }
                 );
             } else if (this.pendingLaunchSessions.has(sessionId)) {
+                this.offlineSessionSinceByDevice.delete(device.id);
                 seenLiveIds.add(sessionId);
             } else if (this.activeExternalSessions.has(sessionId)) {
+                // 若设备本身并非在线回报游戏已退出，而是发生了短暂链路闪断（如 ADB 隧道瞬时重连），
+                // 且对应模拟器/转译器宿主进程并未停止，给予 12 秒重连宽限期，防止瞬时闪断导致游戏视口标签页无故闪退关闭
+                const isManagedEmu = this.isManagedBuiltinEmulatorDevice(device.id);
+                const hostStillAlive = isManagedEmu
+                    ? this.builtinEmulator?.getSnapshot().vmState === 'running'
+                    : device.isApkTranslator
+                      ? this.apkTranslator?.getSnapshot().daemonRunning === true
+                      : true;
+                const canHoldOfflineGrace =
+                    !device.online && !this.stoppingDeviceIds.has(device.id) && hostStillAlive;
+                if (canHoldOfflineGrace) {
+                    const now = Date.now();
+                    const since = this.offlineSessionSinceByDevice.get(device.id) ?? now;
+                    if (!this.offlineSessionSinceByDevice.has(device.id)) {
+                        this.offlineSessionSinceByDevice.set(device.id, since);
+                        if (!device.isRemotePc && !device.isApkTranslator && !this.autoPairScanInFlight) {
+                            void this.reconcileInstalledAdbConnectors(true).catch(() => undefined);
+                        }
+                    }
+                    if (now - since < 12_000) {
+                        seenLiveIds.add(sessionId);
+                        continue;
+                    }
+                }
+                this.offlineSessionSinceByDevice.delete(device.id);
                 this.enteredWorldDeviceIds.delete(device.id);
                 this.activeExternalSessions.delete(sessionId);
                 this.sessionLabelsByDevice.delete(device.id);
@@ -3461,6 +3653,223 @@ export class NetherLinkManager implements vscode.Disposable {
                 }
                 this.clearSessionLaunchProgress(oldId);
                 this.processManager.markExternalSessionExited(oldId, 0);
+            }
+        }
+
+        this.syncEmulatorNativeInputBridge();
+    }
+
+    /**
+     * 同步本机安卓模拟器在游戏运行期（in_world）的原生无输入法弹窗键盘与中文输入桥：
+     * - 非编辑态拦截模拟器前台游戏键直发连接器，杜绝 Windows 中文输入法弹窗与 QEMU 0.02ms 脉冲吞移动；
+     * - 编辑态（聊天框/指令框/告示牌）切换至透明 IME 桥窗口支持中文输入法组词与剪贴板粘贴。
+     */
+    private syncEmulatorNativeInputBridge(): void {
+        if (
+            this.disposed ||
+            process.platform !== 'win32' ||
+            process.arch !== 'x64' ||
+            isRemoteNameActive(vscode.env.remoteName)
+        ) {
+            return;
+        }
+        const liveEmuDev = this.devices.find(
+            d =>
+                d.online &&
+                d.game?.phase === 'in_world' &&
+                this.isManagedBuiltinEmulatorDevice(d.id)
+        );
+        const nextDeviceId = liveEmuDev?.id || '';
+        if (!nextDeviceId) {
+            if (this.emuNativeInputTargetId) {
+                this.emuNativeInputTargetId = '';
+                this.emuNativeTextInputActive = false;
+                void setEmulatorGameInputStateNative(this.context.extensionPath, false, false);
+            }
+            return;
+        }
+
+        if (this.emuNativeInputTargetId !== nextDeviceId) {
+            this.emuNativeInputTargetId = nextDeviceId;
+            this.emuNativeTextInputActive = false;
+            void setEmulatorGameInputStateNative(this.context.extensionPath, true, false);
+        }
+
+        if (!this.emuNativeInputLoopRunning) {
+            void this.runEmulatorNativeInputPumpLoop();
+        }
+    }
+
+    private tryTriggerEmulatorNativeHotReloadShortcut(
+        deviceId: string,
+        evt: EmulatorNativeInputEvent
+    ): boolean {
+        if (
+            evt.action !== 'down' ||
+            evt.ctrl ||
+            evt.alt ||
+            typeof evt.vk !== 'number' ||
+            evt.vk <= 0
+        ) {
+            return false;
+        }
+        const keyCodeStr = String(evt.vk);
+        const kb = getGlobalSettings().debugKeybindings;
+        const crossKey = typeof kb.reload_cross_platform_key === 'string' ? kb.reload_cross_platform_key : '';
+        const pyKey = typeof kb.reload_key === 'string' ? kb.reload_key : '';
+        const worldKey = typeof kb.reload_world_key === 'string' ? kb.reload_world_key : '';
+        const addonKey = typeof kb.reload_addon_key === 'string' ? kb.reload_addon_key : '';
+        const shaderKey = typeof kb.reload_shaders_key === 'string' ? kb.reload_shaders_key : '';
+
+        if (crossKey && keyCodeStr === crossKey) {
+            void this.syncMods('auto', deviceId).catch(() => undefined);
+            return true;
+        }
+        if (pyKey && keyCodeStr === pyKey) {
+            void this.syncMods('python', deviceId).catch(() => undefined);
+            return true;
+        }
+        if ((addonKey && keyCodeStr === addonKey) || (shaderKey && keyCodeStr === shaderKey)) {
+            void this.syncMods('addons', deviceId).catch(() => undefined);
+            return true;
+        }
+        if (worldKey && keyCodeStr === worldKey) {
+            void this.reloadGame('world', deviceId).catch(() => undefined);
+            return true;
+        }
+        return false;
+    }
+
+    private applyEmulatorTextInputFlag(nextTextInput: boolean): void {
+        if (!this.emuNativeInputTargetId || this.disposed) {
+            return;
+        }
+        if (this.emuNativeTextInputActive !== nextTextInput) {
+            this.emuNativeTextInputActive = nextTextInput;
+            void setEmulatorGameInputStateNative(
+                this.context.extensionPath,
+                true,
+                nextTextInput
+            );
+        }
+    }
+
+    private async dispatchEmulatorGameControlRpc(
+        deviceId: string,
+        controlParams: Record<string, unknown>
+    ): Promise<void> {
+        if (!deviceId || this.disposed) {
+            return;
+        }
+        try {
+            const reply = await this.emuInputControl.call<Record<string, unknown>>(
+                'device.call',
+                {
+                    device: deviceId,
+                    method: 'game.stream.control',
+                    params: controlParams,
+                    timeout_ms: 1500,
+                },
+                1800
+            );
+            if (reply.ok && reply.result && typeof reply.result.text_input === 'boolean') {
+                this.applyEmulatorTextInputFlag(reply.result.text_input);
+            }
+        } catch {
+            // 瞬态断连或会话退出时静默忽略
+        }
+    }
+
+    private async runEmulatorNativeInputPumpLoop(): Promise<void> {
+        if (this.emuNativeInputLoopRunning) {
+            return;
+        }
+        this.emuNativeInputLoopRunning = true;
+        let lastIdleStatePollAt = 0;
+
+        try {
+            while (!this.disposed && this.emuNativeInputTargetId) {
+                const targetId = this.emuNativeInputTargetId;
+                const events = await waitEmulatorInputEventsNative(
+                    this.context.extensionPath,
+                    220
+                );
+                if (this.disposed || !this.emuNativeInputTargetId) {
+                    break;
+                }
+
+                let needDelayedStateVerify = false;
+                if (events.length > 0) {
+                    for (const evt of events) {
+                        if (evt.kind === 'sync_state') {
+                            // 鼠标点击可能触发打开或收起聊天框，稍作延迟以待游戏 UI 线程完成 showKeyboard/hideKeyboard
+                            needDelayedStateVerify = true;
+                            continue;
+                        }
+                        if (evt.kind === 'text' && typeof evt.text === 'string' && evt.text.length > 0) {
+                            await this.dispatchEmulatorGameControlRpc(targetId, {
+                                op: 'text',
+                                text: evt.text,
+                            });
+                            continue;
+                        }
+                        if (evt.kind === 'key') {
+                            if (
+                                !this.emuNativeTextInputActive &&
+                                this.tryTriggerEmulatorNativeHotReloadShortcut(targetId, evt)
+                            ) {
+                                continue;
+                            }
+                            if (evt.action === 'release_all') {
+                                await this.dispatchEmulatorGameControlRpc(targetId, {
+                                    op: 'key',
+                                    action: 'release_all',
+                                });
+                                continue;
+                            }
+                            if (typeof evt.key === 'string' && evt.key.length > 0) {
+                                await this.dispatchEmulatorGameControlRpc(targetId, {
+                                    op: 'key',
+                                    key: evt.key,
+                                    action: evt.action || 'press',
+                                    shift: Boolean(evt.shift),
+                                    ctrl: Boolean(evt.ctrl),
+                                    alt: Boolean(evt.alt),
+                                });
+                                if (
+                                    evt.key === 't' ||
+                                    evt.key === 'slash' ||
+                                    evt.key === 'enter' ||
+                                    evt.key === 'esc'
+                                ) {
+                                    needDelayedStateVerify = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                const now = Date.now();
+                if (needDelayedStateVerify) {
+                    lastIdleStatePollAt = now;
+                    setTimeout(() => {
+                        if (!this.disposed && this.emuNativeInputTargetId === targetId) {
+                            void this.dispatchEmulatorGameControlRpc(targetId, {
+                                op: 'input_state',
+                            });
+                        }
+                    }, 160);
+                } else if (now - lastIdleStatePollAt >= 450) {
+                    lastIdleStatePollAt = now;
+                    await this.dispatchEmulatorGameControlRpc(targetId, {
+                        op: 'input_state',
+                    });
+                }
+            }
+        } finally {
+            this.emuNativeInputLoopRunning = false;
+            if (!this.emuNativeInputTargetId && !this.disposed) {
+                void setEmulatorGameInputStateNative(this.context.extensionPath, false, false);
             }
         }
     }
@@ -4773,14 +5182,22 @@ export class NetherLinkManager implements vscode.Disposable {
             });
 
             if (stdinText !== undefined && child.stdin) {
+                child.stdin.on('error', () => undefined);
                 child.stdin.end(stdinText, 'utf8');
             }
         });
     }
 
     private emitState(): void {
-        if (!this.disposed) {
-            this.stateEmitter.fire(this.getSnapshot());
+        if (this.disposed) {
+            return;
         }
+        const snap = this.getSnapshot();
+        const serialized = JSON.stringify(snap);
+        if (serialized === this.lastEmittedSnapshotJson) {
+            return;
+        }
+        this.lastEmittedSnapshotJson = serialized;
+        this.stateEmitter.fire(snap);
     }
 }

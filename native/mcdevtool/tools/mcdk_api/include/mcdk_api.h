@@ -28,6 +28,12 @@ extern "C" {
 MCDK_API_EXPORT const char* const* mcdk_api_get_game_exe_paths(size_t* count) MCDK_API_NOEXCEPT;
 
 /*
+ * Returns all local fixed logical drive roots (DRIVE_FIXED only, excluding network/CD-ROM/unmounted drives)
+ * as a UTF-8 JSON array string, e.g. ["C:\\","D:\\"].
+ */
+MCDK_API_EXPORT const char* mcdk_api_get_fixed_drives_json(void) MCDK_API_NOEXCEPT;
+
+/*
  * Query running Minecraft.Windows.exe and mcdk.exe processes directly via Win32 Toolhelp snapshot
  * without spawning PowerShell/WMI subprocesses. Returns a thread-local UTF-8 JSON string:
  * {"minecraft":[{"pid":123,"path":"...","startedAt":"..."}],"mcdkPids":[456]}
@@ -70,6 +76,26 @@ MCDK_API_EXPORT int mcdk_api_viewport_set_game_mode(
 ) MCDK_API_NOEXCEPT;
 
 /*
+ * Set docking mode for a local PC game, APK dynamic translator, or Android emulator window.
+ * target_kind:
+ *   0 = Local PC Minecraft (Minecraft.Windows.exe / mcdk.exe)
+ *   1 = APK Dynamic Translator (nl_apk_host.exe / nemc-dev-runner.exe)
+ *   2 = Android Emulator (qemu-system-*.exe)
+ */
+MCDK_API_EXPORT int mcdk_api_viewport_set_target_mode(
+    unsigned int target_pid,
+    int mode,
+    int target_kind
+) MCDK_API_NOEXCEPT;
+
+/*
+ * Return 1 if target_pid is currently managed in non-Standalone docked mode (active or hidden) by ViewportDockManager.
+ */
+MCDK_API_EXPORT int mcdk_api_viewport_is_pid_docked(
+    unsigned int target_pid
+) MCDK_API_NOEXCEPT;
+
+/*
  * Query physical cursor position and host window top-left for zero-error pointer calibration.
  * out_coords receives [cursor_x, cursor_y, host_left, host_top] in physical screen pixels.
  * Returns 1 if both cursor and host HWND were resolved, 0 otherwise.
@@ -77,6 +103,52 @@ MCDK_API_EXPORT int mcdk_api_viewport_set_game_mode(
 MCDK_API_EXPORT int mcdk_api_viewport_query_calibration(
     const char* host_title_marker,
     int* out_coords
+) MCDK_API_NOEXCEPT;
+
+/*
+ * Query host client-area screen origin/size, physical cursor position, left mouse button state, and window DPI.
+ * out_state receives 8 ints:
+ *   [cursor_x, cursor_y, client_screen_left, client_screen_top, client_width, client_height, left_button_down, host_dpi]
+ * Returns 1 if host HWND and client rect were resolved, 0 otherwise.
+ */
+MCDK_API_EXPORT int mcdk_api_viewport_query_host_state(
+    const char* host_title_marker,
+    int* out_state
+) MCDK_API_NOEXCEPT;
+
+/*
+ * Decode the 36-cell (2 left guard0 + 32-bit 0xB4D296E1 + 2 right guard0) random-color optical fiducial barcode
+ * from a top-down 32-bpp BGRA pixel buffer using signed chromatic vector projection (resilient to custom VS Code backgrounds).
+ * rgb0 / rgb1 are 24-bit 0xRRGGBB colors for bit-0 and bit-1.
+ * out_xy receives [exact_x, exact_y] of the 36-cell canvas top-left physical pixel inside the buffer.
+ * Returns 1 if found, 0 otherwise.
+ */
+MCDK_API_EXPORT int mcdk_api_viewport_decode_fiducial_bgra(
+    const unsigned char* bgra_pixels,
+    int buf_width,
+    int buf_height,
+    int cell_phys_w,
+    int rgb0,
+    int rgb1,
+    int* out_xy
+) MCDK_API_NOEXCEPT;
+
+/*
+ * Locate the random-color optical fiducial barcode rendered in the top margin of the viewport tab on screen
+ * (verifying via WindowFromPoint that the pixel belongs to the host VS Code window) and output
+ * [webview_left_margin, webview_top_margin] relative to the host client-area origin in physical pixels.
+ * Returns 1 if located, 0 otherwise.
+ */
+MCDK_API_EXPORT int mcdk_api_viewport_locate_fiducial(
+    const char* host_title_marker,
+    int fid_in_webview_x,
+    int fid_in_webview_y,
+    int cell_phys_w,
+    int rgb0,
+    int rgb1,
+    int webview_w,
+    int webview_h,
+    int* out_webview_client_xy
 ) MCDK_API_NOEXCEPT;
 
 /*
@@ -133,6 +205,26 @@ MCDK_API_EXPORT const char* mcdk_api_emu_manage_windows_json(
 
 MCDK_API_EXPORT void mcdk_api_emu_set_loading_status(
     const char* status_utf8
+) MCDK_API_NOEXCEPT;
+
+/*
+ * Synchronize Android Emulator in-game keyboard & IME bridge state:
+ * - game_in_world: 1 when Minecraft is actively running in world on the emulator, 0 otherwise.
+ * - text_input_active: 1 when an in-game text box (chat/command/sign) is focused, 0 during normal gameplay.
+ * Suppresses Windows IME popup during WASD gameplay while routing true physical key down/up events,
+ * and enables full Windows IME composition / clipboard paste when text_input_active != 0.
+ */
+MCDK_API_EXPORT void mcdk_api_emu_set_game_input_state(
+    int game_in_world,
+    int text_input_active
+) MCDK_API_NOEXCEPT;
+
+/*
+ * Wait up to wait_timeout_ms for pending emulator keyboard/IME input events captured by the native bridge.
+ * Returns a thread-local UTF-8 JSON array string (e.g. [{"kind":"key","key":"w","action":"down"}, ...]) or "[]".
+ */
+MCDK_API_EXPORT const char* mcdk_api_emu_wait_input_events_json(
+    int wait_timeout_ms
 ) MCDK_API_NOEXCEPT;
 
 MCDK_API_EXPORT void mcdk_api_emu_shutdown(void) MCDK_API_NOEXCEPT;

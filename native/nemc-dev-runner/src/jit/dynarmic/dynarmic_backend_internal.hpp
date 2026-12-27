@@ -124,8 +124,9 @@ struct DynarmicBackend::Impl {
 
     ThreadExecState main_state{};
     bool pending_fp_args = false;
-    std::array<float, 2> pending_s_args{0.0f, 0.0f};
+    std::array<float, 2> pending_s_args{0.0f, 2.0f * 0.0f};
     std::atomic<bool> global_stop{false};
+    std::atomic<bool> backend_destroyed{false};
     std::atomic<bool> post_hud_reopt_dispatched{false};
     std::atomic<std::uint64_t> post_hud_reopt_count{0};
     std::atomic<GuestAddr> active_gl_tls{0};

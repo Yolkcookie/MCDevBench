@@ -234,6 +234,14 @@ describe('APK Translator Core Utilities', () => {
             assert.equal(secondInstall.installed, true);
             assert.equal(secondInstall.displayFileName, 'dev_launcher_3.12.0.apk');
             assert.equal(fs.existsSync(staleCacheFile), false);
+
+            // 验证 apk-meta.json 持久化了 validatedArm64 与 mtimeMs，避免冷启动重复扫描数十 MB ZIP 中央目录
+            const persistedMeta = JSON.parse(
+                fs.readFileSync(resolveManagedTranslatorApkMetaPath(runtimeDir), 'utf8')
+            ) as { validatedArm64?: boolean; sizeBytes?: number; mtimeMs?: number };
+            assert.equal(persistedMeta.validatedArm64, true);
+            assert.equal(typeof persistedMeta.sizeBytes, 'number');
+            assert.equal(typeof persistedMeta.mtimeMs, 'number');
         } finally {
             fs.rmSync(tmpRoot, { recursive: true, force: true });
         }

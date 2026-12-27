@@ -796,13 +796,13 @@ export const NETHERLINK_PAIR_URI_PREFIX = 'mcdevbench://pair?v=1';
 export const NETHERLINK_DEFAULT_PORT = 47120;
 
 /** 插件随附定制版连接器 APK 文件名 */
-export const BUNDLED_NETHERLINK_APK_NAME = 'MCDevBench-1.2.0.apk';
+export const BUNDLED_NETHERLINK_APK_NAME = 'MCDevBench-1.4.0.apk';
 
-/** 插件随附定制版 MCDevBench 连接器 APK 的 Android versionCode（1.2.0 全端键盘输入与聊天栏文本指令桥接 -> 26） */
-export const BUNDLED_NETHERLINK_VERSION_CODE = 26;
+/** 插件随附定制版 MCDevBench 连接器 APK 的 Android versionCode（1.4.0 同步桌面端版本号递增支持静默热升级 -> 32） */
+export const BUNDLED_NETHERLINK_VERSION_CODE = 32;
 
 /** 当前桌面端配套的最新手机端连接器语义化版本号（低于此版本时提示更新至新版 MCDevBench 连接器） */
-export const BUNDLED_NETHERLINK_MIN_AGENT_VERSION = '1.2.0';
+export const BUNDLED_NETHERLINK_MIN_AGENT_VERSION = '1.4.0';
 
 /**
  * 判断设备上报的 agent_version 是否为旧版连接器（例如 v0.2.4 NetherLink MCDK）。
@@ -983,4 +983,55 @@ export function parseDumpsysPackageVersionCode(dumpsysOutput: string): number | 
     }
     const parsed = Number(match[1]);
     return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+export interface EvaluateGameLeftWorldOptions {
+    readonly deviceOnline: boolean;
+    readonly gamePhase: string | undefined | null;
+    readonly worldEpoch: number | undefined | null;
+    readonly enteredWorldObserved: boolean;
+    readonly pendingLaunch: boolean;
+    readonly busyOperation?: string | null;
+    readonly stopping: boolean;
+}
+
+/**
+ * 判定玩家是否已在跨端游戏内点击「保存并退出」离开测试存档回到主界面：
+ * - 设备离线、正在停止（stopping）或 phase 非 'loading' 时返回 false；
+ * - 正在执行模组/存档同步或存档/附加包重载（sync / reload-world / reload-addons）期间，引擎会短暂退回 loading 再重进世界，不视为玩家退出；
+ * - 新启动尚未首次进入世界（pendingLaunch && !enteredWorldObserved）期间属于首次进档加载，返回 false；
+ * - 只要当前会话已进入过世界（enteredWorldObserved 为真，或非启动/忙碌期 world_epoch >= 1 —— 退回主菜单后 stage 会立即被引擎覆盖为 'screen'，不能依赖瞬态 'world_left'），
+ *   一旦 phase 退回 'loading'，即使后台 launch 子进程尚未退出，也立即判定玩家已在游戏内离开存档。
+ */
+export function hasCrossPlatformGameLeftWorld(options: EvaluateGameLeftWorldOptions): boolean {
+    if (!options.deviceOnline || options.stopping || options.gamePhase !== 'loading') {
+        return false;
+    }
+    const op = options.busyOperation || '';
+    if (op === 'sync' || op === 'reload-world' || op === 'reload-addons') {
+        return false;
+    }
+    if (options.pendingLaunch && !options.enteredWorldObserved) {
+        return false;
+    }
+    return (
+        options.enteredWorldObserved ||
+        (!options.pendingLaunch && !op && (options.worldEpoch ?? 0) >= 1)
+    );
+}
+
+/**
+ * 判定已配对设备列表中是否应显示视频流「编码 / 帧率 / 分辨率」三个下拉框：
+ * - 本机 Windows x64 直连模式下（nativeViewportSupported === true），受管「动态转译器」与「安卓模拟器」走原生 Win32 窗口定位零拷贝直出，隐藏这三个无效下拉框；
+ * - 移动设备（PE 真机）、远程 PC，以及 Remote-SSH / Tunnel 等不支持本机原生窗口内嵌的回退视频流环境，保留显示这三个下拉框。
+ */
+export function shouldShowDeviceStreamDropdowns(options: {
+    readonly nativeViewportSupported: boolean;
+    readonly isManagedApkTranslator: boolean;
+    readonly isManagedBuiltinEmulator: boolean;
+}): boolean {
+    if (!options.nativeViewportSupported) {
+        return true;
+    }
+    return !(options.isManagedApkTranslator || options.isManagedBuiltinEmulator);
 }

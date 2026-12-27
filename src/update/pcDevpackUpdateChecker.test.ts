@@ -10,6 +10,8 @@ import {
     detectHighestLocalPcDevpackVersion,
     evaluateModpcChannelsPayload,
     parseDevpackVersion,
+    registerFixedDriveRootsProvider,
+    scanDynamicMcStudioGameInstallations,
 } from './pcDevpackUpdateChecker';
 
 test('parseDevpackVersion and compareDevpackVersion handle 4-segment NetEase game versions', () => {
@@ -226,4 +228,34 @@ test('computePcDevpackUpdateUiState enforces New badge session click, dismissibl
     });
     assert.equal(manualDismissed.hasUpdate, false);
     assert.equal(manualDismissed.showMessageBanner, false);
+});
+
+test('scanDynamicMcStudioGameInstallations uses registered DRIVE_FIXED provider instead of blind 26-drive sweep', async () => {
+    const tmpDriveRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'mcdb-fixed-drive-'));
+    try {
+        const verDir = path.join(tmpDriveRoot, 'MCStudioDownload', 'game', 'MinecraftPE_Netease', '3.11.0.499929');
+        await fs.promises.mkdir(verDir, { recursive: true });
+        await fs.promises.writeFile(path.join(verDir, 'Minecraft.Windows.exe'), 'stub');
+
+        let providerCalls = 0;
+        registerFixedDriveRootsProvider(async () => {
+            providerCalls += 1;
+            return [tmpDriveRoot];
+        });
+
+        const foundFirst = await scanDynamicMcStudioGameInstallations({ bypassCache: true });
+        if (process.platform === 'win32') {
+            assert.equal(providerCalls, 1);
+            assert.equal(foundFirst.length, 1);
+            assert.equal(foundFirst[0].version, '3.11.0.499929');
+
+            // 5 秒 TTL 内二次默认调用直接命中内存缓存，不重复扫盘
+            const foundCached = await scanDynamicMcStudioGameInstallations();
+            assert.equal(providerCalls, 1);
+            assert.equal(foundCached.length, 1);
+        }
+    } finally {
+        registerFixedDriveRootsProvider(undefined);
+        await fs.promises.rm(tmpDriveRoot, { recursive: true, force: true });
+    }
 });
