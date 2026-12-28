@@ -5,6 +5,7 @@
 #include "netherlink/proto/mux_frame.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <fstream>
 #include <optional>
@@ -25,6 +26,18 @@ using json   = nlohmann::json;
 constexpr std::string_view kPartSuffix = ".nlpart"; // 正在接收的文件，校验通过后改名为正式文件名
 // sync.manifest 一页里文件条目的上限：回复只能作为一个 mux 帧发出（最多 1 MiB），留出包信息与启用列表的余量
 constexpr std::size_t kMaxManifestPageBytes = proto::kMaxMuxPayload / 2;
+constexpr std::uint64_t kMaxInboxApkBytes   = 128ULL * 1024ULL * 1024ULL;
+
+bool hasApkExtension(const std::string_view name) noexcept {
+    if (name.size() < 5) {
+        return false;
+    }
+    const auto suffix = name.substr(name.size() - 4);
+    return suffix[0] == '.'
+        && std::tolower(static_cast<unsigned char>(suffix[1])) == 'a'
+        && std::tolower(static_cast<unsigned char>(suffix[2])) == 'p'
+        && std::tolower(static_cast<unsigned char>(suffix[3])) == 'k';
+}
 
 bool isWorldId(const std::string_view id) {
     if (id.empty() || id.size() > 64 || id.front() == '.') {
@@ -432,6 +445,7 @@ private:
     fs::path cacheFile() const { return syncDir() / "hashes.txt"; }
     fs::path managedFile() const { return syncDir() / "packs.json"; }
     fs::path worldsDir() const { return options_.filesDir / "nl" / "worlds"; }
+    fs::path inboxDir() const { return options_.filesDir / "nl" / "inbox"; }
     fs::path worldConfigFile(const std::string& id) const { return worldsDir() / pathFromUtf8(id + ".json"); }
 
     std::vector<fs::path> worldDirs(const std::string& id) const {
@@ -629,6 +643,41 @@ public:
         return std::pair{target, part};
     }
 
+    Result<std::pair<fs::path, fs::path>> prepareInboxApk(const json& header) const {
+        if (header.value("type", "") != "apk") {
+            return makeError(ErrorCode::invalid_argument, "apk.push record type must be \"apk\"");
+        }
+        const auto name = header.value("name", "");
+        if (!isSafeName(name) || name.ends_with(kPartSuffix) || !hasApkExtension(name)) {
+            return makeError(ErrorCode::invalid_argument, "apk.push name must be a safe .apk file name: " + name);
+        }
+        const auto size = header.value("size", std::uint64_t{0});
+        if (size == 0 || size > kMaxInboxApkBytes) {
+            return makeError(ErrorCode::invalid_argument, "apk.push size must be between 1 byte and 128 MiB");
+        }
+        const auto dir = inboxDir();
+        std::error_code error;
+        fs::create_directories(dir, error);
+        if (error) {
+            return makeError(ErrorCode::internal_error, "Cannot create " + pathToUtf8(dir) + ": " + error.message());
+        }
+        const auto target = dir / pathFromUtf8(name);
+        auto       part   = target;
+        part += pathFromUtf8(kPartSuffix);
+        return std::pair{target, part};
+    }
+
+    void cleanStaleInboxExcept(const fs::path& keepTarget) const {
+        std::error_code error;
+        const auto      keepName = keepTarget.filename();
+        for (const auto& entry : fs::directory_iterator(inboxDir(), error)) {
+            if (entry.path().filename() != keepName) {
+                std::error_code rmErr;
+                fs::remove_all(entry.path(), rmErr);
+            }
+        }
+    }
+
     void rememberFile(const fs::path& target, const std::uint64_t size, std::string hash) {
         loadCache();
         cache_.put(target, size, fileMtime(target), std::move(hash));
@@ -671,10 +720,10 @@ private:
 class UploadReceiver : public std::enable_shared_from_this<UploadReceiver> {
 public:
     UploadReceiver(std::shared_ptr<Store> store, std::weak_ptr<link::MuxSession> mux, const std::uint32_t channel, const bool zstd,
-                   const json& meta, std::function<void(const json&)> progress)
+                   const json& meta, std::function<void(const json&)> progress, const bool apkInbox = false)
         : store_(std::move(store)), mux_(std::move(mux)), channel_(channel), dctx_(zstd ? ZSTD_createDCtx() : nullptr),
           totalFiles_(meta.value("files", std::uint64_t{0})), totalBytes_(meta.value("bytes", std::uint64_t{0})),
-          progress_(std::move(progress)) {
+          progress_(std::move(progress)), apkInbox_(apkInbox) {
         report({{"phase", "start"}, {"files", totalFiles_}, {"bytes", totalBytes_}});
     }
 
@@ -785,7 +834,7 @@ private:
             fail(makeError(ErrorCode::protocol_error, "bad upload record header"));
             return;
         }
-        auto paths = store_->prepareFile(header_);
+        auto paths = apkInbox_ ? store_->prepareInboxApk(header_) : store_->prepareFile(header_);
         if (!paths) {
             fail(std::move(paths).error());
             return;
@@ -820,7 +869,11 @@ private:
             return;
         }
         part_.clear();
-        store_->rememberFile(target_, header_["size"].get<std::uint64_t>(), header_.value("hash", ""));
+        if (apkInbox_) {
+            store_->cleanStaleInboxExcept(target_);
+        } else {
+            store_->rememberFile(target_, header_["size"].get<std::uint64_t>(), header_.value("hash", ""));
+        }
         ++completed_;
         reportProgress(false);
     }
@@ -834,8 +887,11 @@ private:
         report({{"phase", "progress"}, {"completed", completed_}, {"files", totalFiles_}, {"bytes_done", bytes_}, {"bytes", totalBytes_}});
     }
 
-    void report(const json& event) const {
+    void report(json event) const {
         if (progress_) {
+            if (apkInbox_) {
+                event["kind"] = "apk";
+            }
             progress_(event);
         }
     }
@@ -847,7 +903,9 @@ private:
         if (info.contains("code")) { // 会话断开或 PC 放弃：丢掉半成品，回一次关闭让两端都释放通道
             failed_ = true;
             discardPart();
-            store_->saveCache();
+            if (!apkInbox_) {
+                store_->saveCache();
+            }
             report({{"phase", "failed"}, {"message", info.value("message", std::string("the upload was cancelled"))}});
             if (auto mux = mux_.lock()) {
                 mux->closeChannel(channel_, {{"ok", false}, {"code", "cancelled"}, {"message", "the upload was cancelled"}});
@@ -858,7 +916,9 @@ private:
             fail(makeError(ErrorCode::protocol_error, "the upload ended in the middle of a file"));
             return;
         }
-        store_->saveCache();
+        if (!apkInbox_) {
+            store_->saveCache();
+        }
         report({{"phase", "done"}, {"completed", completed_}, {"bytes", bytes_}});
         if (auto mux = mux_.lock()) {
             mux->closeChannel(channel_, {{"ok", true}, {"completed", completed_}, {"bytes", bytes_}});
@@ -868,7 +928,9 @@ private:
     void fail(const Error& error) {
         failed_ = true;
         discardPart();
-        store_->saveCache();
+        if (!apkInbox_) {
+            store_->saveCache();
+        }
         report({{"phase", "failed"}, {"message", error.message}});
         if (auto mux = mux_.lock()) {
             mux->closeChannel(channel_, {{"ok", false}, {"code", std::string(toString(error.code))}, {"message", error.message},
@@ -908,6 +970,7 @@ private:
     std::uint64_t                   totalFiles_ = 0;
     std::uint64_t                   totalBytes_ = 0;
     std::function<void(const json&)> progress_;
+    bool                            apkInbox_ = false;
     std::chrono::steady_clock::time_point lastReport_{};
 };
 
@@ -1030,10 +1093,20 @@ link::ChannelAcceptor addStoreMethods(link::RpcMethodTable& table, StoreOptions 
             return std::make_shared<FileSender>(std::move(mux), channel, store->outboxFile(meta.value("name", "")))->handlers();
         }
         const auto codec = meta.value("codec", "none");
-        if (meta.value("kind", "") != kUploadChannelKind || (codec != "none" && codec != "zstd")) {
+        const auto kind  = meta.value("kind", "");
+        if ((kind != kUploadChannelKind && kind != kApkPushChannelKind) || (codec != "none" && codec != "zstd")) {
             return std::nullopt;
         }
-        return std::make_shared<UploadReceiver>(store, std::move(mux), channel, codec == "zstd", meta, store->uploadProgress())->handlers();
+        return std::make_shared<UploadReceiver>(
+                   store,
+                   std::move(mux),
+                   channel,
+                   codec == "zstd",
+                   meta,
+                   store->uploadProgress(),
+                   kind == kApkPushChannelKind
+               )
+            ->handlers();
     };
 }
 

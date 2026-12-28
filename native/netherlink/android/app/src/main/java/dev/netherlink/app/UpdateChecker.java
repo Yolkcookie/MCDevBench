@@ -1,5 +1,7 @@
 package dev.netherlink.app;
 
+import android.content.Context;
+import android.content.pm.PackageInfo;
 import android.os.Handler;
 import android.os.Looper;
 
@@ -7,18 +9,22 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import javax.net.ssl.HttpsURLConnection;
 
 import dev.netherlink.BuildConfig;
 
 /**
- * 手机端在线检查更新器：请求 GitHub Releases API 比对当前 APK 版本与最新发布版本。
+ * 手机端在线检查与下载更新器：请求 GitHub Releases API 比对当前 APK 版本与最新发布版本，并支持在应用内直接流式拉取 APK。
  */
 public final class UpdateChecker {
     public static final String GITHUB_REPO_URL = "https://github.com/Yolkcookie/MCDevBench";
@@ -50,6 +56,24 @@ public final class UpdateChecker {
         void onResult(Result result);
     }
 
+    public static final class CancelToken {
+        private final AtomicBoolean cancelled = new AtomicBoolean(false);
+
+        public void cancel() {
+            cancelled.set(true);
+        }
+
+        public boolean isCancelled() {
+            return cancelled.get();
+        }
+    }
+
+    public interface DownloadCallback {
+        void onProgress(long downloadedBytes, long totalBytes);
+        void onSuccess(String apkFileName);
+        void onError(String errorMessage);
+    }
+
     private UpdateChecker() {}
 
     public static void checkAsync(Callback callback) {
@@ -58,6 +82,163 @@ public final class UpdateChecker {
             Result res = checkBlocking();
             main.post(() -> callback.onResult(res));
         }, "mcdevbench-update-check").start();
+    }
+
+    /**
+     * 从 GitHub Release 资产 URL 直接流式拉取新版连接器 APK 至 <filesDir>/nl/inbox/ 并校验包名与版本完整性。
+     */
+    public static void downloadApkAsync(
+            Context context,
+            String downloadUrl,
+            String targetVersion,
+            CancelToken cancelToken,
+            DownloadCallback callback
+    ) {
+        final Context appCtx = context.getApplicationContext();
+        final Handler main = new Handler(Looper.getMainLooper());
+        new Thread(() -> {
+            File partFile = null;
+            HttpsURLConnection conn = null;
+            try {
+                String apkName = resolveSafeFileNameFromUrl(downloadUrl, targetVersion);
+                File inbox = UpdateApkProvider.inboxDir(appCtx);
+                if (!inbox.isDirectory() && !inbox.mkdirs()) {
+                    throw new IllegalStateException("无法创建更新缓存目录");
+                }
+                partFile = new File(inbox, apkName + ".nlpart");
+                if (partFile.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    partFile.delete();
+                }
+
+                String currentUrl = downloadUrl;
+                int redirects = 0;
+                while (true) {
+                    if (cancelToken != null && cancelToken.isCancelled()) {
+                        return;
+                    }
+                    URL url = new URL(currentUrl);
+                    if (!"https".equalsIgnoreCase(url.getProtocol())) {
+                        throw new IllegalArgumentException("仅允许通过 HTTPS 安全拉取更新包");
+                    }
+                    conn = (HttpsURLConnection) url.openConnection();
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setRequestMethod("GET");
+                    conn.setConnectTimeout(12_000);
+                    conn.setReadTimeout(20_000);
+                    conn.setRequestProperty("User-Agent", "MCDevBench-Android/" + BuildConfig.VERSION_NAME);
+                    conn.setRequestProperty("Accept", "application/octet-stream,*/*");
+
+                    int code = conn.getResponseCode();
+                    if (code == HttpURLConnection.HTTP_MOVED_PERM
+                            || code == HttpURLConnection.HTTP_MOVED_TEMP
+                            || code == HttpURLConnection.HTTP_SEE_OTHER
+                            || code == 307
+                            || code == 308) {
+                        String loc = conn.getHeaderField("Location");
+                        conn.disconnect();
+                        conn = null;
+                        if (loc == null || loc.isEmpty() || ++redirects > 6) {
+                            throw new IllegalStateException("下载重定向次数过多或地址无效");
+                        }
+                        currentUrl = new URL(url, loc).toString();
+                        continue;
+                    }
+                    if (code < 200 || code >= 300) {
+                        throw new IllegalStateException("HTTP " + code);
+                    }
+                    break;
+                }
+
+                final long total = conn.getContentLengthLong();
+                long downloaded = 0;
+                long lastReportAt = 0;
+                byte[] buffer = new byte[16 * 1024];
+
+                try (InputStream in = conn.getInputStream();
+                     FileOutputStream out = new FileOutputStream(partFile)) {
+                    int read;
+                    while ((read = in.read(buffer)) != -1) {
+                        if (cancelToken != null && cancelToken.isCancelled()) {
+                            return;
+                        }
+                        out.write(buffer, 0, read);
+                        downloaded += read;
+                        if (downloaded > 128L * 1024L * 1024L) {
+                            throw new IllegalStateException("更新包大小超出安全上限");
+                        }
+                        long now = System.currentTimeMillis();
+                        if (now - lastReportAt >= 100 || (total > 0 && downloaded >= total)) {
+                            lastReportAt = now;
+                            final long curBytes = downloaded;
+                            main.post(() -> callback.onProgress(curBytes, total));
+                        }
+                    }
+                    out.getFD().sync();
+                }
+
+                if (cancelToken != null && cancelToken.isCancelled()) {
+                    return;
+                }
+                if (total > 0 && downloaded != total) {
+                    throw new IllegalStateException("更新包下载不完整 (" + downloaded + "/" + total + ")");
+                }
+                if (!ApkInstallActivity.isValidSelfUpdateApk(appCtx, partFile)) {
+                    throw new IllegalStateException("下载的 APK 安装包不完整或包名不匹配");
+                }
+                PackageInfo archiveInfo = appCtx.getPackageManager().getPackageArchiveInfo(partFile.getAbsolutePath(), 0);
+                if (archiveInfo != null && archiveInfo.getLongVersionCode() < BuildConfig.VERSION_CODE) {
+                    throw new IllegalStateException("GitHub 上的安装包构建号低于当前已安装版本");
+                }
+
+                File targetFile = new File(inbox, apkName);
+                File[] existing = inbox.listFiles();
+                if (existing != null) {
+                    for (File f : existing) {
+                        if (!f.equals(partFile)) {
+                            //noinspection ResultOfMethodCallIgnored
+                            f.delete();
+                        }
+                    }
+                }
+                if (!partFile.renameTo(targetFile)) {
+                    throw new IllegalStateException("无法保存更新安装包");
+                }
+                partFile = null;
+                final String finalName = apkName;
+                main.post(() -> callback.onSuccess(finalName));
+            } catch (Exception e) {
+                if (cancelToken != null && cancelToken.isCancelled()) {
+                    return;
+                }
+                final String msg = e.getMessage() != null ? e.getMessage() : "网络连接中断";
+                main.post(() -> callback.onError(msg));
+            } finally {
+                if (conn != null) {
+                    conn.disconnect();
+                }
+                if (partFile != null && partFile.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    partFile.delete();
+                }
+            }
+        }, "mcdevbench-apk-download").start();
+    }
+
+    private static String resolveSafeFileNameFromUrl(String downloadUrl, String targetVersion) {
+        if (downloadUrl != null) {
+            int q = downloadUrl.indexOf('?');
+            String clean = q >= 0 ? downloadUrl.substring(0, q) : downloadUrl;
+            int slash = clean.lastIndexOf('/');
+            String tail = slash >= 0 && slash + 1 < clean.length() ? clean.substring(slash + 1) : "";
+            if (UpdateApkProvider.isSafeApkName(tail)) {
+                return tail;
+            }
+        }
+        String safeVer = (targetVersion != null && targetVersion.matches("[0-9A-Za-z._-]{1,32}"))
+                ? targetVersion
+                : "latest";
+        return String.format(Locale.ROOT, "MCDevBench-%s.apk", safeVer);
     }
 
     private static Result checkBlocking() {

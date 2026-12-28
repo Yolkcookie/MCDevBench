@@ -72,6 +72,12 @@ public:
     virtual void setOnDeviceNotification(
         std::function<void(const std::string& deviceId, const std::string& method, const nlohmann::json& params)> handler
     ) = 0;
+    // 已握手认证的设备向 PC 发起的对称 RPC 请求（例如 pc.connector_update）。
+    virtual void setOnDeviceRequest(
+        std::function<void(
+            const std::string& deviceId, const std::string& method, const nlohmann::json& params, link::RpcReply reply
+        )> handler
+    ) = 0;
 
     // 配对窗口。同一时刻只有一个；再次打开会替换旧窗口。
     virtual Result<void> openPairing(PairingOffer offer) = 0;

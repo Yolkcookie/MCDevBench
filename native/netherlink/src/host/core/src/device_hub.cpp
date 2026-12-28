@@ -227,6 +227,12 @@ public:
         onNotification_ = std::move(handler);
     }
 
+    void setOnDeviceRequest(
+        std::function<void(const std::string&, const std::string&, const json&, link::RpcReply)> handler
+    ) override {
+        onRequest_ = std::move(handler);
+    }
+
     Result<void> openPairing(PairingOffer offer) override {
         if (offer.code.empty() && offer.oneTimeToken.empty()) {
             return makeError(ErrorCode::invalid_argument, "A pairing code or one-time token is required");
@@ -412,6 +418,23 @@ private:
                 self->onHello(serial, params, reply);
             }
         };
+        (*methods)["pc.connector_update"] = [weak = weak_from_this(), serial](const json& params, const link::RpcReply& reply) {
+            auto self = weak.lock();
+            if (!self) {
+                reply(makeError(ErrorCode::daemon_unavailable, "The device hub is closed"));
+                return;
+            }
+            const auto found = self->connections_.find(serial);
+            if (found == self->connections_.end() || !found->second->authenticated) {
+                reply(makeError(ErrorCode::device_not_paired, "The device connection is not authenticated"));
+                return;
+            }
+            if (!self->onRequest_) {
+                reply(makeError(ErrorCode::not_implemented, "pc.connector_update is not supported"));
+                return;
+            }
+            self->onRequest_(found->second->id, "pc.connector_update", params, reply);
+        };
         connection->link = link::openRpcLink(
             io_, std::move(stream), std::move(methods),
             [weak = weak_from_this(), serial](const Error&) {
@@ -589,6 +612,7 @@ private:
     std::function<void(const json&)>                   onOnline_;
     std::function<void(const std::string&)>            onOffline_;
     std::function<void(const std::string&, const std::string&, const json&)> onNotification_;
+    std::function<void(const std::string&, const std::string&, const json&, link::RpcReply)> onRequest_;
     std::function<void(const json&, const std::string&)> onPaired_;
     std::function<void(const std::string&)>            onPairingClosed_;
     std::optional<Pairing>                             pairing_;

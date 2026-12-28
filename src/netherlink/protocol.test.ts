@@ -21,7 +21,9 @@ import {
     isApkTranslatorDevice,
     isConnectorAgentOutdated,
     isNlkGamePhaseLive,
+    isPeAndroidDevice,
     isRemoteWindowsPcDevice,
+    isUnsupportedWirelessApkPushError,
     localizeRemotePcLinkError,
     parseDumpsysPackageVersionCode,
     parseNlkJsonOutput,
@@ -29,6 +31,7 @@ import {
     pickLaunchTargetDevice,
     pickSyncTargetDevices,
     pickTargetDevice,
+    resolveConnectedPeConnectorTarget,
     resolvePairingCompletion,
     summarizeSyncResult,
 } from './protocol';
@@ -167,9 +170,9 @@ describe('NetherLink protocol helpers', () => {
         assert.equal(NETHERLINK_ANDROID_PACKAGE, 'dev.mcdevbench.app');
         assert.equal(NETHERLINK_DEFAULT_PORT, 47120);
         assert.equal(NETHERLINK_PAIR_URI_PREFIX, 'mcdevbench://pair?v=1');
-        assert.equal(BUNDLED_NETHERLINK_APK_NAME, 'MCDevBench-1.4.0.apk');
-        assert.equal(BUNDLED_NETHERLINK_VERSION_CODE, 32);
-        assert.equal(BUNDLED_NETHERLINK_MIN_AGENT_VERSION, '1.4.0');
+        assert.equal(BUNDLED_NETHERLINK_APK_NAME, 'MCDevBench-1.5.0.apk');
+        assert.equal(BUNDLED_NETHERLINK_VERSION_CODE, 35);
+        assert.equal(BUNDLED_NETHERLINK_MIN_AGENT_VERSION, '1.5.0');
         assert.equal(isConnectorAgentOutdated('0.2.4'), true);
         assert.equal(isConnectorAgentOutdated('v0.1.2'), true);
         assert.equal(isConnectorAgentOutdated('0.3.0'), true);
@@ -180,9 +183,73 @@ describe('NetherLink protocol helpers', () => {
         assert.equal(isConnectorAgentOutdated('1.2.1'), true);
         assert.equal(isConnectorAgentOutdated('1.3.0'), true);
         assert.equal(isConnectorAgentOutdated('1.3.1'), true);
-        assert.equal(isConnectorAgentOutdated('1.4.0'), false);
-        assert.equal(isConnectorAgentOutdated('1.4.1'), false);
+        assert.equal(isConnectorAgentOutdated('1.4.0'), true);
+        assert.equal(isConnectorAgentOutdated('1.4.1'), true);
+        assert.equal(isConnectorAgentOutdated('1.5.0'), false);
+        assert.equal(isConnectorAgentOutdated('1.5.1'), false);
         assert.equal(isConnectorAgentOutdated(''), false);
+    });
+
+    it('resolves connected PE target for connector quick update and classifies legacy wireless push errors', () => {
+        const translator = {
+            id: 'apk-1',
+            name: 'APK Translator',
+            online: true,
+            paired: true,
+            platform: 'win64_apk',
+            isApkTranslator: true,
+        };
+        const remotePc = {
+            id: 'pc-1',
+            name: 'Office-PC',
+            online: true,
+            paired: true,
+            platform: 'windows_pc',
+            isRemotePc: true,
+        };
+        const offlinePhone = {
+            id: 'phone-off',
+            name: 'Pixel 7',
+            online: false,
+            paired: true,
+            agentOutdated: false,
+        };
+        const onlinePhoneUpdated = {
+            id: 'phone-new',
+            name: 'Xiaomi 14',
+            online: true,
+            paired: true,
+            agentOutdated: false,
+        };
+        const onlinePhoneOutdated = {
+            id: 'phone-old',
+            name: 'Vivo X100',
+            online: true,
+            paired: true,
+            agentOutdated: true,
+        };
+
+        assert.equal(isPeAndroidDevice(translator), false);
+        assert.equal(isPeAndroidDevice(remotePc), false);
+        assert.equal(isPeAndroidDevice(onlinePhoneOutdated), true);
+
+        const list = [translator, remotePc, offlinePhone, onlinePhoneUpdated, onlinePhoneOutdated];
+
+        // 显式指定在线 PE 设备返回该设备；指定离线设备或转译器/远程 PC 返回 undefined
+        assert.equal(resolveConnectedPeConnectorTarget(list, 'phone-old')?.id, 'phone-old');
+        assert.equal(resolveConnectedPeConnectorTarget(list, 'phone-off'), undefined);
+        assert.equal(resolveConnectedPeConnectorTarget(list, 'apk-1'), undefined);
+        assert.equal(resolveConnectedPeConnectorTarget(list, 'pc-1'), undefined);
+
+        // 未指定 deviceId 时优先命中在线且需更新连接器的 PE 设备，或当前选中的在线 PE 设备
+        assert.equal(resolveConnectedPeConnectorTarget(list)?.id, 'phone-old');
+        assert.equal(resolveConnectedPeConnectorTarget(list, undefined, 'phone-new')?.id, 'phone-new');
+        assert.equal(resolveConnectedPeConnectorTarget([translator, remotePc, offlinePhone]), undefined);
+
+        // 旧版连接器不支持 apk.push 通道或 agent.install_apk 方法的错误识别
+        assert.equal(isUnsupportedWirelessApkPushError('not_implemented', 'channel kind is not supported'), true);
+        assert.equal(isUnsupportedWirelessApkPushError('invalid_argument', '未知方法 agent.install_apk'), true);
+        assert.equal(isUnsupportedWirelessApkPushError('device_offline', 'The phone is not connected'), false);
     });
 
     it('keeps pairing QR panel open when an existing phone is already online until a new device pairs', () => {

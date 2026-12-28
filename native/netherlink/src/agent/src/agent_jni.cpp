@@ -10,6 +10,7 @@
 #include "netherlink/agent/safaia_bridge.hpp"
 #include "netherlink/common/bytes.hpp"
 #include "netherlink/common/error.hpp"
+#include "netherlink/common/file_tree.hpp"
 #include "netherlink/link/endpoint.hpp"
 #include "netherlink/link/transport_registry.hpp"
 
@@ -437,8 +438,8 @@ public:
         auto methods = std::make_shared<nl::link::RpcMethodTable>();
         nl::agent::addGameMethods(*methods, hub_, [this] { return statusOnIo(); });
         // 游戏生命周期由 Java 的 AgentController 负责（启动 :game、会话记录、保活锁）；
-        // 截图要在 :game 进程里用 PixelCopy 抓窗口，也经 Java 转过去（结果写到 nl/outbox，PC 用 file.fetch 取回）
-        for (const char* method : {"game.launch", "game.stop", "game.shot", "game.stream.control"}) {
+        // 截图要在 :game 进程里用 PixelCopy 抓窗口，连接器 APK 覆盖安装也经 Java 转过去处理
+        for (const char* method : {"game.launch", "game.stop", "game.shot", "game.stream.control", "agent.install_apk"}) {
             (*methods)[method] = [this, name = std::string(method)](const json& params, const nl::link::RpcReply& reply) {
                 forwardToJava(name, params, reply);
             };
@@ -621,6 +622,25 @@ public:
         auto future  = promise->get_future();
         asio::post(io_, [this, method = std::move(method), params = std::move(params), timeout, promise]() mutable {
             hub_->request(std::move(method), std::move(params), timeout, [promise](nl::Result<json> result) {
+                const json envelope = result ? json{{"ok", true}, {"result", result.value()}}
+                                             : json{{"ok", false}, {"error", errorJson(result.error())}};
+                promise->set_value(envelope.dump(-1, ' ', false, json::error_handler_t::replace));
+            });
+        });
+        return future.get();
+    }
+
+    // 向已连接的配对 PC 发起对称 RPC 请求并阻塞等待回复；返回 {"ok":true,"result":...} 或 {"ok":false,"error":{...}}。
+    std::string requestPc(std::string method, json params, const std::chrono::milliseconds timeout) {
+        auto promise = std::make_shared<std::promise<std::string>>();
+        auto future  = promise->get_future();
+        asio::post(io_, [this, method = std::move(method), params = std::move(params), timeout, promise]() mutable {
+            if (!link_) {
+                const auto err = nl::makeError(nl::ErrorCode::device_offline, "The PC link is not connected");
+                promise->set_value(json{{"ok", false}, {"error", errorJson(err)}}.dump());
+                return;
+            }
+            link_->callPc(std::move(method), std::move(params), timeout, [promise](nl::Result<json> result) {
                 const json envelope = result ? json{{"ok", true}, {"result", result.value()}}
                                              : json{{"ok", false}, {"error", errorJson(result.error())}};
                 promise->set_value(envelope.dump(-1, ' ', false, json::error_handler_t::replace));
@@ -998,6 +1018,32 @@ extern "C" JNIEXPORT jstring JNICALL Java_dev_netherlink_agent_NativeAgent_reque
     }
     return toJava(env, Agent::instance().request(toString(env, method), std::move(params),
                                                  std::chrono::milliseconds(timeoutMs > 0 ? timeoutMs : 30'000)));
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_dev_netherlink_agent_NativeAgent_requestPc(
+    JNIEnv* env, jclass, jstring method, jstring paramsJson, jint timeoutMs) {
+    if (!Agent::instance().started()) {
+        return notStarted(env);
+    }
+    json params = json::parse(toUtf8(env, paramsJson), nullptr, false);
+    if (params.is_discarded() || !params.is_object()) {
+        return toJava(env, json{{"ok", false}, {"error", {{"code", "invalid_argument"}, {"message", "params must be a JSON object"}}}}.dump());
+    }
+    return toJava(env, Agent::instance().requestPc(
+        toUtf8(env, method),
+        std::move(params),
+        std::chrono::milliseconds(timeoutMs > 0 ? timeoutMs : 30'000)
+    ));
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_dev_netherlink_agent_NativeAgent_hashLocalFile(
+    JNIEnv* env, jclass, jstring filePath) {
+    const auto utf8Path = toUtf8(env, filePath);
+    if (utf8Path.empty()) {
+        return toJava(env, "");
+    }
+    const auto hashed = nl::hashFile(nl::pathFromUtf8(utf8Path), "base.apk");
+    return toJava(env, hashed ? hashed.value().hash : std::string());
 }
 
 // 连接 PC（配对落地前以令牌认证）。返回 JSON：{"ok":true,"link":{...}} 或 {"ok":false,"error":{...}}。

@@ -1,18 +1,29 @@
 package dev.netherlink.app;
 
+import android.app.Dialog;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
+import android.content.res.ColorStateList;
+import android.graphics.drawable.ColorDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowManager;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
+
+import org.json.JSONObject;
+
+import java.util.Locale;
 
 import dev.netherlink.BuildConfig;
 import dev.netherlink.R;
@@ -25,16 +36,18 @@ import dev.netherlink.app.ui.Ui;
  * MCDevBench 手机端 VS Code 同款设置与关于中心：
  * - 外观主题（跟随系统 / 明亮模式 / 暗黑模式）
  * - 连接设置（开机自动连接电脑）
- * - 更新与维护（在线检查更新、恢复默认设置）
+ * - 更新与维护（检查更新：支持从配对设备中拉取更新 / 从 GitHub 上拉取更新、恢复默认设置）
  * - 关于与许可（关于 MCDevBench、开源许可、GitHub 仓库）
  */
-public final class SettingsActivity extends NlActivity {
+public final class SettingsActivity extends NlActivity implements AgentClient.Observer {
     private static final String GITHUB_URL = UpdateChecker.GITHUB_REPO_URL;
     private static final String[] THEMES = {"跟随系统", "明亮模式", "暗黑模式"};
 
     private Ui ui;
-    private boolean checkingUpdate;
-    private TextView updateSubView;
+    private AgentClient client;
+    private JSONObject agentState;
+    private Dialog activeUpdateDialog;
+    private UpdateChecker.CancelToken activeDownloadCancel;
 
     @Override
     protected void onCreate(Bundle saved) {
@@ -42,6 +55,38 @@ public final class SettingsActivity extends NlActivity {
         ui = new Ui(this, Palette.of(this));
         Screens.applyWindow(this, ui.palette);
         setContentView(buildLayout());
+        client = new AgentClient(this, this);
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        if (client != null) {
+            client.connect();
+        }
+    }
+
+    @Override
+    protected void onStop() {
+        if (client != null) {
+            client.disconnect();
+        }
+        super.onStop();
+    }
+
+    @Override
+    protected void onDestroy() {
+        cancelActiveDownload();
+        dismissActiveUpdateDialog();
+        if (client != null) {
+            client.close();
+        }
+        super.onDestroy();
+    }
+
+    @Override
+    public void onState(JSONObject state) {
+        this.agentState = state;
     }
 
     private LinearLayout settingsGroupCard() {
@@ -82,16 +127,10 @@ public final class SettingsActivity extends NlActivity {
                 R.drawable.ic_activity,
                 p.accent,
                 "检查更新",
-                "连接 GitHub Releases 检测最新版连接器与扩展",
+                "从配对设备或 GitHub Releases 检查并拉取最新版连接器",
                 curBadge,
-                v -> performUpdateCheck()
+                v -> showCheckUpdateDialog()
         );
-        if (checkUpdateRow.getChildAt(1) instanceof LinearLayout) {
-            LinearLayout texts = (LinearLayout) checkUpdateRow.getChildAt(1);
-            if (texts.getChildCount() > 1 && texts.getChildAt(1) instanceof TextView) {
-                updateSubView = (TextView) texts.getChildAt(1);
-            }
-        }
         maint.addView(checkUpdateRow, Ui.fill());
         maint.addView(ui.divider(), Ui.fill());
         maint.addView(ui.listRow(
@@ -218,85 +257,459 @@ public final class SettingsActivity extends NlActivity {
         setContentView(buildLayout());
     }
 
-    private void performUpdateCheck() {
-        if (checkingUpdate) {
+    // ---- 检查更新双通道弹窗（配对设备拉取 + GitHub 拉取） --------------------
+
+    private void cancelActiveDownload() {
+        if (activeDownloadCancel != null) {
+            activeDownloadCancel.cancel();
+            activeDownloadCancel = null;
+        }
+    }
+
+    private void dismissActiveUpdateDialog() {
+        if (activeUpdateDialog != null) {
+            try {
+                if (activeUpdateDialog.isShowing()) {
+                    activeUpdateDialog.dismiss();
+                }
+            } catch (RuntimeException ignored) {
+                // ignore window detached
+            }
+            activeUpdateDialog = null;
+        }
+    }
+
+    private boolean isPairedPcOnline() {
+        if (agentState == null) {
+            return false;
+        }
+        JSONObject link = agentState.optJSONObject("link");
+        return link != null && "online".equals(link.optString("state"));
+    }
+
+    private String connectedPcName() {
+        if (agentState != null) {
+            JSONObject link = agentState.optJSONObject("link");
+            JSONObject pc = link != null ? link.optJSONObject("pc") : null;
+            String name = pc != null ? pc.optString("name", "").trim() : "";
+            if (!name.isEmpty()) {
+                return name;
+            }
+        }
+        return "电脑";
+    }
+
+    private void showCheckUpdateDialog() {
+        if (isFinishing() || isDestroyed()) {
             return;
         }
-        checkingUpdate = true;
-        if (updateSubView != null) {
-            updateSubView.setText("正在连接 GitHub 检查最新版本…");
+        cancelActiveDownload();
+        dismissActiveUpdateDialog();
+
+        Palette p = ui.palette;
+        Dialog dialog = new Dialog(this);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        dialog.setOnDismissListener(d -> {
+            cancelActiveDownload();
+            if (activeUpdateDialog == dialog) {
+                activeUpdateDialog = null;
+            }
+        });
+
+        LinearLayout shell = ui.column();
+        shell.setBackground(ui.roundedBox(p.surface, 10f, p.border, 1f));
+
+        // 1. 标题栏
+        LinearLayout header = ui.row();
+        header.setPadding(ui.dp(18), ui.dp(15), ui.dp(18), ui.dp(12));
+        TextView titleView = ui.text("检查更新", 16.5f, p.text, true);
+        header.addView(titleView, Ui.weight());
+        shell.addView(header, Ui.fill());
+        shell.addView(ui.divider());
+
+        // 2. 内容与进度区
+        ScrollView bodyScroll = new ScrollView(this);
+        LinearLayout body = ui.column();
+        body.setPadding(ui.dp(18), ui.dp(14), ui.dp(18), ui.dp(16));
+
+        TextView msgView = ui.body("");
+        msgView.setTextColor(p.text);
+        msgView.setLineSpacing(0, 1.28f);
+        body.addView(msgView, Ui.fill());
+
+        LinearLayout progressWrap = ui.column();
+        progressWrap.setVisibility(View.GONE);
+        ProgressBar progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progressBar.setMax(1000);
+        progressBar.setProgressTintList(ColorStateList.valueOf(p.accent));
+        progressBar.setIndeterminateTintList(ColorStateList.valueOf(p.accent));
+        progressWrap.addView(progressBar, ui.top(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ui.dp(6)), 12));
+        TextView progressDetailView = ui.caption("");
+        progressDetailView.setTextColor(p.textSecondary);
+        progressWrap.addView(progressDetailView, ui.top(Ui.fill(), 6));
+        body.addView(progressWrap, Ui.fill());
+
+        bodyScroll.addView(body);
+        shell.addView(bodyScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        shell.addView(ui.divider());
+
+        // 3. 底部按钮区（支持动态切换双拉取入口 / 进度态 / 结果态按钮）
+        LinearLayout actions = ui.column();
+        actions.setPadding(ui.dp(14), ui.dp(12), ui.dp(14), ui.dp(13));
+        shell.addView(actions, Ui.fill());
+
+        final Runnable[] renderSelectionHolder = new Runnable[1];
+
+        Runnable renderSelection = () -> {
+            cancelActiveDownload();
+            titleView.setText("检查更新");
+            progressWrap.setVisibility(View.GONE);
+
+            boolean pcOnline = isPairedPcOnline();
+            String pcLine = pcOnline
+                    ? "配对设备：已连接「" + connectedPcName() + "」"
+                    : "配对设备：当前未连接电脑";
+            msgView.setText("当前版本：MCDevBench v" + BuildConfig.VERSION_NAME
+                    + " (build " + BuildConfig.VERSION_CODE + ")\n"
+                    + pcLine + "\n\n请选择拉取更新的来源：");
+
+            actions.removeAllViews();
+            TextView pullFromPcBtn = ui.button(
+                    "从配对设备中拉取更新",
+                    Ui.ButtonStyle.FILLED,
+                    v -> performPullFromPairedDevice(
+                            dialog,
+                            titleView,
+                            msgView,
+                            progressWrap,
+                            progressBar,
+                            progressDetailView,
+                            actions,
+                            renderSelectionHolder[0]
+                    )
+            );
+            actions.addView(pullFromPcBtn, Ui.fill());
+
+            TextView pullFromGithubBtn = ui.button(
+                    "从 GitHub 上拉取更新",
+                    Ui.ButtonStyle.TONAL,
+                    v -> performPullFromGithub(
+                            dialog,
+                            titleView,
+                            msgView,
+                            progressWrap,
+                            progressBar,
+                            progressDetailView,
+                            actions,
+                            renderSelectionHolder[0]
+                    )
+            );
+            actions.addView(pullFromGithubBtn, ui.top(Ui.fill(), 8));
+
+            TextView closeBtn = ui.button("取消", Ui.ButtonStyle.TONAL, v -> dialog.dismiss());
+            actions.addView(closeBtn, ui.top(Ui.fill(), 8));
+
+            // 若当前已连接配对电脑，后台静默秒查一次电脑端连接器版本并在正文中实时标注
+            if (pcOnline && client != null) {
+                client.call(service -> service.pullConnectorUpdateFromPc(true, false), res -> {
+                    if (!dialog.isShowing() || progressWrap.getVisibility() == View.VISIBLE || !"检查更新".equals(titleView.getText().toString())) {
+                        return;
+                    }
+                    if (!res.optBoolean("ok")) {
+                        return;
+                    }
+                    JSONObject data = res.optJSONObject("result");
+                    if (data == null || !data.optBoolean("available")) {
+                        return;
+                    }
+                    String pcName = data.optString("pc_name", connectedPcName());
+                    String pcVer = data.optString("version", "");
+                    String statusNote;
+                    if (data.optBoolean("update_available")) {
+                        statusNote = "配对设备：已连接「" + pcName + "」（发现新版本 v" + pcVer + " 可直接拉取）";
+                    } else if (data.optBoolean("older_on_pc")) {
+                        statusNote = "配对设备：已连接「" + pcName + "」（电脑端版本 v" + pcVer + " 较旧）";
+                    } else {
+                        statusNote = "配对设备：已连接「" + pcName + "」（版本一致 v" + pcVer + "）";
+                    }
+                    msgView.setText("当前版本：MCDevBench v" + BuildConfig.VERSION_NAME
+                            + " (build " + BuildConfig.VERSION_CODE + ")\n"
+                            + statusNote + "\n\n请选择拉取更新的来源：");
+                });
+            }
+        };
+        renderSelectionHolder[0] = renderSelection;
+        renderSelection.run();
+
+        dialog.setContentView(shell);
+        Window win = dialog.getWindow();
+        if (win != null) {
+            win.setBackgroundDrawable(new ColorDrawable(0x00000000));
+            int screenW = getResources().getDisplayMetrics().widthPixels;
+            int maxW = Math.min(screenW - ui.dp(36), ui.dp(380));
+            win.setLayout(maxW, WindowManager.LayoutParams.WRAP_CONTENT);
+            win.setDimAmount(p.dark ? 0.6f : 0.4f);
+            win.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
         }
-        UpdateChecker.checkAsync(result -> {
-            checkingUpdate = false;
-            if (isDestroyed()) {
+        try {
+            dialog.show();
+            activeUpdateDialog = dialog;
+        } catch (WindowManager.BadTokenException ignored) {
+            // ignore
+        }
+    }
+
+    private void performPullFromPairedDevice(
+            Dialog dialog,
+            TextView titleView,
+            TextView msgView,
+            LinearLayout progressWrap,
+            ProgressBar progressBar,
+            TextView progressDetailView,
+            LinearLayout actions,
+            Runnable backToSelection
+    ) {
+        if (client == null) {
+            return;
+        }
+        titleView.setText("从配对设备拉取更新");
+        msgView.setText("正在连接已配对的电脑检查并拉取最新版连接器…");
+        progressWrap.setVisibility(View.VISIBLE);
+        progressBar.setIndeterminate(true);
+        progressDetailView.setText("正在通过配对链路传输…");
+        actions.removeAllViews();
+        actions.addView(ui.button("取消", Ui.ButtonStyle.TONAL, v -> dialog.dismiss()), Ui.fill());
+
+        client.call(service -> service.pullConnectorUpdateFromPc(false, false), res -> {
+            if (isDestroyed() || !dialog.isShowing()) {
                 return;
             }
-            if (updateSubView != null) {
-                updateSubView.setText("连接 GitHub Releases 检测最新版连接器与扩展");
+            progressWrap.setVisibility(View.GONE);
+            actions.removeAllViews();
+
+            if (!res.optBoolean("ok")) {
+                JSONObject err = res.optJSONObject("error");
+                String code = err != null ? err.optString("code", "") : "";
+                String errMsg = err != null ? err.optString("message", "无法连接配对设备") : "无法连接配对设备";
+                titleView.setText("无法从配对设备拉取");
+                if ("device_offline".equals(code)) {
+                    msgView.setText("当前尚未连接已配对的电脑。\n\n请先在主页连接电脑端 VS Code，或改用「从 GitHub 上拉取更新」。");
+                } else if ("not_implemented".equals(code)) {
+                    msgView.setText("当前连接的电脑端 MCDevBench 守护进程版本较旧，尚不支持手机主动拉取更新。\n\n请先升级电脑端扩展，或改用「从 GitHub 上拉取更新」。");
+                } else {
+                    msgView.setText("从配对设备拉取更新失败：" + errMsg);
+                }
+                actions.addView(ui.button(
+                        "从 GitHub 上拉取更新",
+                        Ui.ButtonStyle.FILLED,
+                        v -> performPullFromGithub(
+                                dialog, titleView, msgView, progressWrap, progressBar, progressDetailView, actions, backToSelection
+                        )
+                ), Ui.fill());
+                actions.addView(ui.button("返回", Ui.ButtonStyle.TONAL, v -> backToSelection.run()), ui.top(Ui.fill(), 8));
+                return;
+            }
+
+            JSONObject data = res.optJSONObject("result");
+            if (data == null || !data.optBoolean("available")) {
+                titleView.setText("未找到内置更新包");
+                msgView.setText("配对设备上未找到内置连接器 APK 文件，可改用「从 GitHub 上拉取更新」。");
+                actions.addView(ui.button(
+                        "从 GitHub 上拉取更新",
+                        Ui.ButtonStyle.FILLED,
+                        v -> performPullFromGithub(
+                                dialog, titleView, msgView, progressWrap, progressBar, progressDetailView, actions, backToSelection
+                        )
+                ), Ui.fill());
+                actions.addView(ui.button("关闭", Ui.ButtonStyle.TONAL, v -> dialog.dismiss()), ui.top(Ui.fill(), 8));
+                return;
+            }
+
+            String pcName = data.optString("pc_name", connectedPcName());
+            String pcVer = data.optString("version", BuildConfig.VERSION_NAME);
+
+            if (data.optBoolean("pulled")) {
+                String fileName = data.optString("file_name", "").trim();
+                dialog.dismiss();
+                startActivity(ApkInstallActivity.createIntent(this, fileName));
+                return;
+            }
+
+            if (data.optBoolean("older_on_pc")) {
+                titleView.setText("当前版本更新");
+                msgView.setText("当前手机安装的 MCDevBench v" + BuildConfig.VERSION_NAME
+                        + " 高于配对设备「" + pcName + "」上的版本 (v" + pcVer + ")，无需降级。\n\n请先升级电脑端 MCDevBench 扩展。");
+                actions.addView(ui.button("确定", Ui.ButtonStyle.FILLED, v -> dialog.dismiss()), Ui.fill());
+                return;
+            }
+
+            titleView.setText("已是最新版本");
+            msgView.setText("当前安装的 MCDevBench v" + BuildConfig.VERSION_NAME
+                    + " 与配对设备「" + pcName + "」上的连接器版本完全一致，已是最新。");
+            actions.addView(ui.button("确定", Ui.ButtonStyle.FILLED, v -> dialog.dismiss()), Ui.fill());
+        });
+    }
+
+    private void performPullFromGithub(
+            Dialog dialog,
+            TextView titleView,
+            TextView msgView,
+            LinearLayout progressWrap,
+            ProgressBar progressBar,
+            TextView progressDetailView,
+            LinearLayout actions,
+            Runnable backToSelection
+    ) {
+        cancelActiveDownload();
+        titleView.setText("从 GitHub 拉取更新");
+        msgView.setText("正在连接 GitHub Releases 检查最新版本…");
+        progressWrap.setVisibility(View.VISIBLE);
+        progressBar.setIndeterminate(true);
+        progressDetailView.setText("正在查询最新发布信息…");
+        actions.removeAllViews();
+        actions.addView(ui.button("取消", Ui.ButtonStyle.TONAL, v -> {
+            cancelActiveDownload();
+            dialog.dismiss();
+        }), Ui.fill());
+
+        UpdateChecker.checkAsync(result -> {
+            if (isDestroyed() || !dialog.isShowing()) {
+                return;
             }
             switch (result.status) {
                 case UPDATE_AVAILABLE: {
-                    String msg = "发现新版本 MCDevBench v" + result.latestVersion
-                            + "（当前已安装 v" + result.currentVersion + "）！";
+                    String summary = "发现新版本 MCDevBench v" + result.latestVersion
+                            + "（当前 v" + result.currentVersion + "），正在直接拉取安装包…";
                     if (result.notes != null && !result.notes.isEmpty()) {
-                        msg += "\n\n更新摘要：\n" + result.notes;
+                        summary += "\n\n更新摘要：\n" + result.notes;
                     }
-                    OreDialog.show(
+                    titleView.setText("正在拉取 v" + result.latestVersion);
+                    msgView.setText(summary);
+                    progressBar.setIndeterminate(true);
+                    progressDetailView.setText("正在建立 HTTPS 下载连接…");
+
+                    UpdateChecker.CancelToken token = new UpdateChecker.CancelToken();
+                    activeDownloadCancel = token;
+                    UpdateChecker.downloadApkAsync(
                             this,
-                            ui,
-                            "发现新版本 v" + result.latestVersion,
-                            msg,
-                            "稍后",
-                            null,
-                            "前往下载更新",
-                            false,
-                            () -> openUrl(result.downloadUrl)
+                            result.downloadUrl,
+                            result.latestVersion,
+                            token,
+                            new UpdateChecker.DownloadCallback() {
+                                @Override
+                                public void onProgress(long downloadedBytes, long totalBytes) {
+                                    if (isDestroyed() || !dialog.isShowing() || token.isCancelled()) {
+                                        return;
+                                    }
+                                    if (totalBytes > 0) {
+                                        int permille = (int) Math.min(1000L, (downloadedBytes * 1000L) / totalBytes);
+                                        int pct = permille / 10;
+                                        progressBar.setIndeterminate(false);
+                                        progressBar.setProgress(permille);
+                                        progressDetailView.setText(String.format(
+                                                Locale.ROOT,
+                                                "已下载 %d%% (%s / %s)",
+                                                pct,
+                                                formatBytes(downloadedBytes),
+                                                formatBytes(totalBytes)
+                                        ));
+                                    } else {
+                                        progressBar.setIndeterminate(true);
+                                        progressDetailView.setText("已下载 " + formatBytes(downloadedBytes));
+                                    }
+                                }
+
+                                @Override
+                                public void onSuccess(String apkFileName) {
+                                    activeDownloadCancel = null;
+                                    if (isDestroyed() || !dialog.isShowing()) {
+                                        return;
+                                    }
+                                    dialog.dismiss();
+                                    startActivity(ApkInstallActivity.createIntent(SettingsActivity.this, apkFileName));
+                                }
+
+                                @Override
+                                public void onError(String errorMessage) {
+                                    activeDownloadCancel = null;
+                                    if (isDestroyed() || !dialog.isShowing()) {
+                                        return;
+                                    }
+                                    progressWrap.setVisibility(View.GONE);
+                                    titleView.setText("GitHub 拉取失败");
+                                    msgView.setText("下载新版本 v" + result.latestVersion + " 失败：" + errorMessage
+                                            + "\n\n您可以改用「从配对设备中拉取更新」，或在系统浏览器中打开下载链接。");
+                                    actions.removeAllViews();
+                                    actions.addView(ui.button(
+                                            "从配对设备中拉取更新",
+                                            Ui.ButtonStyle.FILLED,
+                                            v -> performPullFromPairedDevice(
+                                                    dialog, titleView, msgView, progressWrap, progressBar, progressDetailView, actions, backToSelection
+                                            )
+                                    ), Ui.fill());
+                                    actions.addView(ui.button("浏览器打开下载", Ui.ButtonStyle.TONAL, v -> {
+                                        dialog.dismiss();
+                                        openUrl(result.downloadUrl);
+                                    }), ui.top(Ui.fill(), 8));
+                                    actions.addView(ui.button("关闭", Ui.ButtonStyle.TONAL, v -> dialog.dismiss()), ui.top(Ui.fill(), 8));
+                                }
+                            }
                     );
                     break;
                 }
                 case UP_TO_DATE:
-                    OreDialog.show(
-                            this,
-                            ui,
-                            "已是最新版本",
-                            "当前安装的 MCDevBench v" + result.currentVersion + " 已是最新发布版本。",
-                            null,
-                            null,
-                            "确定",
-                            false,
-                            null
-                    );
+                    progressWrap.setVisibility(View.GONE);
+                    titleView.setText("已是最新版本");
+                    msgView.setText("当前安装的 MCDevBench v" + result.currentVersion + " 已是 GitHub 最新发布版本。");
+                    actions.removeAllViews();
+                    actions.addView(ui.button("确定", Ui.ButtonStyle.FILLED, v -> dialog.dismiss()), Ui.fill());
                     break;
                 case NO_RELEASE:
-                    OreDialog.show(
-                            this,
-                            ui,
-                            "版本状态",
-                            "当前运行版本为 MCDevBench v" + result.currentVersion + "（GitHub 仓库暂无更高正式版 Release）。",
-                            "关闭",
-                            null,
-                            "访问仓库",
-                            false,
-                            () -> openUrl(GITHUB_URL)
-                    );
+                    progressWrap.setVisibility(View.GONE);
+                    titleView.setText("版本状态");
+                    msgView.setText("当前运行版本为 MCDevBench v" + result.currentVersion + "（GitHub 仓库暂无更高正式版 Release）。");
+                    actions.removeAllViews();
+                    actions.addView(ui.button("访问仓库", Ui.ButtonStyle.TONAL, v -> {
+                        dialog.dismiss();
+                        openUrl(GITHUB_URL);
+                    }), Ui.fill());
+                    actions.addView(ui.button("关闭", Ui.ButtonStyle.FILLED, v -> dialog.dismiss()), ui.top(Ui.fill(), 8));
                     break;
                 case ERROR:
                 default:
-                    OreDialog.show(
-                            this,
-                            ui,
-                            "检查更新失败",
-                            "无法连接 GitHub Releases：" + (result.errorMessage != null ? result.errorMessage : "网络异常")
-                                    + "\n\n您也可以直接在浏览器中打开 Releases 页面查看。",
-                            "取消",
-                            null,
-                            "打开 Releases",
-                            false,
-                            () -> openUrl(UpdateChecker.RELEASES_PAGE_URL)
-                    );
+                    progressWrap.setVisibility(View.GONE);
+                    titleView.setText("连接 GitHub 失败");
+                    msgView.setText("无法连接 GitHub Releases："
+                            + (result.errorMessage != null ? result.errorMessage : "网络异常")
+                            + "\n\n若手机已与电脑端配对连接，可直接从配对设备中高速拉取更新。");
+                    actions.removeAllViews();
+                    actions.addView(ui.button(
+                            "从配对设备中拉取更新",
+                            Ui.ButtonStyle.FILLED,
+                            v -> performPullFromPairedDevice(
+                                    dialog, titleView, msgView, progressWrap, progressBar, progressDetailView, actions, backToSelection
+                            )
+                    ), Ui.fill());
+                    actions.addView(ui.button("浏览器打开 Releases", Ui.ButtonStyle.TONAL, v -> {
+                        dialog.dismiss();
+                        openUrl(UpdateChecker.RELEASES_PAGE_URL);
+                    }), ui.top(Ui.fill(), 8));
+                    actions.addView(ui.button("关闭", Ui.ButtonStyle.TONAL, v -> dialog.dismiss()), ui.top(Ui.fill(), 8));
                     break;
             }
         });
+    }
+
+    private static String formatBytes(long bytes) {
+        if (bytes < 1024) {
+            return bytes + " B";
+        }
+        if (bytes < 1024 * 1024) {
+            return String.format(Locale.ROOT, "%.1f KB", bytes / 1024.0);
+        }
+        return String.format(Locale.ROOT, "%.2f MB", bytes / (1024.0 * 1024.0));
     }
 
     private void confirmResetDefaults() {

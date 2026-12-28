@@ -46,10 +46,21 @@ public:
         registry_    = std::make_unique<nl::link::TransportRegistry>(nl::link::makeDefaultTransportRegistry(io_.io()));
         auto methods = std::make_shared<nl::link::RpcMethodTable>();
         (*methods)["agent.status"] = [](const json&, const nl::link::RpcReply& reply) { reply(json::object()); };
+        (*methods)["agent.install_apk"] = [this, files](const json& params, const nl::link::RpcReply& reply) {
+            const auto name = params.value("name", "");
+            const auto apk  = files / "nl" / "inbox" / nl::pathFromUtf8(name);
+            if (!nl::isSafeName(name) || !fs::is_regular_file(apk)) {
+                reply(nl::makeError(nl::ErrorCode::invalid_argument, "pushed apk missing"));
+                return;
+            }
+            lastInstalledApk_ = name;
+            reply(json{{"name", name}, {"prompted", true}, {"notified", true}});
+        };
         nl::agent::StoreOptions store;
         store.filesDir   = files;
         store.worldRoots = {external, files};
         store.gameState  = [this] { return game_; };
+        store.onUploadProgress = [this](const json& event) { lastProgressKind_ = event.value("kind", ""); };
         nl::agent::PcLinkOptions options;
         options.acceptChannel = nl::agent::addStoreMethods(*methods, store);
         options.endpoints     = {pc};
@@ -79,11 +90,32 @@ public:
         });
     }
 
+    std::string lastInstalledApk() {
+        return io_.call([this] { return lastInstalledApk_; });
+    }
+
+    std::string lastProgressKind() {
+        return io_.call([this] { return lastProgressKind_; });
+    }
+
+    nl::Result<json> callPc(const std::string& method, json params, std::chrono::milliseconds timeout = 15s) {
+        auto promise = std::make_shared<std::promise<nl::Result<json>>>();
+        auto future  = promise->get_future();
+        asio::post(io_.io(), [this, method, params = std::move(params), timeout, promise]() mutable {
+            link_->callPc(std::move(method), std::move(params), timeout, [promise](nl::Result<json> res) {
+                promise->set_value(std::move(res));
+            });
+        });
+        return future.get();
+    }
+
 private:
     nl::test::IoThread                            io_;
     std::unique_ptr<nl::link::TransportRegistry> registry_;
     std::shared_ptr<nl::agent::PcLink>            link_;
     json                                          game_ = json::object();
+    std::string                                   lastInstalledApk_;
+    std::string                                   lastProgressKind_;
 };
 
 struct Fixture {
@@ -593,6 +625,116 @@ void fetchFromOutbox() {
     CHECK(readFile(fixture.root / "d.jpg") == "jpeg");
 }
 
+void pushApkToInboxAndPromptInstall() {
+    Fixture    fixture;
+    const auto inbox = fixture.phoneDir / "nl" / "inbox";
+    writeFile(inbox / "stale-old.apk", "old-apk");
+
+    std::string apkBytes(320 * 1024, '\0');
+    for (std::size_t i = 0; i < apkBytes.size(); ++i) {
+        apkBytes[i] = static_cast<char>((i * 17 + 3) % 253);
+    }
+    const auto localApk = fixture.root / "MCDevBench-1.4.0.apk";
+    writeFile(localApk, apkBytes);
+
+    const auto pushed = fixture.daemon.call(
+        "device.push_apk",
+        {{"apk_path", nl::pathToUtf8(localApk)}, {"timeout_ms", 15000}},
+        20s
+    );
+    CHECK(pushed.ok);
+    CHECK(pushed.result.value("pushed", false));
+    CHECK(pushed.result.value("name", "") == "MCDevBench-1.4.0.apk");
+    CHECK(pushed.result.value("bytes", 0) == 320 * 1024);
+    CHECK(pushed.result.value("install", json::object()).value("prompted", false));
+    CHECK(readFile(inbox / "MCDevBench-1.4.0.apk") == apkBytes);
+    CHECK(!fs::exists(inbox / "stale-old.apk"));
+    CHECK(!fs::exists(inbox / "MCDevBench-1.4.0.apk.nlpart"));
+    CHECK(fixture.phone->lastInstalledApk() == "MCDevBench-1.4.0.apk");
+    CHECK(fixture.phone->lastProgressKind() == "apk");
+
+    // 非法文件名或不存在的文件均被安全拒绝且不影响已推送文件
+    CHECK(!fixture.daemon.call(
+        "device.push_apk",
+        {{"apk_path", nl::pathToUtf8(fixture.root / "missing.apk")}},
+        10s
+    ).ok);
+    CHECK(!fixture.daemon.call(
+        "device.push_apk",
+        {{"apk_path", nl::pathToUtf8(localApk)}, {"file_name", "../evil.apk"}},
+        10s
+    ).ok);
+    CHECK(!fixture.daemon.call(
+        "device.push_apk",
+        {{"apk_path", nl::pathToUtf8(localApk)}, {"file_name", "not-an-apk.txt"}},
+        10s
+    ).ok);
+    CHECK(fs::exists(inbox / "MCDevBench-1.4.0.apk"));
+}
+
+void phonePullsConnectorUpdateFromPairedPc() {
+    const fs::path tempRoot = fs::temp_directory_path()
+                            / ("nl-phone-pull-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const fs::path pcApk    = tempRoot / "MCDevBench-1.5.0.apk";
+    std::string    apkBytes(240 * 1024, '\0');
+    for (std::size_t i = 0; i < apkBytes.size(); ++i) {
+        apkBytes[i] = static_cast<char>((i * 29 + 7) % 251);
+    }
+    writeFile(pcApk, apkBytes);
+    const auto expectedHash = nl::hashFile(pcApk, "MCDevBench-1.5.0.apk");
+    CHECK(expectedHash.ok());
+
+    {
+        nl::test::DaemonFixture daemon("1.5.0", pcApk);
+        const fs::path          phoneFiles = tempRoot / "phone-files";
+        const fs::path          phoneExt   = tempRoot / "phone-ext";
+        StorePhone              phone(daemon.endpoint, phoneFiles, phoneExt);
+        CHECK(daemon.call("device.wait", {{"state", "device"}, {"timeout_ms", 5000}}).ok);
+
+        // 1. 手机当前 1.4.0 < 配对电脑 1.5.0：check 返回 update_available = true
+        const auto checked = phone.callPc(
+            "pc.connector_update",
+            {{"action", "check"}, {"current_version", "1.4.0"}}
+        );
+        CHECK(checked.ok());
+        CHECK(checked.value().value("available", false));
+        CHECK(checked.value().value("update_available", false));
+        CHECK(checked.value().value("version", "") == "1.5.0");
+        CHECK(checked.value().value("file_name", "") == "MCDevBench-1.5.0.apk");
+        CHECK(!checked.value().value("pulled", true));
+
+        // 2. 手机同为 1.5.0 且 APK 哈希完全一致：check 返回 update_available = false
+        const auto sameCheck = phone.callPc(
+            "pc.connector_update",
+            {{"action", "check"}, {"current_version", "1.5.0"}, {"current_apk_hash", expectedHash.value().hash}}
+        );
+        CHECK(sameCheck.ok());
+        CHECK(!sameCheck.value().value("update_available", true));
+
+        // 3. 手机同为 1.5.0 但 APK 构建哈希不同（如新 versionCode）：check 返回 update_available = true
+        const auto rebuildCheck = phone.callPc(
+            "pc.connector_update",
+            {{"action", "check"}, {"current_version", "1.5.0"}, {"current_apk_hash", "0000000000000000"}}
+        );
+        CHECK(rebuildCheck.ok());
+        CHECK(rebuildCheck.value().value("update_available", false));
+
+        // 4. 手机主动发起 pull：配对电脑将内置 APK 流式推入手机 nl/inbox/ 并返回 pulled = true
+        const auto pulled = phone.callPc(
+            "pc.connector_update",
+            {{"action", "pull"}, {"current_version", "1.4.0"}}
+        );
+        CHECK(pulled.ok());
+        CHECK(pulled.value().value("pulled", false));
+        CHECK(pulled.value().value("bytes", 0) == 240 * 1024);
+        CHECK(readFile(phoneFiles / "nl" / "inbox" / "MCDevBench-1.5.0.apk") == apkBytes);
+        CHECK(phone.lastProgressKind() == "apk");
+    }
+
+    std::error_code ignored;
+    fs::remove_all(tempRoot, ignored);
+}
+
 } // namespace
 
 int main() {
@@ -604,6 +746,8 @@ int main() {
     cacheForgetsDeletedFiles();
     phoneRejectsBadUploads();
     fetchFromOutbox();
+    pushApkToInboxAndPromptInstall();
+    phonePullsConnectorUpdateFromPairedPc();
     multipleModDirs();
     configureWorlds();
     return nl::test::finish("mod_sync_tests");

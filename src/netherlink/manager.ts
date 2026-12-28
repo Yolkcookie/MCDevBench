@@ -43,6 +43,7 @@ import {
     isConnectorAgentOutdated,
     isNlkGamePhaseLive,
     isRemoteWindowsPcDevice,
+    isUnsupportedWirelessApkPushError,
     localizeRemotePcLinkError,
     normalizeDeviceOrderIds,
     parseDumpsysPackageVersionCode,
@@ -51,6 +52,7 @@ import {
     pickLaunchTargetDevice,
     pickSyncTargetDevices,
     pickTargetDevice,
+    resolveConnectedPeConnectorTarget,
     resolvePairingCompletion,
     shouldPromptEmulatorInfiniteWorldWarning,
     shouldShowDeviceStreamDropdowns,
@@ -2992,57 +2994,215 @@ export class NetherLinkManager implements vscode.Disposable {
     }
 
     /**
-     * 更新指定设备（或任意已连接设备）上的旧版连接器 APK；若该设备未通过 USB/ADB 连接则引导导出新版 APK 文件。
+     * 查找目标设备对应的在线 ADB 序列号（若未通过 USB/ADB 连接或未安装 adb.exe 则返回 undefined）。
+     */
+    private async findOnlineAdbSerialForDevice(deviceId?: string): Promise<string | undefined> {
+        const adbPath = this.findAdbExecutable();
+        if (!adbPath) {
+            return undefined;
+        }
+        const onlineSerials = await this.listOnlineAdbSerials().catch(() => [] as string[]);
+        if (onlineSerials.length === 0) {
+            return undefined;
+        }
+        if (!deviceId) {
+            return onlineSerials[0];
+        }
+        const mappedSerial = this.deviceAdbSerials[deviceId];
+        if (mappedSerial && onlineSerials.includes(mappedSerial)) {
+            return mappedSerial;
+        }
+        if (
+            this.isManagedBuiltinEmulatorDevice(deviceId) &&
+            this.builtinEmulator &&
+            onlineSerials.includes(this.builtinEmulator.serial)
+        ) {
+            return this.builtinEmulator.serial;
+        }
+        const targetDev = this.devices.find(d => d.id === deviceId);
+        const rawName = (this.rawDeviceNamesById.get(deviceId) || targetDev?.name || '').trim().toLowerCase();
+        if (rawName) {
+            const occupiedSerials = new Set(
+                Object.entries(this.deviceAdbSerials)
+                    .filter(([id, s]) => id !== deviceId && onlineSerials.includes(s))
+                    .map(([, s]) => s)
+            );
+            for (const serial of onlineSerials) {
+                if (occupiedSerials.has(serial)) {
+                    continue;
+                }
+                const model = (await this.queryAdbDeviceModelName(adbPath, serial)).trim().toLowerCase();
+                if (model && model === rawName) {
+                    return serial;
+                }
+            }
+        }
+        return undefined;
+    }
+
+    /**
+     * 将内置最新版连接器 APK 直接推送给已连接的 PE 设备（有 USB/ADB 时静默覆盖安装，纯无线网络时经 NetherLink 通道高速推送并拉起手机系统安装界面）。
+     */
+    private async pushConnectorApkToConnectedDevice(targetDev: NlkDeviceSummary, apkPath: string): Promise<void> {
+        const APK_FILENAME = BUNDLED_NETHERLINK_APK_NAME;
+        const matchedSerial = await this.findOnlineAdbSerialForDevice(targetDev.id);
+        if (matchedSerial) {
+            await vscode.window.withProgress(
+                {
+                    location: vscode.ProgressLocation.Notification,
+                    title: this.isZh
+                        ? `正在向「${targetDev.name}」推送并安装连接器 (${APK_FILENAME})…`
+                        : `Pushing and installing connector (${APK_FILENAME}) onto "${targetDev.name}"…`,
+                },
+                async () => {
+                    await this.installApkViaAdb(matchedSerial);
+                }
+            );
+            vscode.window.showInformationMessage(
+                this.isZh
+                    ? `已通过 USB/ADB 将「${targetDev.name}」连接器更新至新版 ${APK_FILENAME}`
+                    : `Updated connector on "${targetDev.name}" via ADB to ${APK_FILENAME}`
+            );
+            return;
+        }
+
+        const pushOutcome = await vscode.window.withProgress(
+            {
+                location: vscode.ProgressLocation.Notification,
+                title: this.isZh
+                    ? `正在向「${targetDev.name}」推送新版连接器 (${APK_FILENAME})…`
+                    : `Pushing ${APK_FILENAME} to "${targetDev.name}"…`,
+            },
+            async () => {
+                const callPushApk = async () => {
+                    const pushClient = new DaemonControlClient();
+                    try {
+                        return await pushClient.call<Record<string, unknown>>(
+                            'device.push_apk',
+                            {
+                                device: targetDev.id,
+                                apk_path: apkPath,
+                                file_name: APK_FILENAME,
+                                timeout_ms: 120_000,
+                            },
+                            125_000
+                        );
+                    } finally {
+                        pushClient.dispose();
+                    }
+                };
+
+                let reply = await callPushApk().catch(async () => {
+                    await this.refreshStatusGuaranteed(true);
+                    return callPushApk();
+                });
+
+                if (!reply.ok && (reply.error?.message || '').includes('Unknown daemon method')) {
+                    await this.runNlk(['daemon', 'stop'], { timeoutMs: 5000 }).catch(() => undefined);
+                    await this.refreshStatusGuaranteed(true);
+                    await this.runNlk(['wait', 'device', '--timeout', '6'], {
+                        timeoutMs: 8000,
+                        includeDeviceSelector: true,
+                        deviceIdOverride: targetDev.id,
+                    }).catch(() => undefined);
+                    reply = await callPushApk();
+                }
+                return reply;
+            }
+        );
+
+        if (pushOutcome.ok) {
+            const summary = this.isZh
+                ? `已将新版连接器 ${APK_FILENAME} 推送至「${targetDev.name}」，请在手机端确认覆盖安装。`
+                : `Pushed ${APK_FILENAME} to "${targetDev.name}". Please confirm installation on your phone.`;
+            this.appendNoticeToLog(summary, 'system', targetDev.id, '[MCDK]');
+            vscode.window.showInformationMessage(summary);
+            return;
+        }
+
+        const errCode = pushOutcome.error?.code;
+        const errMsg = pushOutcome.error?.message || 'Failed to push connector APK';
+        if (isUnsupportedWirelessApkPushError(errCode, errMsg)) {
+            const exportBtn = this.isZh ? '导出 APK' : 'Export APK';
+            const picked = await vscode.window.showWarningMessage(
+                this.isZh
+                    ? `设备「${targetDev.name}」当前运行的旧版连接器暂不支持无线直推（本次更新后即可无线一键推送），请连接 USB 数据线重试或先导出 APK 安装。`
+                    : `The older connector on "${targetDev.name}" does not support wireless push yet (available after upgrading to this version). Connect via USB to retry or export the APK.`,
+                exportBtn
+            );
+            if (picked === exportBtn) {
+                const exported = await this.exportApk();
+                if (exported) {
+                    vscode.window.showInformationMessage(
+                        this.isZh
+                            ? `已导出新版连接器 ${APK_FILENAME} 至: ${exported}`
+                            : `Exported ${APK_FILENAME} to: ${exported}`
+                    );
+                }
+            }
+            return;
+        }
+
+        throw new Error(errMsg);
+    }
+
+    /**
+     * 更新指定设备（或任意已连接 PE 设备）上的旧版连接器 APK：
+     * - 当目标 PE 设备处于连接中时，弹出 VS Code 通知询问「直接推送给手机端」或「导出 APK」实现快捷更新；
+     * - 当设备未在线时，优先尝试匹配的 USB/ADB 更新，否则引导导出新版 APK 文件。
      */
     public async updateOrExportConnectorForDevice(deviceId?: string): Promise<void> {
+        const APK_FILENAME = BUNDLED_NETHERLINK_APK_NAME;
         const apkPath = this.resolveApkPath();
         if (!fs.existsSync(apkPath)) {
             throw new Error(this.isZh ? `未找到内置 APK: ${apkPath}` : `Bundled APK not found: ${apkPath}`);
         }
-        const adbPath = this.findAdbExecutable();
-        if (adbPath) {
-            const onlineSerials = await this.listOnlineAdbSerials().catch(() => [] as string[]);
-            let targetSerial: string | undefined;
-            if (deviceId) {
-                const mappedSerial = this.deviceAdbSerials[deviceId];
-                if (mappedSerial && onlineSerials.includes(mappedSerial)) {
-                    targetSerial = mappedSerial;
-                } else if (this.isManagedBuiltinEmulatorDevice(deviceId) && this.builtinEmulator && onlineSerials.includes(this.builtinEmulator.serial)) {
-                    targetSerial = this.builtinEmulator.serial;
-                } else {
-                    const targetDev = this.devices.find(d => d.id === deviceId);
-                    const rawName = (this.rawDeviceNamesById.get(deviceId) || targetDev?.name || '').trim().toLowerCase();
-                    if (rawName) {
-                        const occupiedSerials = new Set(
-                            Object.entries(this.deviceAdbSerials)
-                                .filter(([id, s]) => id !== deviceId && onlineSerials.includes(s))
-                                .map(([, s]) => s)
-                        );
-                        for (const serial of onlineSerials) {
-                            if (occupiedSerials.has(serial)) {
-                                continue;
-                            }
-                            const model = (await this.queryAdbDeviceModelName(adbPath, serial)).trim().toLowerCase();
-                            if (model && model === rawName) {
-                                targetSerial = serial;
-                                break;
-                            }
-                        }
-                    }
-                }
-            } else if (onlineSerials.length > 0) {
-                targetSerial = onlineSerials[0];
-            }
-            if (targetSerial) {
-                await this.installApkViaAdb(targetSerial);
-                vscode.window.showInformationMessage(
-                    this.isZh
-                        ? `已通过 USB/ADB 将连接器更新至新版 ${APK_FILENAME}`
-                        : `Updated mobile connector via ADB to ${APK_FILENAME}`
-                );
+
+        let connectedPe = resolveConnectedPeConnectorTarget(this.devices, deviceId, this.selectedDeviceId);
+        if (!connectedPe) {
+            await this.refreshStatus(false).catch(() => undefined);
+            connectedPe = resolveConnectedPeConnectorTarget(this.devices, deviceId, this.selectedDeviceId);
+        }
+
+        if (connectedPe) {
+            const pushBtn = this.isZh ? '直接推送给手机端' : 'Push to Phone';
+            const exportBtn = this.isZh ? '导出 APK' : 'Export APK';
+            const picked = await vscode.window.showInformationMessage(
+                this.isZh
+                    ? `PE 设备「${connectedPe.name}」已连接，请选择连接器 (${APK_FILENAME}) 更新方式：`
+                    : `PE device "${connectedPe.name}" is connected. Choose how to update the connector (${APK_FILENAME}):`,
+                pushBtn,
+                exportBtn
+            );
+            if (!picked) {
                 return;
             }
+            if (picked === pushBtn) {
+                await this.pushConnectorApkToConnectedDevice(connectedPe, apkPath);
+                return;
+            }
+            const exported = await this.exportApk();
+            if (exported) {
+                vscode.window.showInformationMessage(
+                    this.isZh
+                        ? `已导出新版连接器 ${APK_FILENAME} 至: ${exported}`
+                        : `Exported ${APK_FILENAME} to: ${exported}`
+                );
+            }
+            return;
         }
+
+        const targetSerial = await this.findOnlineAdbSerialForDevice(deviceId);
+        if (targetSerial) {
+            await this.installApkViaAdb(targetSerial);
+            vscode.window.showInformationMessage(
+                this.isZh
+                    ? `已通过 USB/ADB 将连接器更新至新版 ${APK_FILENAME}`
+                    : `Updated mobile connector via ADB to ${APK_FILENAME}`
+            );
+            return;
+        }
+
         const exported = await this.exportApk();
         if (exported) {
             vscode.window.showInformationMessage(
@@ -3309,7 +3469,7 @@ export class NetherLinkManager implements vscode.Disposable {
                 if (dev.online && dev.agentOutdated && !this.notifiedOutdatedDeviceIds.has(dev.id)) {
                     this.notifiedOutdatedDeviceIds.add(dev.id);
                     const verTag = dev.agent_version ? `v${dev.agent_version.replace(/^v/i, '')}` : '旧版';
-                    const actionLabel = this.isZh ? '立即更新 / 导出 APK' : 'Update / Export APK';
+                    const actionLabel = this.isZh ? '更新连接器' : 'Update Connector';
                     void vscode.window
                         .showWarningMessage(
                             this.isZh

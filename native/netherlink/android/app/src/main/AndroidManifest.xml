@@ -15,6 +15,8 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- 接收电脑端 VS Code 推送的新版连接器 APK 并拉起系统安装确认界面 -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- 扫描 PC 配对窗口中的二维码（只在扫码页申请） -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
@@ -92,6 +94,13 @@
             android:exported="false"
             android:screenOrientation="portrait"
             android:theme="@style/NlTheme" />
+        <activity
+            android:name="dev.netherlink.app.ApkInstallActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
         <!--
             游戏 Activity：类名与 dev 版一致，实际由 GameComponentFactory 实例化为
@@ -120,7 +129,7 @@
             android:exported="false"
             android:process=":agent" />
 
-        <!-- 开机与更新自启接收器（安卓模拟器默认自动启用，真机可在设置中开启）。 -->
+        <!-- 开机自启接收器（安卓模拟器默认自动启用，真机可在设置中开启）。 -->
         <receiver
             android:name="dev.netherlink.agent.BootReceiver"
             android:enabled="false"
@@ -128,6 +137,16 @@
             android:process=":agent">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- 连接器覆盖更新完成自恢复接收器（常驻启用，更新后自动清理临时安装包并重连已配对电脑）。 -->
+        <receiver
+            android:name="dev.netherlink.agent.PackageReplacedReceiver"
+            android:enabled="true"
+            android:exported="true"
+            android:process=":agent">
+            <intent-filter>
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
@@ -144,6 +163,13 @@
                 <action android:name="dev.netherlink.agent.ADB_PAIR" />
             </intent-filter>
         </receiver>
+
+        <!-- 连接器自更新只读 FileProvider（仅暴露 <filesDir>/nl/inbox/*.apk 供系统安装器读取） -->
+        <provider
+            android:name="dev.netherlink.app.UpdateApkProvider"
+            android:authorities="${applicationId}.update_provider"
+            android:exported="false"
+            android:grantUriPermissions="true" />
 
         <!-- dev 版 CocosWebView 需要的 ${applicationId}.provider，见 HostFileProvider -->
         <provider

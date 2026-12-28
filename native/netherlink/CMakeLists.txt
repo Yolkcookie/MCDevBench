@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 
 project(
     NetherLink
-    VERSION 1.4.0
+    VERSION 1.5.0
     DESCRIPTION "PC-driven bridge for automated testing of Minecraft mods on Android"
     LANGUAGES CXX
 )

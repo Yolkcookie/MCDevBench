@@ -2374,7 +2374,7 @@ export default function GameViewportApp() {
             className="gv-banner-action"
             onClick={() => vscode.postMessage({ type: 'netherlinkInstallApk', deviceId: activeNlkDeviceId })}
           >
-            {isZh ? '安装/导出新版 APK' : 'Update APK'}
+            {isZh ? '更新连接器' : 'Update Connector'}
           </button>
           <button type="button" onClick={() => setDismissedApkBanner(true)}>
             <span className="codicon codicon-close" />

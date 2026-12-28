@@ -796,13 +796,13 @@ export const NETHERLINK_PAIR_URI_PREFIX = 'mcdevbench://pair?v=1';
 export const NETHERLINK_DEFAULT_PORT = 47120;
 
 /** 插件随附定制版连接器 APK 文件名 */
-export const BUNDLED_NETHERLINK_APK_NAME = 'MCDevBench-1.4.0.apk';
+export const BUNDLED_NETHERLINK_APK_NAME = 'MCDevBench-1.5.0.apk';
 
-/** 插件随附定制版 MCDevBench 连接器 APK 的 Android versionCode（1.4.0 同步桌面端版本号递增支持静默热升级 -> 32） */
-export const BUNDLED_NETHERLINK_VERSION_CODE = 32;
+/** 插件随附定制版 MCDevBench 连接器 APK 的 Android versionCode（1.5.0 支持桌面端一键推送与手机端双通道拉取连接器更新 -> 35） */
+export const BUNDLED_NETHERLINK_VERSION_CODE = 35;
 
 /** 当前桌面端配套的最新手机端连接器语义化版本号（低于此版本时提示更新至新版 MCDevBench 连接器） */
-export const BUNDLED_NETHERLINK_MIN_AGENT_VERSION = '1.4.0';
+export const BUNDLED_NETHERLINK_MIN_AGENT_VERSION = '1.5.0';
 
 /**
  * 判断设备上报的 agent_version 是否为旧版连接器（例如 v0.2.4 NetherLink MCDK）。
@@ -828,6 +828,72 @@ export function isConnectorAgentOutdated(
 export function isApkSignatureConflictError(adbOutput: string): boolean {
     return /INSTALL_FAILED_UPDATE_INCOMPATIBLE|INSTALL_PARSE_FAILED_INCONSISTENT_CERTIFICATES|INSTALL_FAILED_VERSION_DOWNGRADE|signatures do not match/i.test(
         adbOutput
+    );
+}
+
+/**
+ * 判断设备是否为 PE（Android 真机或安卓模拟器）设备（排除远程 Windows PC 与本机 APK 动态转译器）。
+ */
+export function isPeAndroidDevice(
+    dev: Pick<NlkDeviceSummary, 'id' | 'platform' | 'isRemotePc' | 'isApkTranslator'> | undefined | null
+): boolean {
+    if (!dev) {
+        return false;
+    }
+    return !isRemoteWindowsPcDevice(dev) && !isApkTranslatorDevice(dev);
+}
+
+/**
+ * 解析点击「更新连接器」时当前处于在线连接状态的 PE 设备：
+ * - 指定了 explicitDeviceId 时，仅在该指定设备为在线 PE 设备时返回它（若已离线或非 PE 设备则返回 undefined）；
+ * - 未指定 explicitDeviceId 时，优先返回当前选中且在线的旧版/任意 PE 设备，否则返回首台在线旧版 PE 设备或首台在线 PE 设备。
+ */
+export function resolveConnectedPeConnectorTarget(
+    devices: readonly NlkDeviceSummary[],
+    explicitDeviceId?: string,
+    selectedDeviceId?: string
+): NlkDeviceSummary | undefined {
+    const trimmedExplicit = (explicitDeviceId || '').trim();
+    if (trimmedExplicit) {
+        const matched = devices.find(d => d.id === trimmedExplicit || d.name === trimmedExplicit);
+        return matched && matched.online && isPeAndroidDevice(matched) ? matched : undefined;
+    }
+    const onlinePeDevices = devices.filter(d => d.online && isPeAndroidDevice(d));
+    if (onlinePeDevices.length === 0) {
+        return undefined;
+    }
+    const trimmedSelected = (selectedDeviceId || '').trim();
+    if (trimmedSelected) {
+        const selectedOutdated = onlinePeDevices.find(
+            d => (d.id === trimmedSelected || d.name === trimmedSelected) && d.agentOutdated
+        );
+        if (selectedOutdated) {
+            return selectedOutdated;
+        }
+        const selectedAny = onlinePeDevices.find(
+            d => d.id === trimmedSelected || d.name === trimmedSelected
+        );
+        if (selectedAny) {
+            return selectedAny;
+        }
+    }
+    return onlinePeDevices.find(d => d.agentOutdated) ?? onlinePeDevices[0];
+}
+
+/**
+ * 判断 `device.push_apk` 返回的错误是否源于手机端连接的旧版连接器尚未内置 `apk.push` / `agent.install_apk` 无线更新协议。
+ */
+export function isUnsupportedWirelessApkPushError(
+    errorCode?: string | null,
+    errorMessage?: string | null
+): boolean {
+    const code = (errorCode || '').trim().toLowerCase();
+    const msg = (errorMessage || '').trim();
+    if (code === 'not_implemented') {
+        return true;
+    }
+    return /channel kind is not supported|未知方法\s*agent\.install_apk|unknown method\s*['"]?agent\.install_apk/i.test(
+        msg
     );
 }
 

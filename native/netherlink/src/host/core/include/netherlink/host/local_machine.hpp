@@ -1,5 +1,6 @@
 #pragma once
 
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -14,6 +15,9 @@ namespace nl::host {
 [[nodiscard]] std::string computerName();
 
 [[nodiscard]] int currentProcessId();
+
+// 当前进程可执行文件的绝对路径（用于定位随扩展分发的 bin/android/ 连接器 APK 等配套资产）。
+[[nodiscard]] std::filesystem::path currentExecutablePath();
 
 // 6 位数字配对码。
 [[nodiscard]] std::string randomPairingCode();

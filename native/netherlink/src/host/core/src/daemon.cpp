@@ -6,13 +6,16 @@
 #include "netherlink/host/local_machine.hpp"
 #include "netherlink/host/log_filter.hpp"
 #include "netherlink/common/bytes.hpp"
+#include "netherlink/common/file_tree.hpp"
 #include "netherlink/link/transport_registry.hpp"
 
 #include <asio.hpp>
 #include <zstd.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <cstdlib>
 #include <ctime>
 #include <deque>
 #include <fstream>
@@ -103,6 +106,79 @@ std::chrono::milliseconds timeoutParam(const json& params, const std::int64_t fa
 
 bool livePhase(const std::string& phase) {
     return phase == "launching" || phase == "loading" || phase == "in_world" || phase == "reattaching";
+}
+
+std::string normalizeSemverText(std::string_view raw) {
+    while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.front()))) {
+        raw.remove_prefix(1);
+    }
+    while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.back()))) {
+        raw.remove_suffix(1);
+    }
+    if (!raw.empty() && (raw.front() == 'v' || raw.front() == 'V')) {
+        raw.remove_prefix(1);
+    }
+    const auto plus = raw.find('+');
+    if (plus != std::string_view::npos) {
+        raw = raw.substr(0, plus);
+    }
+    return std::string(raw);
+}
+
+std::array<int, 3> parseSemverCore(const std::string& ver) {
+    std::array<int, 3> parts{0, 0, 0};
+    const auto         dash = ver.find('-');
+    const std::string  core = dash == std::string::npos ? ver : ver.substr(0, dash);
+    std::size_t        pos  = 0;
+    for (std::size_t idx = 0; idx < 3 && pos <= core.size(); ++idx) {
+        const auto dot = core.find('.', pos);
+        const auto seg = core.substr(pos, dot == std::string::npos ? std::string::npos : dot - pos);
+        try {
+            parts[idx] = seg.empty() ? 0 : std::stoi(seg);
+        } catch (...) {
+            parts[idx] = 0;
+        }
+        if (dot == std::string::npos) {
+            break;
+        }
+        pos = dot + 1;
+    }
+    return parts;
+}
+
+int compareSemverStrings(std::string_view left, std::string_view right) {
+    const auto cleanA = normalizeSemverText(left);
+    const auto cleanB = normalizeSemverText(right);
+    const auto va     = parseSemverCore(cleanA);
+    const auto vb     = parseSemverCore(cleanB);
+    for (std::size_t i = 0; i < 3; ++i) {
+        if (va[i] != vb[i]) {
+            return va[i] < vb[i] ? -1 : 1;
+        }
+    }
+    const auto dashA = cleanA.find('-');
+    const auto dashB = cleanB.find('-');
+    const auto preA  = dashA == std::string::npos ? std::string{} : cleanA.substr(dashA + 1);
+    const auto preB  = dashB == std::string::npos ? std::string{} : cleanB.substr(dashB + 1);
+    if (preA.empty() && preB.empty()) {
+        return 0;
+    }
+    if (preA.empty()) {
+        return 1;
+    }
+    if (preB.empty()) {
+        return -1;
+    }
+    return preA == preB ? 0 : (preA < preB ? -1 : 1);
+}
+
+std::string extractVersionFromApkFileName(const std::string& fileName, const std::string& fallback) {
+    static const std::regex kPattern(R"((\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\.apk$)", std::regex::icase);
+    std::smatch             match;
+    if (std::regex_search(fileName, match, kPattern) && match.size() >= 2) {
+        return match[1].str();
+    }
+    return fallback;
 }
 
 // device.upload：把本机文件经数据通道一次发给设备（Mod 同步，design.md §10）。
@@ -702,6 +778,16 @@ public:
                 updateState(id, params);
             }
         });
+        hub_->setOnDeviceRequest(
+            [this](const std::string& id, const std::string& method, const json& params, link::RpcReply reply) {
+                lastCall_ = Clock::now();
+                if (method == "pc.connector_update") {
+                    handleDeviceConnectorUpdate(id, params.is_object() ? params : json::object(), std::move(reply));
+                    return;
+                }
+                reply(makeError(ErrorCode::not_implemented, "Unsupported PC RPC method: " + method));
+            }
+        );
         hub_->setOnPaired([this](const json& device, const std::string& token) { onPaired(device, token); });
         hub_->setOnPairingClosed([this](const std::string& reason) {
             log("pairing closed: " + reason);
@@ -976,6 +1062,8 @@ private:
             fetch(device, params, std::move(respond));
         } else if (method == "device.upload") {
             upload(device, params, std::move(respond));
+        } else if (method == "device.push_apk") {
+            pushApk(device, params, std::move(respond));
         } else if (method == "device.wait") {
             wait(device, params, std::move(respond));
         } else if (method == "logs.wait") {
@@ -1172,6 +1260,242 @@ private:
         const json meta{{"kind", "sync.upload"}, {"files", files.size()}, {"bytes", total}};
         std::make_shared<Uploader>(io_, std::move(mux).value(), std::move(files), codec, std::move(respond))
             ->start(meta, timeoutParam(params, 300'000));
+    }
+
+    // params {device, apk_path, file_name?, timeout_ms?}：将本地连接器 APK 经数据通道推送到手机端并请求拉起系统安装器
+    void pushApk(const std::string& device, const json& params, ControlRespond respond) {
+        const auto rawPath = params.value("apk_path", "");
+        if (rawPath.empty()) {
+            respond(controlFail(makeError(ErrorCode::invalid_argument, "device.push_apk requires apk_path")));
+            return;
+        }
+        const auto apkPath = pathFromUtf8(rawPath);
+        std::error_code fsErr;
+        if (!fs::is_regular_file(apkPath, fsErr) || fsErr) {
+            respond(controlFail(makeError(ErrorCode::invalid_argument, "APK file not found: " + rawPath)));
+            return;
+        }
+        std::string fileName = params.value("file_name", "");
+        if (fileName.empty()) {
+            fileName = pathText(apkPath.filename());
+        }
+        if (!isSafeName(fileName) || fileName.size() < 5) {
+            respond(controlFail(makeError(ErrorCode::invalid_argument, "Invalid APK file name: " + fileName)));
+            return;
+        }
+        auto hashed = hashFile(apkPath, fileName);
+        if (!hashed) {
+            respond(controlFail(std::move(hashed).error()));
+            return;
+        }
+        if (hashed.value().size == 0) {
+            respond(controlFail(makeError(ErrorCode::invalid_argument, "APK file is empty: " + rawPath)));
+            return;
+        }
+        auto target = resolveOnline(device);
+        if (!target) {
+            respond(unavailable(target.error()));
+            return;
+        }
+        const auto deviceId = target.value()->id;
+        auto mux = hub_->mux(deviceId);
+        if (!mux) {
+            respond(unavailable(mux.error()));
+            return;
+        }
+        Uploader::File file;
+        file.local  = apkPath;
+        file.size   = hashed.value().size;
+        file.header = {
+            {"type", "apk"},
+            {"name", fileName},
+            {"path", fileName},
+            {"size", file.size},
+            {"hash", hashed.value().hash},
+        };
+        const json meta{{"kind", "apk.push"}, {"files", 1}, {"bytes", file.size}};
+        std::make_shared<Uploader>(
+            io_,
+            std::move(mux).value(),
+            std::vector<Uploader::File>{std::move(file)},
+            "none",
+            [this, deviceId, fileName, respond = std::move(respond)](ControlResponse uploadResp) mutable {
+                if (!uploadResp.ok) {
+                    respond(std::move(uploadResp));
+                    return;
+                }
+                const auto transferData = uploadResp.result;
+                hub_->request(
+                    deviceId,
+                    "agent.install_apk",
+                    {{"name", fileName}},
+                    std::chrono::seconds(15),
+                    [fileName, transferData, respond = std::move(respond)](Result<json> installRes) mutable {
+                        if (!installRes) {
+                            respond(controlFail(std::move(installRes).error()));
+                            return;
+                        }
+                        respond(controlOk({
+                            {"pushed", true},
+                            {"name", fileName},
+                            {"bytes", transferData.value("bytes", 0)},
+                            {"ms", transferData.value("ms", 0)},
+                            {"install", std::move(installRes).value()},
+                        }));
+                    }
+                );
+            }
+        )->start(meta, timeoutParam(params, 180'000));
+    }
+
+    // 定位配对电脑内置的连接器 APK（优先 DaemonOptions::bundledApkPath，其次 NLK_BUNDLED_APK，最后相对于 nlk.exe 定位 bin/android/MCDevBench-*.apk）
+    std::optional<fs::path> resolveBundledConnectorApk() const {
+        std::error_code ec;
+        if (!options_.bundledApkPath.empty() && fs::is_regular_file(options_.bundledApkPath, ec) && !ec) {
+            return options_.bundledApkPath;
+        }
+        if (const char* envApk = std::getenv("NLK_BUNDLED_APK"); envApk != nullptr && envApk[0] != '\0') {
+            const fs::path envPath = pathFromUtf8(envApk);
+            if (fs::is_regular_file(envPath, ec) && !ec) {
+                return envPath;
+            }
+        }
+        const fs::path exePath = currentExecutablePath();
+        if (exePath.empty()) {
+            return std::nullopt;
+        }
+        const fs::path exeDir = exePath.parent_path();
+        const fs::path candidateDirs[] = {
+            exeDir / ".." / ".." / ".." / "android",
+            exeDir / ".." / ".." / "android",
+            exeDir / "android",
+        };
+        for (const auto& rawDir : candidateDirs) {
+            ec.clear();
+            const fs::path dir = fs::weakly_canonical(rawDir, ec);
+            if (ec || !fs::is_directory(dir, ec)) {
+                continue;
+            }
+            if (!options_.version.empty()) {
+                const fs::path exact = dir / pathFromUtf8("MCDevBench-" + options_.version + ".apk");
+                if (fs::is_regular_file(exact, ec) && !ec) {
+                    return exact;
+                }
+            }
+            std::optional<fs::path> bestPath;
+            std::string             bestVer;
+            for (const auto& entry : fs::directory_iterator(dir, ec)) {
+                if (!entry.is_regular_file(ec)) {
+                    continue;
+                }
+                const std::string name = pathText(entry.path().filename());
+                if (name.size() < 5) {
+                    continue;
+                }
+                const std::string ver = extractVersionFromApkFileName(name, "");
+                if (ver.empty()) {
+                    continue;
+                }
+                if (!bestPath || compareSemverStrings(bestVer, ver) < 0) {
+                    bestPath = entry.path();
+                    bestVer  = ver;
+                }
+            }
+            if (bestPath) {
+                return bestPath;
+            }
+        }
+        return std::nullopt;
+    }
+
+    // 响应手机端发起的 pc.connector_update {action:"check"|"pull", current_version, current_apk_hash?, force?}
+    void handleDeviceConnectorUpdate(const std::string& deviceId, const json& params, link::RpcReply reply) {
+        const auto pcName  = computerName();
+        const auto bundled = resolveBundledConnectorApk();
+        if (!bundled) {
+            reply(json{
+                {"available", false},
+                {"update_available", false},
+                {"pc_name", pcName},
+                {"pc_version", options_.version},
+            });
+            return;
+        }
+        const std::string fileName = pathText(bundled->filename());
+        if (!isSafeName(fileName)) {
+            reply(makeError(ErrorCode::internal_error, "Invalid bundled APK file name on PC"));
+            return;
+        }
+        auto hashed = hashFile(*bundled, fileName);
+        if (!hashed || hashed.value().size == 0) {
+            reply(json{
+                {"available", false},
+                {"update_available", false},
+                {"pc_name", pcName},
+                {"pc_version", options_.version},
+            });
+            return;
+        }
+        const std::string apkVersion     = extractVersionFromApkFileName(fileName, options_.version);
+        const std::string currentVersion = params.value("current_version", "");
+        const std::string currentHash    = params.value("current_apk_hash", "");
+        const std::string action         = params.value("action", "check");
+        const bool        force          = params.value("force", false);
+
+        const int  verCmp          = currentVersion.empty() ? -1 : compareSemverStrings(currentVersion, apkVersion);
+        const bool newerSemver     = verCmp < 0;
+        const bool newerSameSemver = verCmp == 0 && !currentHash.empty() && currentHash != hashed.value().hash;
+        const bool updateAvailable = newerSemver || newerSameSemver;
+
+        json summary{
+            {"available", true},
+            {"update_available", updateAvailable},
+            {"older_on_pc", verCmp > 0},
+            {"pc_name", pcName},
+            {"version", apkVersion},
+            {"file_name", fileName},
+            {"bytes", hashed.value().size},
+            {"hash", hashed.value().hash},
+        };
+
+        if (action != "pull" || (!updateAvailable && !force)) {
+            summary["pulled"] = false;
+            reply(std::move(summary));
+            return;
+        }
+
+        auto mux = hub_->mux(deviceId);
+        if (!mux) {
+            reply(std::move(mux).error());
+            return;
+        }
+        Uploader::File file;
+        file.local  = *bundled;
+        file.size   = hashed.value().size;
+        file.header = {
+            {"type", "apk"},
+            {"name", fileName},
+            {"path", fileName},
+            {"size", file.size},
+            {"hash", hashed.value().hash},
+        };
+        const json meta{{"kind", "apk.push"}, {"files", 1}, {"bytes", file.size}};
+        log("pushing bundled connector apk (" + fileName + ") to device " + deviceId);
+        std::make_shared<Uploader>(
+            io_,
+            std::move(mux).value(),
+            std::vector<Uploader::File>{std::move(file)},
+            "none",
+            [summary = std::move(summary), reply = std::move(reply)](ControlResponse uploadResp) mutable {
+                if (!uploadResp.ok) {
+                    reply(std::move(uploadResp.failure.error));
+                    return;
+                }
+                summary["pulled"] = true;
+                summary["ms"]     = uploadResp.result.value("ms", 0);
+                reply(std::move(summary));
+            }
+        )->start(meta, std::chrono::seconds(180));
     }
 
     void openStream(asio::ip::tcp::socket socket, const std::string&, const json& params) {

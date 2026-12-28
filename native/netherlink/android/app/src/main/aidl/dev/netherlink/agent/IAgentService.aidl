@@ -27,6 +27,9 @@ interface IAgentService {
     // 用户调试路线（design.md §16）：开关悬浮控制台；开启时 agent 经 Safaia 连接手机上运行的游戏
     String setConsole(boolean enabled);
 
+    // 从已连接的配对电脑检查或直接拉取新版连接器 APK（checkOnly=true 仅检查版本，checkOnly=false 检查并拉取到 nl/inbox/）
+    String pullConnectorUpdateFromPc(boolean checkOnly, boolean force);
+
     // :game 进程启动或 agent 重启后调用：登记游戏会话，返回运行时接入点 {"port":..,"token":..}
     String attachGame(String sessionId, int pid, IGameClient client);
     oneway void reportGameEvent(String sessionId, String stage, String detailJson);

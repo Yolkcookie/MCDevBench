@@ -28,6 +28,7 @@ struct DaemonOptions {
     link::Endpoint            listen;          // 设备拨入的端点，默认 nl+tcp://0.0.0.0:47120
     std::uint16_t             controlPort = 0; // 0 由系统分配
     std::string               version;
+    std::filesystem::path     bundledApkPath;  // 可选：显式指定随附连接器 APK 路径（留空时从 bin/android/ 自动发现）
     std::chrono::milliseconds idleExit{30 * 60 * 1000};
 
     // 配对窗口（给人看的部分）由调用方提供，例如 Windows 上的桌面窗口；没有桌面时留空。

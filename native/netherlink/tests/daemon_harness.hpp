@@ -61,15 +61,16 @@ inline nl::link::Endpoint loopbackAnyPort() {
 }
 
 struct DaemonFixture {
-    explicit DaemonFixture(std::string version = "test") {
+    explicit DaemonFixture(std::string version = "test", fs::path bundledApk = {}) {
         home = fs::temp_directory_path() / ("nlk-daemon-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         fs::create_directories(home);
         std::ofstream(home / "trusted.json") << json::array({{{"token", "phone-token"}, {"device_id", "phone0000000000001"}, {"name", "Test Phone"}}}).dump();
         nl::host::DaemonOptions options;
-        options.home    = home;
-        options.listen  = loopbackAnyPort();
-        options.version = std::move(version);
-        daemon          = nl::host::Daemon::create(options);
+        options.home           = home;
+        options.listen         = loopbackAnyPort();
+        options.version        = std::move(version);
+        options.bundledApkPath = std::move(bundledApk);
+        daemon                 = nl::host::Daemon::create(options);
         const auto result = daemon->start();
         started         = result.ok();
         if (!started) {

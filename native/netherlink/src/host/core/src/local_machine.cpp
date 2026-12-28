@@ -17,6 +17,9 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #endif
 
 namespace nl::host {
@@ -124,6 +127,38 @@ int currentProcessId() {
     return static_cast<int>(GetCurrentProcessId());
 #else
     return static_cast<int>(getpid());
+#endif
+}
+
+std::filesystem::path currentExecutablePath() {
+#ifdef _WIN32
+    std::wstring buf(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD len = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (len == 0) {
+            return {};
+        }
+        if (len < buf.size() - 1) {
+            buf.resize(len);
+            return std::filesystem::path(buf);
+        }
+        buf.resize(buf.size() * 2);
+    }
+#elif defined(__APPLE__)
+    uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    if (size == 0) {
+        return {};
+    }
+    std::string buf(size, '\0');
+    if (_NSGetExecutablePath(buf.data(), &size) != 0) {
+        return {};
+    }
+    return std::filesystem::path(buf.c_str());
+#else
+    std::error_code ec;
+    auto target = std::filesystem::read_symlink("/proc/self/exe", ec);
+    return ec ? std::filesystem::path{} : target;
 #endif
 }
 

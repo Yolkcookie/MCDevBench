@@ -39,6 +39,12 @@ public final class NativeAgent {
     /** 把请求原样转发给游戏内运行时，返回 {"ok":true,"result":...} 或 {"ok":false,"error":{...}}。 */
     public static native String request(String method, String paramsJson, int timeoutMs);
 
+    /** 向已连接的配对 PC 发起对称 RPC 请求，返回 {"ok":true,"result":...} 或 {"ok":false,"error":{...}}。 */
+    public static native String requestPc(String method, String paramsJson, int timeoutMs);
+
+    /** 计算本机文件（如自身已安装的 base.apk）的 ContentHasher 十六进制指纹，与 PC 端 nl::hashFile 算法一致。 */
+    public static native String hashLocalFile(String filePath);
+
     /**
      * 连接（或改连）PC：设备主动拨号 endpoint（nl+tcp://host:port），以 token 完成握手，断线后自动重连。
      * 返回 {"ok":true,"link":{...}} 或 {"ok":false,"error":{...}}。

@@ -178,7 +178,7 @@ export function getCurrentExtensionVersion(): string {
     } catch {
         // fallback below
     }
-    return '1.4.0';
+    return '1.5.0';
 }
 
 /**

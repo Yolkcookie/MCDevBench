@@ -60,37 +60,44 @@ final class SyncOverlay {
             return;
         }
         main.removeCallbacks(hide);
+        boolean isApkPush = "apk".equals(event.optString("kind"));
         String phase = event.optString("phase");
         long files = event.optLong("files");
         long bytes = event.optLong("bytes");
         switch (phase) {
             case "start":
                 show();
-                title.setText("正在同步 Mod");
-                detail.setText(String.format(Locale.ROOT, "0 / %d 个文件 · %s", files, size(bytes)));
+                title.setText(isApkPush ? "正在接收连接器更新" : "正在同步 Mod");
+                detail.setText(isApkPush
+                        ? String.format(Locale.ROOT, "0 B / %s", size(bytes))
+                        : String.format(Locale.ROOT, "0 / %d 个文件 · %s", files, size(bytes)));
                 bar.setIndeterminate(bytes == 0);
                 bar.setProgress(0);
                 break;
             case "progress":
                 show();
                 long done = event.optLong("bytes_done");
-                title.setText("正在同步 Mod");
-                detail.setText(String.format(Locale.ROOT, "%d / %d 个文件 · %s / %s",
-                        event.optLong("completed"), files, size(done), size(bytes)));
+                title.setText(isApkPush ? "正在接收连接器更新" : "正在同步 Mod");
+                detail.setText(isApkPush
+                        ? String.format(Locale.ROOT, "%s / %s", size(done), size(bytes))
+                        : String.format(Locale.ROOT, "%d / %d 个文件 · %s / %s",
+                                event.optLong("completed"), files, size(done), size(bytes)));
                 bar.setIndeterminate(false);
                 bar.setProgress(bytes > 0 ? (int) (done * 1000 / bytes) : 0);
                 break;
             case "done":
                 show();
-                title.setText("Mod 同步完成");
-                detail.setText(String.format(Locale.ROOT, "%d 个文件 · %s", event.optLong("completed"), size(event.optLong("bytes"))));
+                title.setText(isApkPush ? "连接器更新包已就绪" : "Mod 同步完成");
+                detail.setText(isApkPush
+                        ? String.format(Locale.ROOT, "请在手机确认覆盖安装 (%s)", size(event.optLong("bytes")))
+                        : String.format(Locale.ROOT, "%d 个文件 · %s", event.optLong("completed"), size(event.optLong("bytes"))));
                 bar.setIndeterminate(false);
                 bar.setProgress(1000);
-                main.postDelayed(hide, DONE_LINGER_MS);
+                main.postDelayed(hide, isApkPush ? 3500 : DONE_LINGER_MS);
                 break;
             case "failed":
                 show();
-                title.setText("Mod 同步失败");
+                title.setText(isApkPush ? "连接器更新包接收失败" : "Mod 同步失败");
                 detail.setText(event.optString("message"));
                 main.postDelayed(hide, FAILED_LINGER_MS);
                 break;

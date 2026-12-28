@@ -75,6 +75,11 @@ public:
     // 向 PC 发一条通知（例如游戏阶段变化 agent.state）。不在线时丢弃并返回 device_offline：
     // PC 在设备上线时会主动读取一次完整状态，不需要补发。
     virtual Result<void> notify(std::string method, nlohmann::json params) = 0;
+
+    // 向已连接的 PC 发起对称 JSON-RPC 请求（如查询或主动拉取配对电脑上的连接器更新包）。不在线时立即以 device_offline 回调。
+    virtual void callPc(
+        std::string method, nlohmann::json params, std::chrono::milliseconds timeout, link::RpcReply reply
+    ) = 0;
 };
 
 } // namespace nl::agent

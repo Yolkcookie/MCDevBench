@@ -2,12 +2,19 @@ package dev.netherlink.agent;
 
 import android.app.ActivityManager;
 import android.app.ApplicationExitInfo;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageInfo;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.os.PowerManager;
 import android.os.Process;
@@ -30,6 +37,10 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 
+import dev.netherlink.BuildConfig;
+import dev.netherlink.R;
+import dev.netherlink.app.ApkInstallActivity;
+import dev.netherlink.app.UpdateApkProvider;
 import dev.netherlink.app.scan.PairingUri;
 import dev.netherlink.app.scan.PcFinder;
 import dev.netherlink.runtime.DevRuntime;
@@ -143,6 +154,7 @@ final class AgentController {
             NativeAgent.setDataDirs(app);
             runtimePort = NativeAgent.start();
         }
+        cleanupStaleInboxApks();
         restoreSession();
         if (AgentPrefs.consoleEnabled(app)) {
             setConsole(true);
@@ -742,6 +754,9 @@ final class AgentController {
                     case "game.stream.control":
                         result = controlStream(params);
                         break;
+                    case "agent.install_apk":
+                        result = installPushedApk(params);
+                        break;
                     default:
                         result = failure("invalid_argument", "未知方法 " + method);
                         break;
@@ -857,6 +872,164 @@ final class AgentController {
             return new JSONObject(client.controlStream(params.toString()));
         } catch (RemoteException | JSONException e) {
             return failure("game_not_running", "画面流控制失败：" + e.getMessage());
+        }
+    }
+
+    private static final String APK_UPDATE_CHANNEL_ID = "apk_update";
+
+    /**
+     * 清理 <filesDir>/nl/inbox/ 下残留的 .nlpart 半成品、非本包 APK、已安装过的同版/旧版 APK 或超过 30 分钟的临时包。
+     */
+    private void cleanupStaleInboxApks() {
+        File inbox = UpdateApkProvider.inboxDir(app);
+        File[] files = inbox.listFiles();
+        if (files == null) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        for (File file : files) {
+            String name = file.getName();
+            if (name.endsWith(".nlpart") || now - file.lastModified() > 30 * 60_000L) {
+                //noinspection ResultOfMethodCallIgnored
+                file.delete();
+                continue;
+            }
+            PackageInfo info = app.getPackageManager().getPackageArchiveInfo(file.getAbsolutePath(), 0);
+            if (info == null
+                    || !app.getPackageName().equals(info.packageName)
+                    || info.getLongVersionCode() <= BuildConfig.VERSION_CODE) {
+                //noinspection ResultOfMethodCallIgnored
+                file.delete();
+            }
+        }
+    }
+
+    /**
+     * agent.install_apk {name}：校验电脑端刚推送到 nl/inbox/<name> 的连接器 APK，
+     * 发送高优先级更新通知并立即尝试在前台/悬浮窗豁免下直接弹出系统安装界面。
+     */
+    private JSONObject installPushedApk(JSONObject params) {
+        String name = params.optString("name", "").trim();
+        if (!UpdateApkProvider.isSafeApkName(name)) {
+            return failure("invalid_argument", "无效的 APK 文件名");
+        }
+        File apkFile = new File(UpdateApkProvider.inboxDir(app), name);
+        if (!ApkInstallActivity.isValidSelfUpdateApk(app, apkFile)) {
+            return failure("invalid_argument", "推送的连接器 APK 不存在或包名不匹配");
+        }
+
+        PackageInfo info = app.getPackageManager().getPackageArchiveInfo(apkFile.getAbsolutePath(), 0);
+        String verLabel = (info != null && info.versionName != null && !info.versionName.isEmpty())
+                ? "v" + info.versionName
+                : name;
+
+        Intent installPageIntent = ApkInstallActivity.createIntent(app, name);
+        boolean notified = postApkUpdateNotification(installPageIntent, verLabel);
+
+        boolean directStarted = false;
+        try {
+            new Handler(Looper.getMainLooper()).post(() -> {
+                try {
+                    app.startActivity(installPageIntent);
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "Direct startActivity for ApkInstallActivity blocked by OS, relying on notification", e);
+                }
+            });
+            directStarted = true;
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Cannot post ApkInstallActivity launch", e);
+        }
+
+        try {
+            return new JSONObject()
+                    .put("ok", true)
+                    .put("name", name)
+                    .put("prompted", directStarted)
+                    .put("notified", notified)
+                    .put("can_install_packages", app.getPackageManager().canRequestPackageInstalls());
+        } catch (JSONException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private boolean postApkUpdateNotification(Intent installPageIntent, String verLabel) {
+        NotificationManager nm = app.getSystemService(NotificationManager.class);
+        if (nm == null) {
+            return false;
+        }
+        if (nm.getNotificationChannel(APK_UPDATE_CHANNEL_ID) == null) {
+            NotificationChannel ch = new NotificationChannel(
+                    APK_UPDATE_CHANNEL_ID,
+                    "MCDevBench 连接器更新",
+                    NotificationManager.IMPORTANCE_HIGH
+            );
+            ch.setDescription("接收电脑端 VS Code 推送的新版连接器并拉起系统安装确认");
+            nm.createNotificationChannel(ch);
+        }
+        PendingIntent pi = PendingIntent.getActivity(
+                app,
+                ApkInstallActivity.UPDATE_NOTIFICATION_ID,
+                installPageIntent,
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
+        );
+        Notification notification = new Notification.Builder(app, APK_UPDATE_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_stat_netherlink)
+                .setContentTitle("新版连接器已推送 (" + verLabel + ")")
+                .setContentText("点击立即覆盖安装 MCDevBench 连接器更新")
+                .setContentIntent(pi)
+                .setAutoCancel(true)
+                .setCategory(Notification.CATEGORY_STATUS)
+                .build();
+        nm.notify(ApkInstallActivity.UPDATE_NOTIFICATION_ID, notification);
+        return true;
+    }
+
+    /**
+     * 向已连接的配对电脑查询或拉取连接器更新包（checkOnly=true 仅检查版本差异，checkOnly=false 在有更新或 force=true 时把 APK 拉取至 nl/inbox/）。
+     */
+    JSONObject pullConnectorUpdateFromPc(boolean checkOnly, boolean force) {
+        if (runtimePort <= 0) {
+            return failure("internal_error", "后台连接服务尚未启动");
+        }
+        String selfSourceDir = app.getApplicationInfo() != null ? app.getApplicationInfo().sourceDir : "";
+        String selfHash = (selfSourceDir != null && !selfSourceDir.isEmpty())
+                ? NativeAgent.hashLocalFile(selfSourceDir)
+                : "";
+        try {
+            JSONObject params = new JSONObject()
+                    .put("action", checkOnly ? "check" : "pull")
+                    .put("current_version", BuildConfig.VERSION_NAME)
+                    .put("current_apk_hash", selfHash != null ? selfHash : "")
+                    .put("force", force);
+            String raw = NativeAgent.requestPc("pc.connector_update", params.toString(), checkOnly ? 8_000 : 120_000);
+            JSONObject envelope = new JSONObject(raw);
+            if (!envelope.optBoolean("ok")) {
+                return envelope;
+            }
+            JSONObject result = envelope.optJSONObject("result");
+            if (result == null) {
+                return failure("protocol_error", "配对设备返回了空的更新信息");
+            }
+            if (result.optBoolean("pulled")) {
+                String fileName = result.optString("file_name", "").trim();
+                File apkFile = new File(UpdateApkProvider.inboxDir(app), fileName);
+                if (!UpdateApkProvider.isSafeApkName(fileName) || !ApkInstallActivity.isValidSelfUpdateApk(app, apkFile)) {
+                    //noinspection ResultOfMethodCallIgnored
+                    apkFile.delete();
+                    return failure("protocol_error", "从配对设备拉取的 APK 校验失败");
+                }
+                PackageInfo archiveInfo = app.getPackageManager().getPackageArchiveInfo(apkFile.getAbsolutePath(), 0);
+                if (archiveInfo != null && archiveInfo.getLongVersionCode() < BuildConfig.VERSION_CODE) {
+                    //noinspection ResultOfMethodCallIgnored
+                    apkFile.delete();
+                    result.put("pulled", false)
+                            .put("update_available", false)
+                            .put("older_on_pc", true);
+                }
+            }
+            return new JSONObject().put("ok", true).put("result", result);
+        } catch (JSONException e) {
+            return failure("internal_error", "解析配对设备更新响应失败：" + e.getMessage());
         }
     }
 

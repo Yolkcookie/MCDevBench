@@ -213,6 +213,11 @@ public final class AgentService extends Service {
         }
 
         @Override
+        public String pullConnectorUpdateFromPc(boolean checkOnly, boolean force) {
+            return controller.pullConnectorUpdateFromPc(checkOnly, force).toString();
+        }
+
+        @Override
         public String attachGame(String sessionId, int pid, IGameClient client) {
             if (sessionId == null || client == null || Binder.getCallingUid() != Process.myUid()) {
                 return AgentController.failure("invalid_argument", "需要会话 ID 与回调对象").toString();

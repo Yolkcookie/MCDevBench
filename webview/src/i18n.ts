@@ -1188,7 +1188,8 @@ export const i18n: Record<string, I18nText> = {
     netherlinkNoDeviceHint: 'No paired device yet',
     netherlinkMissingBinaryHint: 'nlk.exe not found in bin/native/windows/x64.',
     netherlinkConnectorUpdateBadge: 'Update Connector',
-    netherlinkConnectorUpdateTooltip: 'Older mobile connector detected — click to update via USB or export new MCDevBench APK',
+    netherlinkConnectorUpdateTooltip:
+      'Older mobile connector detected — click to push the new MCDevBench APK directly to your phone or export it locally',
     netherlinkRemotePcBtn: 'Join as Remote',
     netherlinkCancelRemotePcBtn: 'Collapse',
     netherlinkCopyPairUriBtn: 'Copy Local Pairing Link',
@@ -1853,7 +1854,8 @@ export const i18n: Record<string, I18nText> = {
     netherlinkNoDeviceHint: '尚未配对手机、转译器或安卓模拟器',
     netherlinkMissingBinaryHint: '未找到内置 nlk.exe。',
     netherlinkConnectorUpdateBadge: '更新连接器',
-    netherlinkConnectorUpdateTooltip: '检测到该设备仍在使用旧版连接器，点击通过 USB 一键更新或导出新版 MCDevBench 连接器 APK',
+    netherlinkConnectorUpdateTooltip:
+      '检测到该设备仍在使用旧版连接器，点击可选择直接推送给手机端或导出新版 MCDevBench 连接器 APK',
     netherlinkRemotePcBtn: '作为远程设备接入',
     netherlinkCancelRemotePcBtn: '收起',
     netherlinkCopyPairUriBtn: '复制本机的配对链接',

@@ -105,6 +105,16 @@ public:
         return link_->rpc->notify(std::move(method), std::move(params));
     }
 
+    void callPc(
+        std::string method, json params, const std::chrono::milliseconds timeout, link::RpcReply reply
+    ) override {
+        if (state_ != State::online || !link_) {
+            reply(makeError(ErrorCode::device_offline, "The PC link is not online"));
+            return;
+        }
+        link_->rpc->call(std::move(method), std::move(params), timeout, std::move(reply));
+    }
+
     [[nodiscard]] json status() const override {
         json endpoints = json::array();
         for (const auto& endpoint : options_.endpoints) {

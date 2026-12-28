@@ -51,6 +51,8 @@ inline constexpr const char* kDefaultWorldName = "NetherLink Test";
 inline constexpr const char* kUploadChannelKind = "sync.upload";
 // PC 取回手机上生成的文件（截图等）：kind "file.fetch" {name}，文件在 <filesDir>/nl/outbox/<name>，取完即删
 inline constexpr const char* kFetchChannelKind = "file.fetch";
+// PC 推送给手机自更新的连接器 APK：kind "apk.push"，写入 <filesDir>/nl/inbox/<name>，随后由 PC 调用 agent.install_apk 拉起安装
+inline constexpr const char* kApkPushChannelKind = "apk.push";
 [[nodiscard]] link::ChannelAcceptor addStoreMethods(link::RpcMethodTable& table, StoreOptions options);
 
 } // namespace nl::agent
