@@ -159,6 +159,7 @@ inline Dynarmic::A64::UserConfig BuildDynarmicUserConfig(
 #ifdef NEMC_HAS_SHARED_CODE_CACHE
     , std::shared_ptr<Dynarmic::A64::SharedCodeCache> shared_cache = {}
     , bool direct_ir = false
+    , bool enable_direct_burst_guard = true
 #endif
 ) noexcept {
     Dynarmic::A64::UserConfig uc{};
@@ -194,6 +195,7 @@ inline Dynarmic::A64::UserConfig BuildDynarmicUserConfig(
     uc.enable_cycle_counting = cfg.enable_cycle_counting;
     uc.cntfrq_el0 = 1'000'000'000U; // 1 GHz matches GetCNTPCT() ns clock & inline steady_clock::now
     uc.wall_clock_cntpct = true;
+    uc.hook_isb = true; // Flush coalesced IC IVAU ranges cleanly at architectural ISB boundary.
     // Keeping check_halt_on_memory_access=false enables Dynarmic's A64GetSetElimination + DCE pass.
     // Fault recovery still halts cleanly at block exit via HaltReason::MemoryAbort + VEH/SEH.
     uc.check_halt_on_memory_access = false;
@@ -219,18 +221,19 @@ inline Dynarmic::A64::UserConfig BuildDynarmicUserConfig(
     if (shared_cache && !direct_ir) {
         uc.enable_baseline_hot_optimization = true;
         uc.shared_code_cache = std::move(shared_cache);
-        uc.shared_cache_invalidation_managed = false;
-        uc.code_cache_size = (depth == 0) ? (16ULL * 1024 * 1024) : (4ULL * 1024 * 1024);
+        uc.shared_cache_invalidation_managed = true;
+        uc.code_cache_size = (depth == 0) ? (16ULL * 1024 * 1024) : (8ULL * 1024 * 1024);
         uc.baseline_cache_segment_size = (1ULL * 1024 * 1024);
         return uc;
     }
-    // Direct-linked private Tier-1 IR mode (RenderThread/ServerThread & --no-shared-jit):
-    // Always detached from SharedCodeCache to preserve full private direct-linked speed.
+    // Direct-linked private Tier-1 IR mode (RenderThread/MC_SERVER & adaptive compute workers):
+    // Detached from SharedCodeCache; Burst-Guard keeps mid-UI block compilations bounded.
     uc.enable_baseline_hot_optimization = false;
+    uc.enable_direct_burst_guard = enable_direct_burst_guard;
 #endif
 
     std::uint64_t cache_sz = std::clamp<std::uint64_t>(
-        cfg.nested_code_cache_bytes, 4ULL * 1024 * 1024, 16ULL * 1024 * 1024);
+        cfg.nested_code_cache_bytes, 8ULL * 1024 * 1024, 16ULL * 1024 * 1024);
     if (depth == 0) {
         if (is_worker) {
             cache_sz = std::clamp<std::uint64_t>(
@@ -244,25 +247,29 @@ inline Dynarmic::A64::UserConfig BuildDynarmicUserConfig(
     return uc;
 }
 
-inline void SwapSlotToDirectIrJit(std::unique_ptr<Dynarmic::A64::Jit>& slot_jit,
-                                  Dynarmic::A64::UserCallbacks* callbacks,
-                                  const CpuBackendConfig& cfg,
-                                  std::size_t processor_id,
-                                  Dynarmic::ExclusiveMonitor* monitor,
-                                  std::uint64_t* tpidr_el0,
-                                  const std::uint64_t* tpidrro_el0,
-                                  std::size_t depth) {
-    if (!slot_jit) return;
-    const auto regs = slot_jit->GetRegisters();
-    const auto vecs = slot_jit->GetVectors();
-    const auto sp = slot_jit->GetSP(), pc = slot_jit->GetPC();
-    const auto fpcr = slot_jit->GetFpcr(), fpsr = slot_jit->GetFpsr(), pstate = slot_jit->GetPstate();
+[[nodiscard]] inline std::unique_ptr<Dynarmic::A64::Jit> CreateDirectIrJitFromSlot(
+    const Dynarmic::A64::Jit& old_jit,
+    Dynarmic::A64::UserCallbacks* callbacks,
+    const CpuBackendConfig& cfg,
+    std::size_t processor_id,
+    Dynarmic::ExclusiveMonitor* monitor,
+    std::uint64_t* tpidr_el0,
+    const std::uint64_t* tpidrro_el0,
+    std::size_t depth,
+    bool enable_direct_burst_guard = true) {
+    const auto regs = old_jit.GetRegisters();
+    const auto vecs = old_jit.GetVectors();
+    const auto sp = old_jit.GetSP(), pc = old_jit.GetPC();
+    const auto fpcr = old_jit.GetFpcr(), fpsr = old_jit.GetFpsr(), pstate = old_jit.GetPstate();
     const Dynarmic::A64::UserConfig uc = BuildDynarmicUserConfig(
         cfg, callbacks, processor_id, monitor, tpidr_el0, tpidrro_el0, depth, false
 #ifdef NEMC_HAS_SHARED_CODE_CACHE
-        , std::shared_ptr<Dynarmic::A64::SharedCodeCache>{}, true
+        , std::shared_ptr<Dynarmic::A64::SharedCodeCache>{}, true, enable_direct_burst_guard
 #endif
     );
+#ifndef NEMC_HAS_SHARED_CODE_CACHE
+    (void)enable_direct_burst_guard;
+#endif
     auto fresh = std::make_unique<Dynarmic::A64::Jit>(uc);
     fresh->Reset();
     fresh->ClearExclusiveState();
@@ -274,8 +281,78 @@ inline void SwapSlotToDirectIrJit(std::unique_ptr<Dynarmic::A64::Jit>& slot_jit,
     fresh->SetFpcr(fpcr);
     fresh->SetFpsr(fpsr);
     fresh->SetPstate(pstate);
-    slot_jit = std::move(fresh);
+    return fresh;
 }
+
+inline void SwapSlotToDirectIrJit(std::unique_ptr<Dynarmic::A64::Jit>& slot_jit,
+                                  Dynarmic::A64::UserCallbacks* callbacks,
+                                  const CpuBackendConfig& cfg,
+                                  std::size_t processor_id,
+                                  Dynarmic::ExclusiveMonitor* monitor,
+                                  std::uint64_t* tpidr_el0,
+                                  const std::uint64_t* tpidrro_el0,
+                                  std::size_t depth,
+                                  std::mutex* swap_mu = nullptr,
+                                  bool enable_direct_burst_guard = true) {
+    if (!slot_jit) return;
+    auto fresh = CreateDirectIrJitFromSlot(*slot_jit, callbacks, cfg, processor_id, monitor,
+                                           tpidr_el0, tpidrro_el0, depth, enable_direct_burst_guard);
+    std::unique_ptr<Dynarmic::A64::Jit> retired;
+    if (swap_mu) {
+        std::lock_guard<std::mutex> lk(*swap_mu);
+        retired = std::move(slot_jit);
+        slot_jit = std::move(fresh);
+    } else {
+        retired = std::move(slot_jit);
+        slot_jit = std::move(fresh);
+    }
+}
+
+#ifdef NEMC_HAS_SHARED_CODE_CACHE
+[[nodiscard]] inline std::unique_ptr<Dynarmic::A64::Jit> SwapSlotToSharedCacheJit(
+    std::unique_ptr<Dynarmic::A64::Jit>& slot_jit,
+    Dynarmic::A64::UserCallbacks* callbacks,
+    const CpuBackendConfig& cfg,
+    std::size_t processor_id,
+    Dynarmic::ExclusiveMonitor* monitor,
+    std::uint64_t* tpidr_el0,
+    const std::uint64_t* tpidrro_el0,
+    std::size_t depth,
+    const std::shared_ptr<Dynarmic::A64::SharedCodeCache>& shared_cache,
+    std::size_t tier0_code_cache_bytes,
+    std::mutex* swap_mu = nullptr) {
+    if (!slot_jit || !shared_cache) return nullptr;
+    const auto regs = slot_jit->GetRegisters();
+    const auto vecs = slot_jit->GetVectors();
+    const auto sp = slot_jit->GetSP(), pc = slot_jit->GetPC();
+    const auto fpcr = slot_jit->GetFpcr(), fpsr = slot_jit->GetFpsr(), pstate = slot_jit->GetPstate();
+    Dynarmic::A64::UserConfig uc = BuildDynarmicUserConfig(
+        cfg, callbacks, processor_id, monitor, tpidr_el0, tpidrro_el0, depth, true,
+        shared_cache, /*direct_ir=*/false, /*enable_direct_burst_guard=*/true);
+    uc.code_cache_size = tier0_code_cache_bytes;
+    auto fresh = std::make_unique<Dynarmic::A64::Jit>(uc);
+    fresh->Reset();
+    fresh->ClearExclusiveState();
+    fresh->ClearHalt(static_cast<Dynarmic::HaltReason>(0xFFFFFFFFU));
+    fresh->SetRegisters(regs);
+    fresh->SetVectors(vecs);
+    fresh->SetSP(sp);
+    fresh->SetPC(pc);
+    fresh->SetFpcr(fpcr);
+    fresh->SetFpsr(fpsr);
+    fresh->SetPstate(pstate);
+    std::unique_ptr<Dynarmic::A64::Jit> retired;
+    if (swap_mu) {
+        std::lock_guard<std::mutex> lk(*swap_mu);
+        retired = std::move(slot_jit);
+        slot_jit = std::move(fresh);
+    } else {
+        retired = std::move(slot_jit);
+        slot_jit = std::move(fresh);
+    }
+    return retired;
+}
+#endif
 #endif
 
 } // namespace nemc::jit::detail

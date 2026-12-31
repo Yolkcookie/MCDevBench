@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Unit tests for L0 local mod pack scanner and L2 SandboxFs read-only virtual overlay mounts.
+// nemc-size-exempt: Cohesive local mod scanner, overlay VFS, world-entry fallback & memory diet tests.
 #include "test_harness.hpp"
 #include "nemc/common/atomic_file.hpp"
 #include "nemc/common/mod_pack_scanner.hpp"
@@ -190,6 +191,8 @@ void TestModPackScannerDiscoveryAndValidation() {
            txt_empty.value().find("def _resolve_saved_packs(world_dir, json_name, pack_subdir") != std::string::npos &&
            txt_empty.value().find("_resolve_saved_packs(matched_dir, 'netease_world_resource_packs.json', 'resource_packs')") != std::string::npos &&
            txt_empty.value().find("_resolve_saved_packs(matched_dir, 'netease_world_behavior_packs.json', 'behavior_packs')") != std::string::npos &&
+           txt_empty.value().find("json_name.startswith('netease_')") != std::string::npos &&
+           txt_empty.value().find("'development_' + pack_subdir") != std::string::npos &&
            txt_empty.value().find("hdr.get('uuid')") != std::string::npos &&
            txt_empty.value().find("item.get('pack_id')") != std::string::npos &&
            txt_empty.value().find("_call_play(world.play_world, matched_id, matched_name or wname, player_info, eff_rp, eff_bp)") != std::string::npos);
@@ -394,20 +397,24 @@ void TestMemoryDietSnapshotReclaimAndVfdRecycling() {
     EXPECT(env.arena.snapshot_version() >= 66000ULL);
     EXPECT(env.arena.Protect(prot_reg.value(), nemc::kPageSize4K, nemc::mem::Prot::RW).ok());
 
-    // 2) M4 Guest heap empty-slab decommit & VA recycling + mremap old-region decommit.
+    // 2) M4 Guest heap empty-slab real OS decommit (MEM_DECOMMIT) & VA recycling + mremap decommit.
     std::vector<nemc::GuestAddr> ptrs;
     for (int i = 0; i < 20; ++i) {
         const auto p = env.Call("malloc", 200ULL * 1024).x[0];
         EXPECT(p != 0 && env.arena.IsWritable(p, 200ULL * 1024));
+        std::memset(env.arena.HostPtr(p), 0x5A, 4096);
         ptrs.push_back(p);
     }
+    const auto used_before = env.arena.used_size();
     for (const auto p : ptrs) (void)env.Call("free", p);
     int decommitted_count = 0;
-    for (const auto p : ptrs) { if (!env.arena.IsCommitted(p, 4096)) ++decommitted_count; }
+    for (const auto p : ptrs) {
+        if (!env.arena.IsCommitted(p, 4096)) ++decommitted_count;
+    }
     EXPECT(decommitted_count > 0);
-    const auto reused = env.Call("malloc", 200ULL * 1024).x[0];
-    EXPECT(reused != 0 && env.arena.IsWritable(reused, 200ULL * 1024));
-    (void)env.Call("free", reused);
+    for (auto& p : ptrs) { p = env.Call("malloc", 200ULL * 1024).x[0]; EXPECT(p != 0 && env.arena.IsWritable(p, 200ULL * 1024)); }
+    EXPECT(env.arena.used_size() == used_before);
+    for (const auto p : ptrs) (void)env.Call("free", p);
 
     const auto old_map = env.Call("mmap", 0ULL, 32768ULL, 3ULL, 0x22ULL, ~0ULL, 0ULL).x[0];
     EXPECT(old_map != ~0ULL && env.arena.IsWritable(old_map, 32768ULL));

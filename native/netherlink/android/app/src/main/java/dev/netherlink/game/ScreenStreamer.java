@@ -53,17 +53,45 @@ final class ScreenStreamer {
     static final int CODEC_H265 = 1;
     static final int CODEC_H264 = 2;
     static final int CODEC_MJPEG = 3;
+    static final int CODEC_IMA_ADPCM = 4;
 
     static final int FLAG_KEYFRAME = 0x01;
     static final int FLAG_CONFIG = 0x02;
     static final int FLAG_TEXT_INPUT = 0x04;
 
     private static final long PIXEL_COPY_TIMEOUT_MS = 1_000L;
+    private static final Object AUDIO_STATE_LOCK = new Object();
+    private static long activeAudioSessionGen = 0L;
     private static HandlerThread copyHandlerThread;
     private static Handler copyHandler;
     private static StreamSession activeSession;
 
     private ScreenStreamer() {}
+
+    /**
+     * 为新流会话分配递增音频代际号并开启原生音频采集。
+     */
+    private static long claimAudioSession() {
+        synchronized (AUDIO_STATE_LOCK) {
+            long gen = ++activeAudioSessionGen;
+            EngineBridge.setAudioStreamActive(true);
+            return gen;
+        }
+    }
+
+    /**
+     * 仅当目标代际号仍为当前活跃会话时关闭原生音频采集，防止旧线程延迟退出误关新会话。
+     */
+    private static void releaseAudioSession(long gen) {
+        if (gen <= 0L) {
+            return;
+        }
+        synchronized (AUDIO_STATE_LOCK) {
+            if (activeAudioSessionGen == gen) {
+                EngineBridge.setAudioStreamActive(false);
+            }
+        }
+    }
 
     static synchronized String start(Activity activity, String paramsJson, ParcelFileDescriptor sink) {
         stopCurrent();
@@ -76,7 +104,7 @@ final class ScreenStreamer {
                     : new JSONObject(paramsJson);
 
             List<String> requestedCodecs = parseRequestedCodecs(params.optJSONArray("codecs"));
-            int maxEdge = clamp(params.optInt("max_edge", 960), 256, 2560);
+            int maxEdge = clamp(params.optInt("max_edge", 960), 256, 3840);
             int fps = clamp(params.optInt("fps", 35), 1, 60);
             int bitrate = params.optInt("bitrate", 0);
             int quality = clamp(params.optInt("quality", 78), 35, 95);
@@ -128,7 +156,7 @@ final class ScreenStreamer {
                     session.updateTargetFps(clamp(params.optInt("fps", 35), 1, 60));
                 }
                 if (params.has("max_edge")) {
-                    session.updateMaxEdge(clamp(params.optInt("max_edge", 960), 256, 2560));
+                    session.updateMaxEdge(clamp(params.optInt("max_edge", 960), 256, 3840));
                 }
                 if (params.has("quality")) {
                     session.updateJpegQuality(clamp(params.optInt("quality", 78), 35, 95));
@@ -204,15 +232,16 @@ final class ScreenStreamer {
     static int[] computeAlignedDimensions(int fullW, int fullH, int maxEdge, boolean macroblockAlign) {
         int safeW = Math.max(64, fullW);
         int safeH = Math.max(64, fullH);
+        // 所选分辨率高于设备原生最高分辨率时仅保持 1.0 倍率（只缩不放），以设备最高分辨率为准
         double scale = Math.min(1.0, (double) maxEdge / Math.max(safeW, safeH));
         int targetW = Math.max(64, (int) Math.round(safeW * scale));
         int targetH = Math.max(64, (int) Math.round(safeH * scale));
         if (macroblockAlign) {
-            targetW = Math.max(64, (targetW + 8) & ~15);
-            targetH = Math.max(64, (targetH + 8) & ~15);
+            targetW = Math.max(64, Math.min(safeW, (targetW + 8) & ~15) & ~15);
+            targetH = Math.max(64, Math.min(safeH, (targetH + 8) & ~15) & ~15);
         } else {
-            targetW = Math.max(64, targetW & ~1);
-            targetH = Math.max(64, targetH & ~1);
+            targetW = Math.max(64, Math.min(safeW, targetW) & ~1);
+            targetH = Math.max(64, Math.min(safeH, targetH) & ~1);
         }
         return new int[]{targetW, targetH};
     }
@@ -362,6 +391,8 @@ final class ScreenStreamer {
         private Thread captureThread;
         private Thread submitThread;
         private Thread drainThread;
+        private Thread audioThread;
+        private volatile long audioSessionGen = 0L;
         private volatile byte[] cachedCodecConfig;
 
         StreamSession(
@@ -445,6 +476,11 @@ final class ScreenStreamer {
             captureThread.setPriority(Thread.NORM_PRIORITY + 2);
             captureThread.start();
 
+            audioSessionGen = claimAudioSession();
+            audioThread = new Thread(this::audioDrainLoop, "nl-stream-audio");
+            audioThread.setPriority(Thread.NORM_PRIORITY + 2);
+            audioThread.start();
+
             return new JSONObject()
                     .put("ok", true)
                     .put("codec", activeCodecName)
@@ -468,9 +504,15 @@ final class ScreenStreamer {
                     }
                     boolean isHevc = "h265".equals(candidate);
                     String mime = isHevc ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
-                    int effectiveEdge = maxEdge;
+                    int cappedEdge = Math.min(maxEdge, Math.max(fullW, fullH));
+                    int effectiveEdge = cappedEdge;
                     int[] aligned = computeAlignedDimensions(fullW, fullH, effectiveEdge, true);
                     String encoderName = selectHardwareEncoderName(mime, aligned[0], aligned[1]);
+                    if (encoderName == null && effectiveEdge > 2560) {
+                        effectiveEdge = 2560;
+                        aligned = computeAlignedDimensions(fullW, fullH, effectiveEdge, true);
+                        encoderName = selectHardwareEncoderName(mime, aligned[0], aligned[1]);
+                    }
                     if (encoderName == null && effectiveEdge > 1920) {
                         effectiveEdge = 1920;
                         aligned = computeAlignedDimensions(fullW, fullH, effectiveEdge, true);
@@ -480,7 +522,7 @@ final class ScreenStreamer {
                         continue;
                     }
                     if (tryConfigureHardwareCodec(encoderName, mime, isHevc, aligned[0], aligned[1])) {
-                        if (effectiveEdge != maxEdge) {
+                        if (effectiveEdge < cappedEdge) {
                             this.maxEdge = effectiveEdge;
                         }
                         this.activeCodecId = isHevc ? CODEC_H265 : CODEC_H264;
@@ -509,7 +551,9 @@ final class ScreenStreamer {
         private boolean tryConfigureHardwareCodec(String encoderName, String mime, boolean isHevc, int w, int h) {
             int pixels = Math.max(1, w * h);
             int defaultBitrate;
-            if (pixels >= 2200 * 1080) {
+            if (pixels >= 3200 * 1600) {
+                defaultBitrate = isHevc ? 12_000_000 : 16_000_000;
+            } else if (pixels >= 2200 * 1080) {
                 defaultBitrate = isHevc ? 7_500_000 : 9_000_000;
             } else if (pixels >= 1600 * 900) {
                 defaultBitrate = isHevc ? 5_500_000 : 6_800_000;
@@ -925,6 +969,90 @@ final class ScreenStreamer {
             return true;
         }
 
+        private void audioDrainLoop() {
+            byte[] adpcmBuf = new byte[8 + 960];
+            int[] audioMeta = new int[3];
+            try {
+                while (running.get()) {
+                    boolean drainedAny = false;
+                    for (int burst = 0; burst < 4 && running.get(); burst++) {
+                        int bytes = EngineBridge.pollAudioAdpcm(adpcmBuf, audioMeta);
+                        if (bytes <= 8) {
+                            break;
+                        }
+                        drainedAny = true;
+                        int sampleRate = audioMeta[0] > 0 ? audioMeta[0] : 48000;
+                        int channels = audioMeta[1] > 0 ? audioMeta[1] : 2;
+                        int sampleFrames = audioMeta[2] > 0 ? audioMeta[2] : (bytes - 8);
+                        writeNlsvAudioPacket(
+                                CODEC_IMA_ADPCM,
+                                sampleRate,
+                                channels,
+                                sampleFrames,
+                                monotonicPtsUs(),
+                                adpcmBuf,
+                                bytes
+                        );
+                    }
+                    if (!drainedAny && running.get()) {
+                        Thread.sleep(10L);
+                    }
+                }
+            } catch (IOException ioErr) {
+                stop();
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            } catch (Throwable t) {
+                Log.w(TAG, "音频推流循环结束: " + t.getMessage());
+            } finally {
+                releaseAudioSession(audioSessionGen);
+            }
+        }
+
+        private void writeNlsvAudioPacket(
+                int codecId,
+                int sampleRate,
+                int channels,
+                int sampleFrames,
+                long ptsUs,
+                byte[] payload,
+                int payloadLen
+        ) throws IOException {
+            synchronized (writeLock) {
+                if (!running.get()) {
+                    throw new IOException("Stream stopped");
+                }
+                headerBuf[0] = 'N';
+                headerBuf[1] = 'L';
+                headerBuf[2] = 'S';
+                headerBuf[3] = 'V';
+                headerBuf[4] = (byte) (codecId & 0xFF);
+                headerBuf[5] = 0;
+                headerBuf[6] = (byte) ((sampleRate >>> 8) & 0xFF);
+                headerBuf[7] = (byte) (sampleRate & 0xFF);
+                headerBuf[8] = (byte) ((channels >>> 8) & 0xFF);
+                headerBuf[9] = (byte) (channels & 0xFF);
+                headerBuf[10] = (byte) ((sampleFrames >>> 8) & 0xFF);
+                headerBuf[11] = (byte) (sampleFrames & 0xFF);
+                headerBuf[12] = 0;
+                headerBuf[13] = 1;
+                headerBuf[14] = (byte) ((ptsUs >>> 40) & 0xFF);
+                headerBuf[15] = (byte) ((ptsUs >>> 32) & 0xFF);
+                headerBuf[16] = (byte) ((ptsUs >>> 24) & 0xFF);
+                headerBuf[17] = (byte) ((ptsUs >>> 16) & 0xFF);
+                headerBuf[18] = (byte) ((ptsUs >>> 8) & 0xFF);
+                headerBuf[19] = (byte) (ptsUs & 0xFF);
+                headerBuf[20] = (byte) ((payloadLen >>> 24) & 0xFF);
+                headerBuf[21] = (byte) ((payloadLen >>> 16) & 0xFF);
+                headerBuf[22] = (byte) ((payloadLen >>> 8) & 0xFF);
+                headerBuf[23] = (byte) (payloadLen & 0xFF);
+
+                sinkOut.write(headerBuf, 0, 24);
+                sinkOut.write(payload, 0, payloadLen);
+                sinkOut.flush();
+            }
+        }
+
         private void writeNlsvPacket(
                 int codecId,
                 int flags,
@@ -1024,9 +1152,11 @@ final class ScreenStreamer {
         }
 
         void stop() {
+            releaseAudioSession(audioSessionGen);
             if (!running.getAndSet(false)) {
-                releaseEncoderLocked();
                 closeQuietly(sinkFd);
+                stopAudioThread();
+                releaseEncoderLocked();
                 return;
             }
             synchronized (slotLock) {
@@ -1040,7 +1170,21 @@ final class ScreenStreamer {
                 }
             }
             closeQuietly(sinkFd);
+            stopAudioThread();
             releaseEncoderLocked();
+        }
+
+        private void stopAudioThread() {
+            Thread at = audioThread;
+            audioThread = null;
+            if (at != null && at != Thread.currentThread()) {
+                at.interrupt();
+                try {
+                    at.join(150L);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            }
         }
     }
 }

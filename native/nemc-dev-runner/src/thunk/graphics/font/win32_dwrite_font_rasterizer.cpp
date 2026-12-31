@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
-// Pure-grayscale Win32 DirectWrite font rasterizer with Android StaticLayout-matched metrics.
-// Dynamically loads dwrite.dll so environments without DirectWrite fall back cleanly to GDI.
+// Pure-grayscale Win32 DirectWrite font rasterizer with 8-bit coverage LRU, Measure() cache,
+// simulated-face/multi-char direct glyph runs, dynamic fallback chain, and layout handoff.
 #include "thunk/graphics/font/win32_dwrite_font_rasterizer.hpp"
 #include "thunk/graphics/font/font_composite.hpp"
 #include "thunk/graphics/font/headless_font_fallback.hpp"
+#include "thunk/graphics/font/win32_dwrite_direct_run.hpp"
 
 #ifdef _WIN32
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <mutex>
-#include <unordered_map>
+#include <memory>
 #include <vector>
 
 namespace nemc::thunk::graphics::font::detail {
@@ -20,61 +20,6 @@ namespace {
 
 using DWriteCreateFactoryFn = HRESULT(WINAPI*)(DWRITE_FACTORY_TYPE, REFIID, IUnknown**);
 
-struct TightVerticalMetrics {
-    int ascent_px = 0;
-    int descent_px = 0;
-    int height_px = 1;
-    bool valid = false;
-};
-
-[[nodiscard]] std::int16_t ReadBeI16(const std::uint8_t* p) noexcept {
-    return static_cast<std::int16_t>((static_cast<std::uint16_t>(p[0]) << 8) | p[1]);
-}
-
-[[nodiscard]] TightVerticalMetrics ComputeTightMetricsForFace(IDWriteFontFace* face,
-                                                              float font_px) noexcept {
-    TightVerticalMetrics out{};
-    if (!face) return out;
-
-    DWRITE_FONT_METRICS fm{};
-    face->GetMetrics(&fm);
-    if (fm.designUnitsPerEm == 0) return out;
-    const float scale = font_px / static_cast<float>(fm.designUnitsPerEm);
-
-    float asc_px = 0.0f;
-    float desc_px = 0.0f;
-    const void* tbl_data = nullptr;
-    UINT32 tbl_size = 0;
-    void* tbl_ctx = nullptr;
-    BOOL exists = FALSE;
-    if (SUCCEEDED(face->TryGetFontTable(DWRITE_MAKE_OPENTYPE_TAG('O', 'S', '/', '2'),
-                                        &tbl_data, &tbl_size, &tbl_ctx, &exists)) &&
-        exists && tbl_data && tbl_size >= 72U) {
-        const auto* bytes = static_cast<const std::uint8_t*>(tbl_data);
-        const std::int16_t typo_asc = ReadBeI16(bytes + 68);
-        const std::int16_t typo_desc = ReadBeI16(bytes + 70);
-        const int pos_desc = (typo_desc < 0) ? -static_cast<int>(typo_desc) : static_cast<int>(typo_desc);
-        if (typo_asc > 0 && pos_desc >= 0 && (static_cast<int>(typo_asc) + pos_desc) > 0) {
-            asc_px = static_cast<float>(typo_asc) * scale;
-            desc_px = static_cast<float>(pos_desc) * scale;
-        }
-    }
-    if (tbl_ctx) face->ReleaseFontTable(tbl_ctx);
-
-    if (asc_px <= 0.0f) {
-        const float raw_asc = static_cast<float>(fm.ascent) * scale;
-        const float cap_h = static_cast<float>(fm.capHeight) * scale;
-        asc_px = (cap_h > 0.0f && raw_asc > cap_h * 1.22f) ? (cap_h * 1.18f) : raw_asc;
-        desc_px = static_cast<float>(fm.descent) * scale;
-    }
-
-    out.ascent_px = std::max<int>(1, static_cast<int>(std::ceil(asc_px)));
-    out.descent_px = std::max<int>(0, static_cast<int>(std::ceil(desc_px)));
-    out.height_px = std::max<int>(1, out.ascent_px + out.descent_px);
-    out.valid = true;
-    return out;
-}
-
 class Win32DirectWriteFontRasterizer final : public IFontRasterizer {
 public:
     Win32DirectWriteFontRasterizer(HMODULE dwrite_mod,
@@ -82,14 +27,13 @@ public:
                                    ComPtr<IDWriteFontCollection> sys_fonts) noexcept
         : dwrite_mod_(dwrite_mod),
           factory_(std::move(factory)),
-          sys_fonts_(std::move(sys_fonts)) {}
+          sys_fonts_(std::move(sys_fonts)),
+          dwrite_cache_(factory_.Get(), sys_fonts_.Get()) {}
 
     ~Win32DirectWriteFontRasterizer() override {
-        {
-            std::lock_guard lk(cache_mu_);
-            format_cache_.clear();
-            metrics_cache_.clear();
-        }
+        coverage_lru_.Clear();
+        measure_cache_.Clear();
+        dwrite_cache_.Clear();
         sys_fonts_.Reset();
         factory_.Reset();
         if (dwrite_mod_) ::FreeLibrary(dwrite_mod_);
@@ -105,17 +49,31 @@ public:
             out_height = (req.max_height > 0) ? static_cast<std::uint32_t>(req.max_height) : 0U;
             return;
         }
+
+        const float px = ClampFontSizePx(req.font_size);
+        const ResolvedDWriteFamily resolved = dwrite_cache_.ResolveFamily(req.font_name);
+        GlyphCoverageCacheKey mkey = MakeFontMeasureCacheKey(resolved.face_name, req, px);
+        if (measure_cache_.Get(mkey, out_width, out_height)) {
+            return;
+        }
+
         const std::wstring wide = nemc::Utf8ToWide(req.text);
         if (wide.empty()) {
             out_width = 1U;
             out_height = 1U;
             return;
         }
+
         const int pad = ComputeFontPadding(req);
+        if (TryMeasureDirectString(wide, req, resolved, px, pad, out_width, out_height)) {
+            measure_cache_.Put(std::move(mkey), out_width, out_height);
+            return;
+        }
+
         ComPtr<IDWriteTextLayout> layout;
         int text_w = 1, text_h = 1;
         float baseline_shift = 0.0f;
-        if (!BuildLayout(wide, req, pad, layout, text_w, text_h, baseline_shift)) {
+        if (!BuildLayout(wide, req, resolved, px, pad, layout, text_w, text_h, baseline_shift)) {
             const auto hl = LayoutHeadlessLines(req);
             const std::uint32_t p2 = req.tight_glyph_metrics ? 0U : 4U;
             out_width = (req.max_width > 0) ? static_cast<std::uint32_t>(req.max_width) : (hl.content_width + p2);
@@ -126,6 +84,8 @@ public:
             std::clamp<int>(req.max_width > 0 ? req.max_width : (text_w + pad * 2), 1, 4096));
         out_height = static_cast<std::uint32_t>(
             std::clamp<int>(req.max_height > 0 ? req.max_height : (text_h + pad * 2), 1, 4096));
+        measure_cache_.Put(mkey, out_width, out_height);
+        dwrite_cache_.StashRecentLayout(std::move(mkey), std::move(layout), text_w, text_h, baseline_shift);
     }
 
     FontBitmap RasterizeCodepoint(std::uint32_t codepoint, float font_size_px) const override {
@@ -146,15 +106,42 @@ public:
             return empty;
         }
 
+        const float px = ClampFontSizePx(req.font_size);
+        const ResolvedDWriteFamily resolved = dwrite_cache_.ResolveFamily(req.font_name);
+        GlyphCoverageCacheKey cov_key = MakeGlyphCoverageCacheKey(resolved.face_name, req, px);
+        if (auto cached_mask = coverage_lru_.Get(cov_key)) {
+            FontBitmap bmp{};
+            bmp.width = cached_mask->width;
+            bmp.height = cached_mask->height;
+            bmp.used_host_font = cached_mask->used_host_font;
+            CompositeCoverageToRgba(cached_mask->coverage, bmp.width, bmp.height, req, bmp.rgba, /*apply_contrast=*/true);
+            return bmp;
+        }
+
         const std::wstring wide = nemc::Utf8ToWide(req.text);
         if (wide.empty()) return RasterizeHeadlessFallback(req);
 
         const int pad = ComputeFontPadding(req);
+        auto mask = std::make_shared<CachedCoverageMask>();
+        if (TryRasterizeDirectString(wide, req, resolved, px, pad, *mask)) {
+            measure_cache_.Put(ToMeasureCacheKey(cov_key), mask->width, mask->height);
+            coverage_lru_.Put(std::move(cov_key), mask);
+            FontBitmap bmp{};
+            bmp.width = mask->width;
+            bmp.height = mask->height;
+            bmp.used_host_font = mask->used_host_font;
+            CompositeCoverageToRgba(mask->coverage, bmp.width, bmp.height, req, bmp.rgba, /*apply_contrast=*/true);
+            return bmp;
+        }
+
         ComPtr<IDWriteTextLayout> layout;
         int text_w = 1, text_h = 1;
         float baseline_shift = 0.0f;
-        if (!BuildLayout(wide, req, pad, layout, text_w, text_h, baseline_shift)) {
-            return RasterizeHeadlessFallback(req);
+        const GlyphCoverageCacheKey mkey = ToMeasureCacheKey(cov_key);
+        if (!dwrite_cache_.TakeRecentLayout(mkey, layout, text_w, text_h, baseline_shift)) {
+            if (!BuildLayout(wide, req, resolved, px, pad, layout, text_w, text_h, baseline_shift)) {
+                return RasterizeHeadlessFallback(req);
+            }
         }
 
         const int w = std::clamp<int>(req.max_width > 0 ? req.max_width : (text_w + pad * 2), 1, 4096);
@@ -166,158 +153,100 @@ public:
             else if (req.v_align == FontVAlign::Bottom) y_off = static_cast<float>(std::max<int>(pad, h - text_h - pad)) + baseline_shift;
         }
 
-        std::vector<std::uint8_t> cov(static_cast<std::size_t>(w) * static_cast<std::size_t>(h), 0U);
-        GrayscaleTextRenderer renderer(factory_.Get(), cov, w, h, static_cast<float>(pad), y_off);
+        mask->width = static_cast<std::uint32_t>(w);
+        mask->height = static_cast<std::uint32_t>(h);
+        mask->used_host_font = true;
+        mask->coverage.assign(static_cast<std::size_t>(w) * static_cast<std::size_t>(h), 0U);
+
+        auto& scratch = GetDirectWriteTlsScratch();
+        GrayscaleTextRenderer renderer(
+            factory_.Get(), mask->coverage, scratch.alpha_scratch, w, h, static_cast<float>(pad), y_off);
         (void)layout->Draw(nullptr, &renderer, 0.0f, 0.0f);
 
+        measure_cache_.Put(mkey, mask->width, mask->height);
+        coverage_lru_.Put(std::move(cov_key), mask);
+
         FontBitmap bmp{};
-        bmp.width = static_cast<std::uint32_t>(w);
-        bmp.height = static_cast<std::uint32_t>(h);
+        bmp.width = mask->width;
+        bmp.height = mask->height;
         bmp.used_host_font = true;
-        CompositeCoverageToRgba(cov, bmp.width, bmp.height, req, bmp.rgba, /*apply_contrast=*/true);
+        CompositeCoverageToRgba(mask->coverage, bmp.width, bmp.height, req, bmp.rgba, /*apply_contrast=*/true);
         return bmp;
     }
 
 private:
-    static constexpr std::size_t kMaxCachedEntries = 256U;
-
-    struct MetricsCacheKey {
-        std::wstring face;
-        std::uint32_t weight = 0;
-        std::uint32_t style = 0;
-        std::int32_t px_tenths = 0;
-        bool operator==(const MetricsCacheKey& o) const noexcept = default;
-    };
-    struct MetricsCacheHash {
-        [[nodiscard]] std::size_t operator()(const MetricsCacheKey& k) const noexcept {
-            std::size_t h = std::hash<std::wstring>{}(k.face);
-            h ^= (static_cast<std::size_t>(k.weight) * 0x9E3779B9U) + (h << 6) + (h >> 2);
-            h ^= (static_cast<std::size_t>(k.style) * 0x85EBCA6BU) + (h << 6) + (h >> 2);
-            h ^= (static_cast<std::size_t>(k.px_tenths) * 0xC2B2AE35U) + (h << 6) + (h >> 2);
-            return h;
+    [[nodiscard]] bool TryMeasureDirectString(const std::wstring& wide,
+                                              const FontRasterizeRequest& req,
+                                              const ResolvedDWriteFamily& resolved,
+                                              float px,
+                                              int pad,
+                                              std::uint32_t& out_width,
+                                              std::uint32_t& out_height) const noexcept {
+        auto& scratch = GetDirectWriteTlsScratch();
+        PreparedDirectString prep{};
+        if (!PrepareDirectStringRuns(dwrite_cache_, wide, req, resolved, px, scratch, prep)) {
+            return false;
         }
-    };
-
-    struct FormatCacheKey {
-        std::wstring face;
-        std::uint32_t weight = 0;
-        std::uint32_t style = 0;
-        std::int32_t px_tenths = 0;
-        std::uint8_t wrap = 0;
-        std::uint8_t h_align = 0;
-        bool operator==(const FormatCacheKey& o) const noexcept = default;
-    };
-    struct FormatCacheHash {
-        [[nodiscard]] std::size_t operator()(const FormatCacheKey& k) const noexcept {
-            std::size_t h = std::hash<std::wstring>{}(k.face);
-            h ^= (static_cast<std::size_t>(k.weight) * 0x9E3779B9U) + (h << 6) + (h >> 2);
-            h ^= (static_cast<std::size_t>(k.style) * 0x85EBCA6BU) + (h << 6) + (h >> 2);
-            h ^= (static_cast<std::size_t>(k.px_tenths) * 0xC2B2AE35U) + (h << 6) + (h >> 2);
-            h ^= (static_cast<std::size_t>((k.wrap << 4) | k.h_align) * 0x27D4EB2FU) + (h << 6) + (h >> 2);
-            return h;
-        }
-    };
-
-    [[nodiscard]] TightVerticalMetrics ResolveTightVerticalMetrics(const std::wstring& face_name,
-                                                                   DWRITE_FONT_WEIGHT weight,
-                                                                   DWRITE_FONT_STYLE style,
-                                                                   float font_px) const noexcept {
-        if (!sys_fonts_) return {};
-        const MetricsCacheKey key{face_name, static_cast<std::uint32_t>(weight),
-                                  static_cast<std::uint32_t>(style),
-                                  static_cast<std::int32_t>(std::lround(font_px * 10.0f))};
-        {
-            std::lock_guard lk(cache_mu_);
-            if (auto it = metrics_cache_.find(key); it != metrics_cache_.end()) return it->second;
-        }
-        UINT32 fam_idx = 0;
-        BOOL exists = FALSE;
-        auto try_family = [&](const wchar_t* name) noexcept -> bool {
-            return name && name[0] != L'\0' &&
-                   SUCCEEDED(sys_fonts_->FindFamilyName(name, &fam_idx, &exists)) && exists;
-        };
-        bool found = try_family(face_name.c_str());
-        if (!found) {
-            for (const wchar_t* cand : {L"Microsoft YaHei UI", L"Microsoft YaHei", L"Segoe UI", L"Arial", L"Tahoma"}) {
-                if (try_family(cand)) { found = true; break; }
-            }
-        }
-        if (!found) {
-            if (sys_fonts_->GetFontFamilyCount() == 0U) return {};
-            fam_idx = 0U;
-        }
-        ComPtr<IDWriteFontFamily> family;
-        if (FAILED(sys_fonts_->GetFontFamily(fam_idx, family.Put())) || !family) return {};
-        ComPtr<IDWriteFont> font;
-        if (FAILED(family->GetFirstMatchingFont(weight, DWRITE_FONT_STRETCH_NORMAL, style, font.Put())) || !font) {
-            return {};
-        }
-        ComPtr<IDWriteFontFace> face;
-        if (FAILED(font->CreateFontFace(face.Put())) || !face) return {};
-        const TightVerticalMetrics res = ComputeTightMetricsForFace(face.Get(), font_px);
-        {
-            std::lock_guard lk(cache_mu_);
-            if (metrics_cache_.size() >= kMaxCachedEntries) metrics_cache_.clear();
-            metrics_cache_[key] = res;
-        }
-        return res;
+        out_width = static_cast<std::uint32_t>(std::clamp<int>(prep.text_w + pad * 2, 1, 4096));
+        out_height = static_cast<std::uint32_t>(std::clamp<int>(prep.text_h + pad * 2, 1, 4096));
+        return true;
     }
 
-    [[nodiscard]] ComPtr<IDWriteTextFormat> GetOrCreateTextFormat(const std::wstring& face,
-                                                                  DWRITE_FONT_WEIGHT weight,
-                                                                  DWRITE_FONT_STYLE style,
-                                                                  float px,
-                                                                  bool wrap,
-                                                                  FontHAlign h_align) const noexcept {
-        const FormatCacheKey key{face, static_cast<std::uint32_t>(weight),
-                                 static_cast<std::uint32_t>(style),
-                                 static_cast<std::int32_t>(std::lround(px * 10.0f)),
-                                 static_cast<std::uint8_t>(wrap ? 1U : 0U),
-                                 static_cast<std::uint8_t>(h_align)};
-        {
-            std::lock_guard lk(cache_mu_);
-            if (auto it = format_cache_.find(key); it != format_cache_.end() && it->second) {
-                IDWriteTextFormat* raw = it->second.Get();
-                raw->AddRef();
-                ComPtr<IDWriteTextFormat> ref;
-                ref.Reset(raw);
-                return ref;
+    [[nodiscard]] bool TryRasterizeDirectString(const std::wstring& wide,
+                                                const FontRasterizeRequest& req,
+                                                const ResolvedDWriteFamily& resolved,
+                                                float px,
+                                                int pad,
+                                                CachedCoverageMask& out_mask) const {
+        auto& scratch = GetDirectWriteTlsScratch();
+        PreparedDirectString prep{};
+        if (!PrepareDirectStringRuns(dwrite_cache_, wide, req, resolved, px, scratch, prep)) {
+            return false;
+        }
+
+        const int w = std::clamp<int>(prep.text_w + pad * 2, 1, 4096);
+        const int h = std::clamp<int>(prep.text_h + pad * 2, 1, 4096);
+        out_mask.width = static_cast<std::uint32_t>(w);
+        out_mask.height = static_cast<std::uint32_t>(h);
+        out_mask.used_host_font = true;
+        out_mask.coverage.assign(static_cast<std::size_t>(w) * static_cast<std::size_t>(h), 0U);
+
+        float origin_x = static_cast<float>(pad);
+        const float origin_y = std::round(static_cast<float>(pad + prep.ascent_px));
+        for (const auto& slice : scratch.runs) {
+            DWRITE_GLYPH_RUN run{};
+            run.fontFace = slice.face;
+            run.fontEmSize = px;
+            run.glyphCount = slice.glyph_count;
+            run.glyphIndices = scratch.glyph_indices.data() + slice.glyph_offset;
+            run.glyphAdvances = scratch.glyph_advances.data() + slice.glyph_offset;
+            run.glyphOffsets = nullptr;
+            run.isSideways = FALSE;
+            run.bidiLevel = 0U;
+            if (!RasterizeGlyphRunToCoverage(
+                    factory_.Get(), &run, origin_x, origin_y,
+                    out_mask.coverage, scratch.alpha_scratch, w, h)) {
+                return false;
             }
+            origin_x += slice.total_advance_px;
         }
-        ComPtr<IDWriteTextFormat> fmt;
-        const HRESULT hr = factory_->CreateTextFormat(
-            face.c_str(), sys_fonts_.Get(), weight, style,
-            DWRITE_FONT_STRETCH_NORMAL, px, L"zh-CN", fmt.Put());
-        if (FAILED(hr) || !fmt) return {};
-        (void)fmt->SetWordWrapping(wrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
-        if (h_align == FontHAlign::Center) (void)fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        else if (h_align == FontHAlign::Right) (void)fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-        else (void)fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-        {
-            std::lock_guard lk(cache_mu_);
-            if (format_cache_.size() >= kMaxCachedEntries) format_cache_.clear();
-            IDWriteTextFormat* raw = fmt.Get();
-            raw->AddRef();
-            ComPtr<IDWriteTextFormat> cached;
-            cached.Reset(raw);
-            format_cache_.emplace(key, std::move(cached));
-        }
-        return fmt;
+        return true;
     }
 
     [[nodiscard]] bool BuildLayout(const std::wstring& wide,
                                    const FontRasterizeRequest& req,
+                                   const ResolvedDWriteFamily& resolved,
+                                   float px,
                                    int pad,
                                    ComPtr<IDWriteTextLayout>& out_layout,
                                    int& out_text_w,
                                    int& out_text_h,
                                    float& out_baseline_shift) const noexcept {
-        const float px = ClampFontSizePx(req.font_size);
-        const std::wstring face = ResolveWindowsFontFace(req.font_name);
         const DWRITE_FONT_WEIGHT weight = req.bold ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL;
         const DWRITE_FONT_STYLE style = req.italic ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL;
         const bool wrap = (req.max_width > 0);
-        ComPtr<IDWriteTextFormat> fmt = GetOrCreateTextFormat(face, weight, style, px, wrap, req.h_align);
+        ComPtr<IDWriteTextFormat> fmt =
+            dwrite_cache_.GetOrCreateFormat(resolved.face_name, weight, style, px, wrap, req.h_align);
         if (!fmt) return false;
 
         const float layout_max_w = wrap ? static_cast<float>(std::max<int>(1, req.max_width - pad * 2)) : 4096.0f;
@@ -339,15 +268,14 @@ private:
         out_text_h = std::max<int>(1, static_cast<int>(std::ceil(tm.height)));
         out_baseline_shift = 0.0f;
 
-        // Match Android StaticLayout(includePad=false): strip WinAscent/internal-leading bloat
-        // and snap the line baseline to an exact integer pixel row.
         if (req.tight_glyph_metrics && !wrap && tm.lineCount <= 1U) {
             DWRITE_LINE_METRICS lm{};
             UINT32 actual_lines = 0;
-            const TightVerticalMetrics tight = ResolveTightVerticalMetrics(face, weight, style, px);
-            if (tight.valid && SUCCEEDED(out_layout->GetLineMetrics(&lm, 1U, &actual_lines)) && actual_lines >= 1U) {
-                out_text_h = tight.height_px;
-                out_baseline_shift = static_cast<float>(tight.ascent_px) - lm.baseline;
+            const FaceVerticalMetrics vm =
+                dwrite_cache_.ResolveVerticalMetrics(resolved, nullptr, weight, style, px);
+            if (vm.valid && SUCCEEDED(out_layout->GetLineMetrics(&lm, 1U, &actual_lines)) && actual_lines >= 1U) {
+                out_text_h = vm.tight_height_px;
+                out_baseline_shift = static_cast<float>(vm.tight_ascent_px) - lm.baseline;
             }
         }
         return true;
@@ -356,9 +284,9 @@ private:
     HMODULE dwrite_mod_ = nullptr;
     ComPtr<IDWriteFactory2> factory_;
     ComPtr<IDWriteFontCollection> sys_fonts_;
-    mutable std::mutex cache_mu_;
-    mutable std::unordered_map<MetricsCacheKey, TightVerticalMetrics, MetricsCacheHash> metrics_cache_;
-    mutable std::unordered_map<FormatCacheKey, ComPtr<IDWriteTextFormat>, FormatCacheHash> format_cache_;
+    DirectWriteFontCache dwrite_cache_;
+    GlyphCoverageLruCache coverage_lru_;
+    FontMeasureLruCache measure_cache_;
 };
 
 } // namespace

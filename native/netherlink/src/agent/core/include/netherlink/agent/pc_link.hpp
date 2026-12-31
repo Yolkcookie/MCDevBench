@@ -39,6 +39,7 @@ struct PcLinkOptions {
     std::string               deviceName;
     std::string               devicePlatform; // 可选：如 "windows_pc"，空表示默认 Android 设备
     std::string               agentVersion;
+    int                       agentVersionCode = 0; // Android APK versionCode（用于同语义化版本热更新检测）
     std::chrono::milliseconds minBackoff{1'000};
     // 上限 10 秒：daemon 重新拉起后，需要设备的命令最多等 15 秒让手机重新拨入（design.md §4.7）
     std::chrono::milliseconds maxBackoff{10'000};

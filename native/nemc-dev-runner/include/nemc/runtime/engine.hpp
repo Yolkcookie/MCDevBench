@@ -25,11 +25,16 @@
 #include "nemc/thunk/thunk_table.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace nemc::runtime {
@@ -44,6 +49,7 @@ struct EngineOptions {
     bool ephemeral_profile = false;
     bool start_window_parked = false;
     bool enable_jit_disk_cache = true;
+    bool prewarm_shaders = false;
     bool ui_font_mipmaps = true;
     int lobby_fps_cap = 120;
     std::string world_id;
@@ -71,6 +77,7 @@ struct EngineOptions {
     bool enable_cycle_counting_in_run = false;
     std::uint64_t fastmem_reserve_bytes = 32ULL * 1024 * 1024 * 1024;
     bool enable_direct_fastmem = true;
+    bool enable_native_interpose = true;
     jit::CpuBackendConfig jit_cfg{};
     std::size_t max_ctors_per_module = 0; // 0 = unlimited (execute all DT_INIT_ARRAY ctors)
     bool windowed = false;
@@ -154,6 +161,11 @@ struct RunSummary {
     std::uint64_t run_elapsed_ms = 0;
     double avg_fps = 0.0;
     double p95_frame_ms = 0.0;
+    double p99_frame_ms = 0.0;
+    double max_frame_ms = 0.0;
+    std::uint64_t spikes_gt_16ms = 0;
+    std::uint64_t spikes_gt_50ms = 0;
+    std::uint64_t spikes_gt_200ms = 0;
     double ticks_per_sec = 0.0;
     double thunks_per_sec = 0.0;
     bool interactive_closed_by_user = false;
@@ -210,11 +222,17 @@ struct FramebufferCaptureInfo {
 [[nodiscard]] inline std::string FormatLiveWindowTitle(double instant_fps,
                                                        std::uint32_t width,
                                                        std::uint32_t height,
-                                                       bool engine_ready) {
+                                                       bool engine_ready,
+                                                       std::string_view mode_badge = {}) {
     if (!engine_ready) return FormatInitialWindowTitle(width, height);
     const auto fps_int = std::llround(std::max(0.0, instant_fps));
-    return "NEMC-Dev-Runner | " + std::to_string(fps_int) + " FPS | " +
-           std::to_string(width) + "x" + std::to_string(height);
+    std::string title = "NEMC-Dev-Runner | " + std::to_string(fps_int) + " FPS | " +
+                        std::to_string(width) + "x" + std::to_string(height);
+    if (!mode_badge.empty()) {
+        title += " | ";
+        title.append(mode_badge.data(), mode_badge.size());
+    }
+    return title;
 }
 
 [[nodiscard]] Result<FramebufferCaptureInfo> SaveRgbaToBmp24(
@@ -252,9 +270,13 @@ public:
     [[nodiscard]] Result<DryLoadSummary> PrepareAndLoad(const EngineOptions& opts);
     [[nodiscard]] Result<BootProbeSummary> BootProbe(const EngineOptions& opts);
     [[nodiscard]] Result<RunSummary> Run(const EngineOptions& opts);
+    void CleanupEphemeralProfileOnly() noexcept;
     [[nodiscard]] int RunMcdevServe(const struct McdevServeOptions& opts);
 
 private:
+    void CancelAndJoinHudCleanupThread() noexcept;
+    void JoinHudCleanupThread() noexcept;
+    void LaunchCleanupTask(std::chrono::milliseconds delay, std::function<void()> task) noexcept;
     void ResetState() noexcept;
     [[nodiscard]] Result<BootProbeSummary> RunBootProbeInternal(const EngineOptions& opts);
 
@@ -274,6 +296,10 @@ private:
     std::unique_ptr<LobbyMockBridge> lobby_bridge_;
     std::unique_ptr<elf::Linker> linker_;
     std::unique_ptr<jit::ICpuBackend> cpu_;
+    std::mutex cleanup_mu_;
+    std::condition_variable cleanup_cv_;
+    bool cleanup_cancel_requested_ = false;
+    std::thread hud_cleanup_thread_;
 };
 
 } // namespace nemc::runtime

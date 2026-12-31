@@ -1,12 +1,17 @@
 import * as assert from 'node:assert/strict';
+import * as fs from 'node:fs';
 import * as http from 'node:http';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import { AddressInfo } from 'node:net';
 import { test } from 'node:test';
 import {
     MCDEVBENCH_RELEASES_URL,
     checkLatestGithubRelease,
+    downloadGithubReleaseAssetToFile,
     evaluateGithubReleasePayload,
     normalizeReleaseTagToSemver,
+    resolveReleaseVsixDownloadUrl,
     shouldNotifyExtensionUpdate,
 } from './updateChecker';
 
@@ -188,6 +193,122 @@ test('checkLatestGithubRelease supports If-None-Match ETag conditional 304 cachi
         assert.equal(second.notModified, true);
         assert.equal(second.etag, etagValue);
     } finally {
+        await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+});
+
+test('downloadGithubReleaseAssetToFile follows 302 redirects, validates VSIX ZIP magic, and rejects HTML errors', async () => {
+    const fakeVsixBytes = Buffer.concat([
+        Buffer.from([0x50, 0x4b, 0x03, 0x04]),
+        Buffer.alloc(4096, 0x61),
+    ]);
+
+    const server = http.createServer((req, res) => {
+        if (req.url === '/download/v2.0.0/MCDevBench-2.0.0.vsix') {
+            res.writeHead(302, { Location: '/cdn/MCDevBench-2.0.0.vsix' });
+            res.end();
+            return;
+        }
+        if (req.url === '/cdn/MCDevBench-2.0.0.vsix') {
+            res.writeHead(200, {
+                'Content-Type': 'application/octet-stream',
+                'Content-Length': String(fakeVsixBytes.length),
+            });
+            res.end(fakeVsixBytes);
+            return;
+        }
+        if (req.url === '/bad.vsix') {
+            res.writeHead(200, { 'Content-Type': 'text/html' });
+            res.end('<html>Rate limited</html>');
+            return;
+        }
+        if (req.url === '/truncated.vsix') {
+            res.writeHead(200, {
+                'Content-Type': 'application/octet-stream',
+                'Content-Length': String(fakeVsixBytes.length),
+            });
+            res.write(fakeVsixBytes.subarray(0, 64));
+            res.socket?.destroy();
+            return;
+        }
+        if (req.url === '/short-size.vsix') {
+            const shortBytes = fakeVsixBytes.subarray(0, 128);
+            res.writeHead(200, {
+                'Content-Type': 'application/octet-stream',
+                'Content-Length': String(shortBytes.length),
+            });
+            res.end(shortBytes);
+            return;
+        }
+        res.writeHead(404);
+        res.end();
+    });
+
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcdb-upd-test-'));
+    try {
+        const port = (server.address() as AddressInfo).port;
+        const destFile = path.join(tmpDir, 'MCDevBench-2.0.0.vsix');
+        let lastPct = 0;
+
+        await downloadGithubReleaseAssetToFile({
+            url: `http://127.0.0.1:${port}/download/v2.0.0/MCDevBench-2.0.0.vsix`,
+            destFilePath: destFile,
+            onProgress: info => {
+                lastPct = info.percent;
+            },
+        });
+
+        assert.equal(lastPct, 100);
+        assert.deepEqual(fs.readFileSync(destFile), fakeVsixBytes);
+
+        const badDest = path.join(tmpDir, 'bad.vsix');
+        await assert.rejects(
+            () =>
+                downloadGithubReleaseAssetToFile({
+                    url: `http://127.0.0.1:${port}/bad.vsix`,
+                    destFilePath: badDest,
+                }),
+            /不是有效的 VSIX 安装包/
+        );
+        assert.equal(fs.existsSync(badDest), false);
+
+        const truncDest = path.join(tmpDir, 'truncated.vsix');
+        await assert.rejects(
+            () =>
+                downloadGithubReleaseAssetToFile({
+                    url: `http://127.0.0.1:${port}/truncated.vsix`,
+                    destFilePath: truncDest,
+                }),
+            /中断|不完整|aborted|hang up/i
+        );
+        assert.equal(fs.existsSync(truncDest), false);
+        assert.equal(fs.existsSync(`${truncDest}.part`), false);
+
+        const shortDest = path.join(tmpDir, 'short-size.vsix');
+        await assert.rejects(
+            () =>
+                downloadGithubReleaseAssetToFile({
+                    url: `http://127.0.0.1:${port}/short-size.vsix`,
+                    destFilePath: shortDest,
+                    expectedSizeBytes: fakeVsixBytes.length,
+                }),
+            /不完整|已损坏/
+        );
+        assert.equal(fs.existsSync(shortDest), false);
+        assert.equal(fs.existsSync(`${shortDest}.part`), false);
+
+        assert.equal(
+            resolveReleaseVsixDownloadUrl({
+                status: 'update_available',
+                currentVersion: '1.5.0',
+                latestVersion: '1.6.0',
+                htmlUrl: 'https://github.com/Yolkcookie/MCDevBench/releases/tag/v1.6.0',
+            }),
+            'https://github.com/Yolkcookie/MCDevBench/releases/download/v1.6.0/MCDevBench-1.6.0.vsix'
+        );
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
         await new Promise<void>(resolve => server.close(() => resolve()));
     }
 });

@@ -4,6 +4,8 @@
 #include "nemc/common/log.hpp"
 #include "nemc/thunk/bionic_shim.hpp"
 #include "thunk/android/asset_manager_shim.hpp"
+#include "thunk/android/audio/aaudio_shim.hpp"
+#include "thunk/android/audio/pcm_resampler.hpp"
 #include "thunk/android/looper_shim.hpp"
 #include "thunk/arm64_inline/inline_gl.hpp"
 #include "thunk/graphics/thunks/egl_gles_thunk.hpp"
@@ -39,8 +41,68 @@ AssetManagerStats GetAssetManagerStats(const ThunkTable& thunks) noexcept {
     return android::QueryAssetManagerStats(thunks);
 }
 
+AudioStats GetAudioStats(const ThunkTable& thunks) noexcept {
+    return android::audio::QueryAudioStats(thunks);
+}
+
+void StopAllAndroidAudio(const ThunkTable& thunks) noexcept {
+    android::audio::StopAllAAudioStreamsForTable(thunks);
+}
+
+std::uint64_t OpenHostAudioOutput(ThunkTable& thunks,
+                                  std::int32_t sample_rate,
+                                  std::int32_t channel_count) {
+    return android::audio::OpenHostPcmStream(thunks, sample_rate, channel_count);
+}
+
+void WriteHostAudioOutputI16(ThunkTable& thunks,
+                             std::uint64_t stream_id,
+                             const std::int16_t* samples,
+                             std::uint32_t frame_count) {
+    android::audio::WriteHostPcmStreamI16(thunks, stream_id, samples, frame_count);
+}
+
+void CloseHostAudioOutput(ThunkTable& thunks, std::uint64_t stream_id) noexcept {
+    android::audio::CloseHostPcmStream(thunks, stream_id);
+}
+
+bool ConvertHostPcmForTest(std::int32_t src_rate,
+                           std::int32_t src_channels,
+                           std::int32_t src_aaudio_format,
+                           const std::uint8_t* src_bytes,
+                           std::uint32_t src_frames,
+                           std::int32_t dst_rate,
+                           std::int32_t dst_channels,
+                           std::uint8_t dst_kind,
+                           std::uint8_t* dst_bytes,
+                           std::uint32_t dst_frames) {
+    if (!src_bytes || src_frames == 0 || !dst_bytes || dst_frames == 0) return false;
+    android::audio::AdaptivePcmConverter conv;
+    conv.Configure(src_rate, src_channels, src_aaudio_format,
+                   dst_rate, dst_channels, static_cast<android::audio::HostPcmSampleKind>(dst_kind));
+    const std::size_t src_frame_bytes =
+        static_cast<std::size_t>(std::clamp(src_channels, 1, 8)) *
+        android::audio::BytesPerSample(android::audio::ResolveFormat(src_aaudio_format));
+    std::uint32_t cursor = 0;
+    return conv.Render(dst_bytes, dst_frames, [&](std::uint8_t* out, std::uint32_t need_frames) {
+        for (std::uint32_t i = 0; i < need_frames; ++i) {
+            const std::uint32_t idx = cursor % src_frames;
+            ++cursor;
+            std::memcpy(out + static_cast<std::size_t>(i) * src_frame_bytes,
+                        src_bytes + static_cast<std::size_t>(idx) * src_frame_bytes,
+                        src_frame_bytes);
+        }
+        return true;
+    });
+}
+
 void WakeAllAndroidLoopers(const ThunkTable& thunks) noexcept {
     android::WakeAllLoopersForTable(thunks);
+    android::audio::StopAllAAudioStreamsForTable(thunks);
+}
+
+void CleanupAndroidLooperThreadExit(const ThunkTable& thunks, GuestAddr tpidr_el0) noexcept {
+    android::CleanupLooperThreadExitForTable(thunks, tpidr_el0);
 }
 
 void SetAndroidWindowSize(ThunkTable& thunks, std::uint32_t width, std::uint32_t height) noexcept {
@@ -154,7 +216,10 @@ void RegisterAndroidAndGraphicsShims(ThunkTable& thunks, const AndroidShimConfig
         }, false, 4);
     }
 
-    // 6. Modular stateful EGL 1.5 + GLESv2/ES 3.0 Host Thunk bridge + PIC ARM64 shadow fast-paths.
+    // 6. Real libaaudio.so NDK audio shims (WASAPI shared event-driven or silent null-sink).
+    android::audio::RegisterAAudioShims(thunks, cfg);
+
+    // 7. Modular stateful EGL 1.5 + GLESv2/ES 3.0 Host Thunk bridge + PIC ARM64 shadow fast-paths.
     graphics::RegisterGraphicsShims(thunks, cfg);
     arm64_inline::RegisterInlineGl(thunks);
 }

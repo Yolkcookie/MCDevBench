@@ -134,7 +134,7 @@ struct Win32SurfaceWindow {
     void SetPointerCapture(bool captured) noexcept {
         if (IsOffscreen()) captured = false;
         pointer_capture.SetDesiredCapture(captured);
-        if (IsUiThread()) pointer_capture.SyncOnUiThread(hwnd);
+        if (IsUiThread()) SyncPointerCaptureOnUiThread();
     }
 
     [[nodiscard]] bool IsPointerCaptured() const noexcept { return pointer_capture.IsCaptured(); }
@@ -149,6 +149,7 @@ struct Win32SurfaceWindow {
     }
     [[nodiscard]] bool IsTextInputActive() const noexcept { return desired_text_input_.load(std::memory_order_acquire); }
     [[nodiscard]] bool IsUiThread() const noexcept { return ui_thread_id != 0 && ::GetCurrentThreadId() == ui_thread_id; }
+    [[nodiscard]] bool IsFullscreen() const noexcept { return is_fullscreen_.load(std::memory_order_acquire); }
 
     void SetParked(bool parked) noexcept {
         desired_parked_.store(parked, std::memory_order_release);
@@ -172,6 +173,7 @@ struct Win32SurfaceWindow {
         if (IsUiThread()) SyncTextInputOnUiThread();
     }
 
+
     void SetLogicalSize(std::uint32_t w, std::uint32_t h) noexcept {
         if (w > 0) width.store(w, std::memory_order_relaxed);
         if (h > 0) height.store(h, std::memory_order_relaxed);
@@ -190,6 +192,44 @@ struct Win32SurfaceWindow {
         title_dirty_.store(true, std::memory_order_release);
     }
 
+    void ToggleFullscreenOnUiThread() noexcept {
+        if (!hwnd || !IsUiThread()) return;
+        constexpr DWORD kStateMask = static_cast<DWORD>(WS_MAXIMIZE | WS_MINIMIZE);
+        const DWORD style = static_cast<DWORD>(::GetWindowLongW(hwnd, GWL_STYLE));
+        if (!is_fullscreen_.load(std::memory_order_relaxed)) {
+            saved_placement_.length = sizeof(saved_placement_);
+            RECT mrc{};
+            if (::GetWindowPlacement(hwnd, &saved_placement_) == FALSE || !QueryMonitorRect(hwnd, mrc)) return;
+            saved_window_style_ = style;
+            is_fullscreen_.store(true, std::memory_order_release);
+            const DWORD fs_style = (style & ~(static_cast<DWORD>(WS_OVERLAPPEDWINDOW) | kStateMask)) |
+                                   static_cast<DWORD>(WS_POPUP) | static_cast<DWORD>(WS_VISIBLE);
+            ::SetWindowLongW(hwnd, GWL_STYLE, static_cast<LONG>(fs_style));
+            ::SetWindowPos(hwnd, HWND_TOP, mrc.left, mrc.top, mrc.right - mrc.left, mrc.bottom - mrc.top,
+                           SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        } else {
+            is_fullscreen_.store(false, std::memory_order_release);
+            const DWORD restore_style = (saved_window_style_ != 0)
+                ? ((saved_window_style_ & ~(static_cast<DWORD>(WS_POPUP) | kStateMask)) |
+                   static_cast<DWORD>(WS_OVERLAPPEDWINDOW) | static_cast<DWORD>(WS_VISIBLE))
+                : static_cast<DWORD>(WS_OVERLAPPEDWINDOW | WS_VISIBLE);
+            ::SetWindowLongW(hwnd, GWL_STYLE, static_cast<LONG>(restore_style));
+            (void)::SetWindowPlacement(hwnd, &saved_placement_);
+            ::SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                           SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        }
+        RECT cr{};
+        if (::GetClientRect(hwnd, &cr) && cr.right > cr.left && cr.bottom > cr.top) {
+            const auto cw = static_cast<std::uint32_t>(cr.right - cr.left);
+            const auto ch = static_cast<std::uint32_t>(cr.bottom - cr.top);
+            if (width.load(std::memory_order_relaxed) != cw || height.load(std::memory_order_relaxed) != ch) {
+                SetLogicalSize(cw, ch);
+                input_queue.Push(DesktopInputEvent{.kind = DesktopInputKind::WindowResize, .width = cw, .height = ch});
+            }
+        }
+        ReclipPointerOnUiThread(hwnd);
+    }
+
     static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         auto* self = reinterpret_cast<Win32SurfaceWindow*>(::GetWindowLongPtrW(h, GWLP_USERDATA));
         if (msg == WM_NCCREATE) {
@@ -197,18 +237,40 @@ struct Win32SurfaceWindow {
             ::SetWindowLongPtrW(h, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
             return TRUE;
         }
+        if (!self && msg == WM_CLOSE) {
+            ::DestroyWindow(h);
+            return 0;
+        }
         if (self) {
             if (msg == WM_SYSCOMMAND && (wp & 0xFFF0U) == SC_KEYMENU) {
                 if (lp == static_cast<LPARAM>(VK_SPACE)) {
+                    const bool was_captured = self->pointer_capture.IsCaptured();
                     self->pointer_capture.ForceReleaseOnUiThread();
+                    if (was_captured) self->input_queue.FlushHeldButtons(h, true);
                 } else {
                     return 0;
                 }
             }
+            if (msg == WM_KEYDOWN && wp == VK_F11 &&
+                !self->input_queue.IsTextInputActive() && !self->input_queue.IsImeComposing()) {
+                if ((lp & (1LL << 30)) == 0) self->ToggleFullscreenOnUiThread();
+                self->swallow_f11_keyup_ = true;
+                return 0;
+            }
+            if (msg == WM_KEYUP && wp == VK_F11 && self->swallow_f11_keyup_) { self->swallow_f11_keyup_ = false; return 0; }
+            if (msg == WM_SYSKEYDOWN && wp == VK_RETURN && ((lp & (1LL << 29)) != 0) && !self->input_queue.IsImeComposing()) {
+                if ((lp & (1LL << 30)) == 0) self->ToggleFullscreenOnUiThread();
+                self->swallow_return_keyup_ = true;
+                return 0;
+            }
+            if ((msg == WM_SYSKEYUP || msg == WM_KEYUP) && wp == VK_RETURN && self->swallow_return_keyup_) { self->swallow_return_keyup_ = false; return 0; }
+            if (msg == WM_SYSCHAR && wp == VK_RETURN && ((lp & (1LL << 29)) != 0)) return 0;
+            if (msg == WM_KILLFOCUS) { self->swallow_f11_keyup_ = false; self->swallow_return_keyup_ = false; }
             if (msg == WM_IME_STARTCOMPOSITION && self->input_queue.IsTextInputActive()) {
                 Win32Imm32::PositionCandidate(h);
             }
             const bool handled = self->input_queue.HandleMessage(h, msg, wp, lp, &self->pointer_capture);
+            if ((msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP) && handled) return TRUE;
             if ((msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) &&
                 (wp == VK_MENU || wp == VK_LMENU || wp == VK_RMENU) && handled) {
                 return 0;
@@ -216,12 +278,22 @@ struct Win32SurfaceWindow {
             if (msg == WM_CHAR && handled) return 0;
             if (msg == WM_ERASEBKGND) return 1;
             if (msg == WM_CLOSE) {
-                self->loading_overlay.DestroyOnUiThread(); self->pointer_capture.ForceReleaseOnUiThread();
-                self->open.store(false); ::DestroyWindow(h); return 0;
+                self->loading_overlay.DestroyOnUiThread();
+                self->pointer_capture.ForceReleaseOnUiThread();
+                self->open.store(false, std::memory_order_release);
+                // Hide immediately for responsive UX, but keep HWND/HDC valid until GPU threads stop.
+                (void)::ShowWindow(h, SW_HIDE);
+                return 0;
             }
             if (msg == WM_DESTROY) {
-                self->loading_overlay.DestroyOnUiThread(); self->pointer_capture.ForceReleaseOnUiThread();
-                self->open.store(false); return 0;
+                self->loading_overlay.DestroyOnUiThread();
+                self->pointer_capture.ForceReleaseOnUiThread();
+                self->open.store(false, std::memory_order_release);
+                if (self->hwnd == h) {
+                    self->hwnd = nullptr;
+                    self->hdc = nullptr;
+                }
+                return 0;
             }
             if (msg == WM_SIZE) {
                 const std::uint32_t w = LOWORD(lp), hgt = HIWORD(lp);
@@ -229,14 +301,22 @@ struct Win32SurfaceWindow {
                     self->width.store(w, std::memory_order_relaxed);
                     self->height.store(hgt, std::memory_order_relaxed);
                 }
-                self->pointer_capture.ReclipIfCapturedOnUiThread(h);
+                self->ReclipPointerOnUiThread(h);
                 self->loading_overlay.SyncOnUiThread(h, self->parked_.load(std::memory_order_acquire), false);
             }
             if (msg == WM_MOVE) {
-                self->pointer_capture.ReclipIfCapturedOnUiThread(h);
+                self->ReclipPointerOnUiThread(h);
                 self->loading_overlay.SyncOnUiThread(h, self->parked_.load(std::memory_order_acquire), false);
             }
             if (msg == WM_DPICHANGED && lp != 0) {
+                if (self->is_fullscreen_.load(std::memory_order_acquire)) {
+                    RECT mrc{};
+                    if (QueryMonitorRect(h, mrc)) {
+                        ::SetWindowPos(h, HWND_TOP, mrc.left, mrc.top, mrc.right - mrc.left, mrc.bottom - mrc.top,
+                                       SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                    }
+                    return 0;
+                }
                 const auto* rc = reinterpret_cast<const RECT*>(lp);
                 ::SetWindowPos(h, nullptr, rc->left, rc->top,
                                rc->right - rc->left, rc->bottom - rc->top,
@@ -312,7 +392,7 @@ struct Win32SurfaceWindow {
         if (!IsUiThread()) return open.load(std::memory_order_acquire);
         SyncParkedOnUiThread();
         SyncParkedSizeOnUiThread();
-        pointer_capture.SyncOnUiThread(hwnd);
+        SyncPointerCaptureOnUiThread();
         SyncTextInputOnUiThread();
         if (title_dirty_.load(std::memory_order_acquire) &&
             title_dirty_.exchange(false, std::memory_order_acq_rel)) {
@@ -332,21 +412,61 @@ struct Win32SurfaceWindow {
     }
 
     void Destroy() noexcept {
-        if (hwnd && !IsUiThread()) {
-            pointer_capture.SetDesiredCapture(false);
-            open.store(false, std::memory_order_release);
-            (void)::PostMessageW(hwnd, WM_CLOSE, 0, 0);
-            return;
+        if (hwnd) {
+            const DWORD win_tid = ::GetWindowThreadProcessId(hwnd, nullptr);
+            const bool on_win_thread = IsUiThread() || (win_tid != 0 && win_tid == ::GetCurrentThreadId());
+            if (!on_win_thread) {
+                const HWND h = hwnd;
+                pointer_capture.SetDesiredCapture(false);
+                open.store(false, std::memory_order_release);
+                // Detach GWLP_USERDATA then send synchronous WM_CLOSE so any in-flight WndProc finishes
+                // before clearing hwnd/hdc/ui_thread_id or returning to ~Win32SurfaceWindow().
+                ::SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+                (void)::ShowWindowAsync(h, SW_HIDE);
+                if (::IsWindow(h)) (void)::SendMessageW(h, WM_CLOSE, 0, 0);
+                hwnd = nullptr;
+                hdc = nullptr;
+                ui_thread_id = 0;
+                return;
+            }
         }
         loading_overlay.DestroyOnUiThread();
         pointer_capture.ForceReleaseOnUiThread();
-        if (hdc && hwnd) { ::ReleaseDC(hwnd, hdc); hdc = nullptr; }
-        if (hwnd) { ::DestroyWindow(hwnd); hwnd = nullptr; }
+        if (hdc && hwnd) ::ReleaseDC(hwnd, hdc);
+        hdc = nullptr;
+        if (hwnd) {
+            const HWND h = hwnd;
+            hwnd = nullptr;
+            ::DestroyWindow(h);
+        }
         ui_thread_id = 0;
         open.store(false, std::memory_order_release);
     }
 
 private:
+    static bool QueryMonitorRect(HWND h, RECT& out) noexcept {
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        HMONITOR mon = ::MonitorFromWindow(h, MONITOR_DEFAULTTOPRIMARY);
+        if (!mon || ::GetMonitorInfoW(mon, &mi) == FALSE) return false;
+        out = mi.rcMonitor;
+        return true;
+    }
+
+    void ReclipPointerOnUiThread(HWND h) noexcept {
+        const bool was_captured = pointer_capture.IsCaptured();
+        pointer_capture.ReclipIfCapturedOnUiThread(h);
+        if (was_captured && !pointer_capture.IsCaptured()) input_queue.FlushHeldButtons(h, true);
+    }
+
+    void SyncPointerCaptureOnUiThread() noexcept {
+        const bool was_captured = pointer_capture.IsCaptured();
+        pointer_capture.SyncOnUiThread(hwnd);
+        if (was_captured != pointer_capture.IsCaptured()) {
+            input_queue.FlushHeldButtons(hwnd, was_captured);
+        }
+    }
+
     void SyncParkedOnUiThread() noexcept {
         if (!hwnd || !parked_dirty_.exchange(false, std::memory_order_acq_rel)) return;
         const bool target = desired_parked_.load(std::memory_order_acquire);
@@ -421,7 +541,6 @@ private:
         ::SetWindowPos(hwnd, HWND_BOTTOM, vx + vw + 160, vy + 80,
                        box.right - box.left, box.bottom - box.top, SWP_NOACTIVATE | SWP_NOZORDER);
     }
-
     void SyncTextInputOnUiThread() noexcept {
         if (!hwnd || !text_input_dirty_.exchange(false, std::memory_order_acq_rel)) return;
         const bool active = desired_text_input_.load(std::memory_order_acquire);
@@ -438,9 +557,16 @@ private:
     std::atomic<bool> desired_parked_{false};
     std::atomic<bool> parked_dirty_{false};
     std::atomic<std::uint32_t> pending_parked_w_{1280}, pending_parked_h_{720};
-    std::atomic<bool> parked_size_dirty_{false}, desired_text_input_{false}, text_input_dirty_{false};
+    std::atomic<bool> parked_size_dirty_{false};
+    std::atomic<bool> desired_text_input_{false};
+    std::atomic<bool> text_input_dirty_{false};
+    std::atomic<bool> is_fullscreen_{false};
     RECT saved_normal_rect_{0, 0, 0, 0};
     bool applied_text_input_ = false;
+    bool swallow_f11_keyup_ = false;
+    bool swallow_return_keyup_ = false;
+    DWORD saved_window_style_ = 0;
+    WINDOWPLACEMENT saved_placement_{};
 };
 
 } // namespace nemc::thunk::graphics::detail

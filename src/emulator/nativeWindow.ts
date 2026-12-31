@@ -13,6 +13,7 @@ export interface ManageEmulatorWindowsResult {
     parked: boolean;
     stopRequested: boolean;
     hideRequested: boolean;
+    reloadWorldRequested: boolean;
 }
 
 export interface EmulatorNativeInputEvent {
@@ -77,6 +78,7 @@ export async function manageEmulatorWindowsNative(
             parked: Boolean(parsed.parked),
             stopRequested: Boolean(parsed.stopRequested),
             hideRequested: Boolean(parsed.hideRequested),
+            reloadWorldRequested: Boolean(parsed.reloadWorldRequested),
         };
     } catch {
         return null;

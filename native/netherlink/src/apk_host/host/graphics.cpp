@@ -115,6 +115,9 @@ namespace apk {
         Module                        gl, egl;
         std::unique_ptr<Window>       window;
         int                           forcedInterval = -1, requestedInterval = 1, activeSwapInterval = -2;
+        uint64_t                      lastSwapGameNs = 0;
+        uint64_t                      cachedFramePeriodNs = 16'666'667ULL;
+        FrameMeter::Clock::time_point lastHzRefresh{};
         FrameMeter::Clock::time_point lastParkedSwap{};
         FrameMeter::Clock::time_point lastTitle{};
         unsigned                      lastSwap{};
@@ -125,9 +128,11 @@ namespace apk {
         std::atomic<int64_t>          liveCaptureUntilMs{0};
         FrameMeter::Clock::time_point lastLiveReadback{};
         uint64_t                      liveFrameSeq = 0;
+        int64_t                       latestLiveFrameMs = 0;
         Graphics::RawGlFrame          latestLiveFrame;
         std::map<Addr, void*>         handles{{0, nullptr}};
         EGLDisplay                    display{};
+        EGLSurface                    windowSurface{};
         Symbols                       strings;
         struct ClientArray {
             GLuint buffer;
@@ -135,6 +140,9 @@ namespace apk {
             size_t size;
         };
         std::map<std::pair<GLuint, GLuint>, ClientArray> client;
+        GLuint                                           boundVao           = 0;
+        GLuint                                           boundArrayBuffer   = 0;
+        std::unordered_map<GLuint, GLuint>               vaoElementBuffer;
         std::map<Addr, GLsync>                           syncs;
         std::map<GLuint, std::pair<Addr, size_t>>        readbacks;
         std::set<GLenum>                                 errors;
@@ -204,6 +212,13 @@ namespace apk {
         if (windowed) driver->window = std::make_unique<Window>(startParked);
     }
     Window* Graphics::nativeWindow() const { return driver->window.get(); }
+    void    Graphics::invalidateLiveFrame() {
+        std::lock_guard lk(driver->liveFrameMutex);
+        driver->latestLiveFrame.rgbaBottomUp.clear();
+        driver->latestLiveFrame.width  = 0;
+        driver->latestLiveFrame.height = 0;
+        driver->latestLiveFrameMs      = 0;
+    }
     bool    Graphics::requestLiveFrame(RawGlFrame& out, uint64_t afterSeq, uint32_t timeoutMs) {
         const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                                FrameMeter::Clock::now().time_since_epoch()
@@ -212,12 +227,22 @@ namespace apk {
         driver->liveCaptureUntilMs.store(nowMs + std::max<int64_t>(550, timeoutMs + 250), std::memory_order_release);
 
         std::unique_lock lk(driver->liveFrameMutex);
-        if (driver->latestLiveFrame.seq > afterSeq && !driver->latestLiveFrame.rgbaBottomUp.empty()) {
+        uint64_t         wantSeq = afterSeq;
+        if (afterSeq == 0 && !driver->latestLiveFrame.rgbaBottomUp.empty()) {
+            const bool staleAge  = (nowMs - driver->latestLiveFrameMs) > 60;
+            const bool staleSize = driver->window
+                                && (std::abs(driver->latestLiveFrame.width - layout.width) > 2
+                                    || std::abs(driver->latestLiveFrame.height - layout.height) > 2);
+            if (staleAge || staleSize) {
+                wantSeq = driver->latestLiveFrame.seq;
+            }
+        }
+        if (driver->latestLiveFrame.seq > wantSeq && !driver->latestLiveFrame.rgbaBottomUp.empty()) {
             out = driver->latestLiveFrame;
             return true;
         }
         driver->liveFrameCv.wait_for(lk, std::chrono::milliseconds(timeoutMs), [&] {
-            return driver->latestLiveFrame.seq > afterSeq && !driver->latestLiveFrame.rgbaBottomUp.empty();
+            return driver->latestLiveFrame.seq > wantSeq && !driver->latestLiveFrame.rgbaBottomUp.empty();
         });
         if (driver->latestLiveFrame.seq > 0 && !driver->latestLiveFrame.rgbaBottomUp.empty()) {
             out = driver->latestLiveFrame;
@@ -239,7 +264,8 @@ namespace apk {
         std::cout << std::format(
             "frames={} fps={:.2f} p50_ms={:.2f} p95_ms={:.2f} p99_ms={:.2f} worst_ms={:.2f} draws={} "
             "exits_per_frame={} insns_per_frame={} compiled={} hot_samples={} shared_hits={} jit_ms={:.2f} "
-            "pairs_per_frame={:.1f} worker_insns_per_frame={} overlap_ms={:.2f} "
+            "join_ms={:.2f} pairs_per_frame={:.1f} relocks_per_frame={:.1f} worker_insns_per_frame={} "
+            "triples_per_frame={:.1f} third_insns_per_frame={} overlap_ms={:.2f} "
             "swap_ms={:.3f} within_60hz_pct={:.1f} within_80hz_pct={:.1f} last_half_fps={:.2f} last_half_p95_ms={:.2f} "
             "last_half_80hz_pct={:.1f} guest_ms={:.2f} wall_ms={:.2f} surface={} interval={}\n",
             meter.target(),
@@ -255,8 +281,12 @@ namespace apk {
             measuredCounters[2],
             measuredCounters[3],
             std::chrono::duration<double, std::milli>(cpuTime).count() / meter.target(),
+            std::chrono::duration<double, std::milli>(joinTime).count() / meter.target(),
             double(pairedRuns) / meter.target(),
+            double(pairedRelocks) / meter.target(),
             workerInsns / meter.target(),
+            double(tripleRuns) / meter.target(),
+            thirdInsns / meter.target(),
             std::chrono::duration<double, std::milli>(overlapTime).count() / meter.target(),
             std::chrono::duration<double, std::milli>(driver->swapTime).count() / meter.target(),
             summary.onBudgetPercent,
@@ -283,6 +313,8 @@ namespace apk {
             GL(glBindTexture)(a, b);
             break;
         case Scalar::buffer:
+            if (a == GL_ARRAY_BUFFER) driver->boundArrayBuffer = b;
+            else if (a == GL_ELEMENT_ARRAY_BUFFER) driver->vaoElementBuffer[driver->boundVao] = b;
             GL(glBindBuffer)(a, b);
             break;
         case Scalar::parameter:
@@ -302,6 +334,31 @@ namespace apk {
             break;
         case Scalar::disable:
             GL(glDisable)(a);
+            break;
+        case Scalar::vao:
+            driver->boundVao = a;
+            GL(glBindVertexArray)(a);
+            break;
+        case Scalar::enableAttrib:
+            GL(glEnableVertexAttribArray)(a);
+            break;
+        case Scalar::disableAttrib:
+            GL(glDisableVertexAttribArray)(a);
+            break;
+        case Scalar::blendFunc:
+            GL(glBlendFunc)(a, b);
+            break;
+        case Scalar::blendEqSeparate:
+            GL(glBlendEquationSeparate)(a, b);
+            break;
+        case Scalar::frontFace:
+            GL(glFrontFace)(a);
+            break;
+        case Scalar::bindRenderbuffer:
+            GL(glBindRenderbuffer)(a, b);
+            break;
+        case Scalar::stencilMaskSeparate:
+            GL(glStencilMaskSeparate)(a, b);
             break;
         }
     }
@@ -372,6 +429,7 @@ namespace apk {
                              : EGL(eglCreatePbufferSurface)(display, handles.at(b), attrs);
             if (!surface)
                 throw std::runtime_error(std::format("EGL surface creation failed: {:#x}", EGL(eglGetError)()));
+            if (driver->window) driver->windowSurface = surface;
             EGLint width = 0, height = 0;
             if (!EGL(eglQuerySurface)(display, surface, EGL_WIDTH, &width)
                 || !EGL(eglQuerySurface)(display, surface, EGL_HEIGHT, &height) || width <= 0 || height <= 0)
@@ -382,6 +440,14 @@ namespace apk {
             return handle(surface);
         }
         if (n == "eglGetConfigAttrib" || n == "eglQueryContext" || n == "eglQuerySurface") {
+            if (n == "eglQuerySurface" && driver->window && driver->windowSurface
+                && handles.at(b) == driver->windowSurface && (C == EGL_WIDTH || C == EGL_HEIGHT)) {
+                const int liveVal = (C == EGL_WIDTH) ? layout.width : layout.height;
+                if (liveVal > 0) {
+                    h.put(d, liveVal);
+                    return EGL_TRUE;
+                }
+            }
             int  value = 0;
             auto call  = n == "eglGetConfigAttrib" ? EGL(eglGetConfigAttrib)
                        : n == "eglQueryContext"    ? EGL(eglQueryContext)
@@ -394,11 +460,15 @@ namespace apk {
             return handle(EGL(eglCreateContext)(handles.at(a), handles.at(b), handles.at(c), attributes(h, d).data()));
         if (n == "eglMakeCurrent") {
             auto ok = EGL(eglMakeCurrent)(handles.at(a), handles.at(b), handles.at(c), handles.at(d));
+            if (ok) {
+                driver->boundVao         = 0;
+                driver->boundArrayBuffer = 0;
+                driver->vaoElementBuffer.clear();
+            }
             if (ok && b) {
-                const bool offscreen = driver->window && driver->window->isOffscreen();
-                const int  desired   = driver->forcedInterval >= 0
-                                         ? driver->forcedInterval
-                                         : (offscreen ? 0 : driver->requestedInterval);
+                const int desired = driver->forcedInterval >= 0
+                                      ? driver->forcedInterval
+                                      : (driver->window ? 0 : driver->requestedInterval);
                 if (desired >= 0) {
                     if (driver->forcedInterval >= 0 && !EGL(eglSwapInterval)(handles.at(a), desired)) {
                         throw std::runtime_error("cannot set swap interval");
@@ -413,13 +483,17 @@ namespace apk {
             return ok;
         }
         if (n == "eglDestroyContext") return EGL(eglDestroyContext)(handles.at(a), handles.at(b));
-        if (n == "eglDestroySurface") return EGL(eglDestroySurface)(handles.at(a), handles.at(b));
+        if (n == "eglDestroySurface") {
+            if (driver->windowSurface && handles.at(b) == driver->windowSurface) {
+                driver->windowSurface = nullptr;
+            }
+            return EGL(eglDestroySurface)(handles.at(a), handles.at(b));
+        }
         if (n == "eglSwapInterval") {
-            const bool offscreen = driver->window && driver->window->isOffscreen();
-            const int  actual    = driver->forcedInterval >= 0
-                                     ? driver->forcedInterval
-                                     : (offscreen ? 0 : int(B));
-            auto       ok      = EGL(eglSwapInterval)(handles.at(a), actual);
+            const int actual = driver->forcedInterval >= 0
+                                 ? driver->forcedInterval
+                                 : (driver->window ? 0 : int(B));
+            auto      ok     = EGL(eglSwapInterval)(handles.at(a), actual);
             if (ok) {
                 driver->requestedInterval  = int(B);
                 driver->activeSwapInterval = actual;
@@ -430,11 +504,13 @@ namespace apk {
         if (n == "eglWaitClient") return EGL(eglWaitClient)();
         if (n == "eglGetError") return EGL(eglGetError)();
         if (n == "eglSwapBuffers") {
-            for (int i = 0; i < 16; i++) {
-                auto err = GL(glGetError)();
-                if (!err) break;
-                if (err == GL_OUT_OF_MEMORY || i == 15) throw std::runtime_error("guest GL failure");
-                driver->errors.insert(err);
+            if (capture || measuring || (swaps & 63u) == 0u) {
+                for (int i = 0; i < 16; i++) {
+                    auto err = GL(glGetError)();
+                    if (!err) break;
+                    if (err == GL_OUT_OF_MEMORY || i == 15) throw std::runtime_error("guest GL failure");
+                    driver->errors.insert(err);
+                }
             }
             if (layout.left || layout.bottom || layout.drawWidth != layout.width
                 || layout.drawHeight != layout.height) {
@@ -491,9 +567,15 @@ namespace apk {
                     && (driver->liveFrameSeq == 0
                         || (nowSteady - driver->lastLiveReadback) >= std::chrono::milliseconds(26))) {
                     int surfW = 0, surfH = 0;
-                    if (EGL(eglQuerySurface)(handles.at(a), handles.at(b), EGL_WIDTH, &surfW)
-                        && EGL(eglQuerySurface)(handles.at(a), handles.at(b), EGL_HEIGHT, &surfH) && surfW > 0
-                        && surfH > 0 && uint64_t(surfW) * uint64_t(surfH) <= (16ull << 20)) {
+                    const bool hasSurfSize = EGL(eglQuerySurface)(handles.at(a), handles.at(b), EGL_WIDTH, &surfW)
+                                          && EGL(eglQuerySurface)(handles.at(a), handles.at(b), EGL_HEIGHT, &surfH)
+                                          && surfW > 0 && surfH > 0
+                                          && uint64_t(surfW) * uint64_t(surfH) <= (16ull << 20);
+                    // 跳过窗口缩放后 ANGLE 交换链尚未重建完成的过渡帧，避免回读尺寸错位或残缺画面
+                    const bool sizeAligned = !driver->window
+                                          || (std::abs(surfW - layout.width) <= 2
+                                              && std::abs(surfH - layout.height) <= 2);
+                    if (hasSurfSize && sizeAligned) {
                         const auto prevPack  = driver->getInt(GL_PIXEL_PACK_BUFFER_BINDING);
                         const auto prevRead  = driver->getInt(GL_READ_FRAMEBUFFER_BINDING);
                         const auto prevAlign = driver->getInt(GL_PACK_ALIGNMENT);
@@ -516,30 +598,17 @@ namespace apk {
                             driver->latestLiveFrame.width        = surfW;
                             driver->latestLiveFrame.height       = surfH;
                             driver->latestLiveFrame.rgbaBottomUp = std::move(temp);
+                            driver->latestLiveFrameMs            = nowMs;
                         }
                         driver->liveFrameCv.notify_all();
                     }
                 }
             }
-            // 后台离屏停泊模式绕开 DWM 对离屏窗口的 20fps 垂直同步降频；一旦内嵌进屏幕内标签页则自动启用原生显示器 VSync
+            // 窗口模式下使用非阻塞 eglSwapInterval(0) + 协作式 Guest 帧节拍器：
+            // 避免宿主主线程在 D3D11 Present VSync 等待里阻塞整个虚拟机，把帧间剩余时间全部释放给本地服务端 Server Thread 与 UI 线程结算挖方块和界面加载
             if (driver->window && driver->forcedInterval < 0) {
-                const bool offscreen = driver->window->isOffscreen();
-                const int  desired   = offscreen ? 0 : driver->requestedInterval;
-                if (desired != driver->activeSwapInterval && EGL(eglSwapInterval)(handles.at(a), desired)) {
-                    driver->activeSwapInterval = desired;
-                }
-                if (offscreen && h.gameTime.realtime()) {
-                    constexpr auto kTargetFrame = std::chrono::microseconds(16600);
-                    const auto     nowBefore    = FrameMeter::Clock::now();
-                    if (driver->lastParkedSwap.time_since_epoch().count() != 0) {
-                        const auto elapsed = nowBefore - driver->lastParkedSwap;
-                        if (elapsed < kTargetFrame) {
-                            std::this_thread::sleep_for(kTargetFrame - elapsed);
-                        }
-                    }
-                    driver->lastParkedSwap = FrameMeter::Clock::now();
-                } else {
-                    driver->lastParkedSwap = {};
+                if (driver->activeSwapInterval != 0 && EGL(eglSwapInterval)(handles.at(a), 0)) {
+                    driver->activeSwapInterval = 0;
                 }
             }
             auto before = measuring ? FrameMeter::Clock::now() : FrameMeter::Clock::time_point{};
@@ -547,6 +616,29 @@ namespace apk {
             if (measuring) driver->swapTime += FrameMeter::Clock::now() - before;
             if (!ok) throw std::runtime_error(std::format("eglSwapBuffers failed: {:#x}", EGL(eglGetError)()));
             ++swaps;
+            // 仅在窗口停泊于屏幕外不可见（offscreen）时按 60Hz 协作休眠省电；
+            // 屏幕内可见窗口游玩时不人为休眠主渲染线程（与 nemc-dev-runner 对齐），消除帧节拍追赶抖动与主线程睡眠掉帧
+            if (driver->window && driver->forcedInterval < 0 && h.isRealtimeMode() && !measuring
+                && driver->window->isOffscreen()) {
+                constexpr uint64_t targetNs = 16'600'000ULL;
+                const uint64_t     nowGame  = h.nowGameNs();
+                if (driver->lastSwapGameNs != 0 && nowGame < driver->lastSwapGameNs + targetNs) {
+                    const uint64_t waitNs = (driver->lastSwapGameNs + targetNs) - nowGame;
+                    driver->lastSwapGameNs += targetNs;
+                    const bool pendingInput = driver->window->input.hasPending();
+                    if (!pendingInput && h.currentThreadIndex() == 1 && waitNs > 150'000ULL) {
+                        h.sleepFramePacer(std::min<uint64_t>(waitNs, 25'000'000ULL));
+                    }
+                } else {
+                    driver->lastSwapGameNs = nowGame;
+                }
+            } else {
+                driver->lastSwapGameNs = 0;
+                // 单路兼容模式提交完整帧后，若服务端线程已就绪则立即让出当前切片，防止渲染连续霸占 CPU 饿死方块/实体逻辑
+                if (h.isRealtimeMode() && h.currentThreadIndex() == 1) {
+                    h.yieldForServerIfSingleLane();
+                }
+            }
             if (driver->window) {
                 auto now = FrameMeter::Clock::now();
                 if (swaps == 1) {
@@ -679,7 +771,11 @@ namespace apk {
         INVOKE(glLinkProgram, A)
         INVOKE(glDeleteShader, A)
         INVOKE(glDeleteProgram, A)
-        INVOKE(glBindVertexArray, A)
+        if (n == "glBindVertexArray") {
+            driver->boundVao = A;
+            GL(glBindVertexArray)(A);
+            return 0;
+        }
         INVOKE(glEnableVertexAttribArray, A)
         INVOKE(glDisableVertexAttribArray, A)
         INVOKE(glFramebufferTexture2D, A, B, C, D, int(x[4]))
@@ -706,6 +802,27 @@ namespace apk {
                 h.write(b, ids.data(), a * 4);
             } else {
                 h.read(b, ids.data(), a * 4);
+                if (n == "glDeleteBuffers") {
+                    for (GLuint id : ids) {
+                        if (!id) continue;
+                        if (driver->boundArrayBuffer == id) driver->boundArrayBuffer = 0;
+                        for (auto it = driver->vaoElementBuffer.begin(); it != driver->vaoElementBuffer.end();) {
+                            if (it->second == id) it = driver->vaoElementBuffer.erase(it);
+                            else ++it;
+                        }
+                    }
+                } else if (n == "glDeleteVertexArrays") {
+                    for (GLuint id : ids) {
+                        if (!id) continue;
+                        if (driver->boundVao == id) driver->boundVao = 0;
+                        driver->vaoElementBuffer.erase(id);
+                        for (auto it = driver->client.lower_bound({id, 0});
+                             it != driver->client.end() && it->first.first == id;) {
+                            if (it->second.buffer) GL(glDeleteBuffers)(1, &it->second.buffer);
+                            it = driver->client.erase(it);
+                        }
+                    }
+                }
                 del(A, ids.data());
             }
             return 0;
@@ -880,13 +997,39 @@ namespace apk {
             || name == "glClear" || name == "glClearStencil" || name == "glBlendFuncSeparate"
             || name == "glBindFramebuffer" || name == "glViewport" || name == "glScissor" || name == "glDrawElements"
             || name == "glDrawArrays" || name == "glVertexAttribPointer" || name == "glBufferData"
-            || name == "glBufferSubData" || name.starts_with("glUniformMatrix")
+            || name == "glBufferSubData" || name == "glGetError" || name == "glPixelStorei"
+            || name == "eglSwapInterval"
+            || name.starts_with("glUniformMatrix")
             || (name.starts_with("glUniform") && (name.ends_with("fv") || name.ends_with("iv")));
     }
 
     Addr Graphics::stream(Host& h, const string& n, const uint64_t* x) {
         Addr b = x[1], c = x[2], d = x[3];
         auto A = GLuint(x[0]), B = GLuint(b), C = GLuint(c), D = GLuint(d);
+
+        if (n == "eglSwapInterval") {
+            const auto dit = driver->handles.find(x[0]);
+            if (dit == driver->handles.end()) return 0;
+            const int actual = driver->forcedInterval >= 0
+                                 ? driver->forcedInterval
+                                 : (driver->window ? 0 : int(B));
+            driver->requestedInterval = int(B);
+            if (driver->activeSwapInterval == actual) return 1;
+            const auto ok = EGL(eglSwapInterval)(dit->second, actual);
+            if (ok) driver->activeSwapInterval = actual;
+            return ok;
+        }
+        if (n == "glGetError") {
+            if (!driver->errors.empty()) return driver->errors.extract(driver->errors.begin()).value();
+            if (!capture && !measuring && h.isRealtimeMode()) return 0;
+            return GL(glGetError)();
+        }
+        if (n == "glPixelStorei") {
+            if ((A == GL_PACK_ROW_LENGTH || A == GL_PACK_SKIP_ROWS || A == GL_PACK_SKIP_PIXELS) && B)
+                throw std::runtime_error("non-contiguous pixel packing");
+            GL(glPixelStorei)(A, B);
+            return 0;
+        }
 
         if (n == "glViewport" || n == "glScissor") {
             auto set  = n == "glViewport" ? GL(glViewport) : GL(glScissor);
@@ -991,10 +1134,10 @@ namespace apk {
 #undef UNIFORM
         }
         if (n == "glVertexAttribPointer") {
-            auto key     = std::pair(GLuint(driver->getInt(GL_VERTEX_ARRAY_BINDING)), A);
+            auto key     = std::pair(driver->boundVao, A);
             auto stride  = GLsizei(x[4]);
             auto address = x[5];
-            if (driver->getInt(GL_ARRAY_BUFFER_BINDING)) {
+            if (driver->boundArrayBuffer) {
                 if (address > maxBuffer) throw std::runtime_error("vertex offset out of bounds");
                 if (auto old = driver->client.find(key); old != driver->client.end()) {
                     GL(glDeleteBuffers)(1, &old->second.buffer);
@@ -1037,23 +1180,28 @@ namespace apk {
                 GL(glBindBuffer)(GL_ARRAY_BUFFER, array.buffer);
                 GL(glVertexAttribPointer)(A, B, C, GLboolean(D), stride, nullptr);
                 GL(glBindBuffer)(GL_ARRAY_BUFFER, 0);
+                driver->boundArrayBuffer = 0;
             }
             return 0;
         }
         if (n == "glDrawElements" || n == "glDrawArrays") {
+            const GLuint vao = driver->boundVao;
             if (!driver->client.empty()) {
-                auto vao  = GLuint(driver->getInt(GL_VERTEX_ARRAY_BINDING));
-                auto prev = driver->getInt(GL_ARRAY_BUFFER_BINDING);
-                for (auto& [key, array] : driver->client)
-                    if (key.first == vao) {
+                auto it = driver->client.lower_bound({vao, 0});
+                if (it != driver->client.end() && it->first.first == vao) {
+                    const GLuint prev = driver->boundArrayBuffer;
+                    bool         touched = false;
+                    for (; it != driver->client.end() && it->first.first == vao; ++it) {
+                        auto& [key, array] = *it;
                         GLint enabled{};
                         GL(glGetVertexAttribiv)(key.second, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &enabled);
                         if (!enabled) continue;
                         if (!array.size) {
-                            GL(glBindBuffer)(GL_ARRAY_BUFFER, prev);
+                            if (touched) GL(glBindBuffer)(GL_ARRAY_BUFFER, prev);
                             driver->errors.insert(GL_INVALID_OPERATION);
                             return 0;
                         }
+                        touched = true;
                         GL(glBindBuffer)(GL_ARRAY_BUFFER, array.buffer);
                         GL(glBufferData)(
                             GL_ARRAY_BUFFER,
@@ -1062,11 +1210,18 @@ namespace apk {
                             GL_STREAM_DRAW
                         );
                     }
-                GL(glBindBuffer)(GL_ARRAY_BUFFER, prev);
+                    if (touched) GL(glBindBuffer)(GL_ARRAY_BUFFER, prev);
+                }
             }
             if (n == "glDrawElements") {
-                if (!driver->getInt(GL_ELEMENT_ARRAY_BUFFER_BINDING) || d > maxBuffer)
-                    throw std::runtime_error("no element buffer");
+                GLuint ebo = 0;
+                if (auto eit = driver->vaoElementBuffer.find(vao); eit != driver->vaoElementBuffer.end()) {
+                    ebo = eit->second;
+                } else {
+                    ebo = GLuint(driver->getInt(GL_ELEMENT_ARRAY_BUFFER_BINDING));
+                    if (ebo) driver->vaoElementBuffer[vao] = ebo;
+                }
+                if (!ebo || d > maxBuffer) throw std::runtime_error("no element buffer");
                 GL(glDrawElements)(A, B, C, reinterpret_cast<void*>(d));
             } else GL(glDrawArrays)(A, B, C);
             ++draws;

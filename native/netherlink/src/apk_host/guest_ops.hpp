@@ -30,7 +30,46 @@ namespace guest {
         acos_float,
         tan_float,
         atan_float,
-        pow_float
+        pow_float,
+        exp_float,
+        exp2_float,
+        remainder_double,
+        parse_double,
+        string_copy,
+        padded_copy,
+        last_char,
+        ndk_weak_lock,
+        // 扩展单/双精度浮点数学快路径（兼容复杂 Python 模组与粒子高频运算）
+        log_float,
+        log2_float,
+        log10_float,
+        sqrt_float,
+        floor_float,
+        ceil_float,
+        fabs_float,
+        modf_float,
+        frexp_float,
+        sincos_double,
+        atan2_double,
+        sin_double,
+        cos_double,
+        asin_double,
+        acos_double,
+        tan_double,
+        atan_double,
+        pow_double,
+        scale_double,
+        exp_double,
+        exp2_double,
+        log_double,
+        log2_double,
+        log10_double,
+        sqrt_double,
+        floor_double,
+        ceil_double,
+        fabs_double,
+        modf_double,
+        frexp_double
     };
 
     struct Slot {
@@ -60,6 +99,54 @@ namespace guest {
         }
         unsigned char left[4096], right[4096];
         const bool    length = op == Operation::length || op == Operation::checked_length;
+        if (op == Operation::string_copy || op == Operation::padded_copy || op == Operation::last_char) {
+            if (op == Operation::padded_copy && c > sizeof(left)) return false;
+            const uint64_t maxScan  = (op == Operation::padded_copy) ? c : sizeof(left);
+            uint64_t       scanned  = 0;
+            bool           foundNul = false;
+            while (scanned < maxScan) {
+                const uint64_t srcBase = (op == Operation::last_char) ? a : b;
+                const auto     step    = std::min<uint64_t>({128, maxScan - scanned, 4096 - ((srcBase + scanned) & 4095)});
+                if (!memory.read(srcBase + scanned, left + scanned, step)) return false;
+                for (uint64_t i = 0; i < step; ++i) {
+                    if (!left[scanned + i]) {
+                        scanned += i;
+                        foundNul = true;
+                        break;
+                    }
+                }
+                if (foundNul) break;
+                scanned += step;
+            }
+            if (op == Operation::last_char) {
+                if (!foundNul) return false;
+                const uint8_t needle = static_cast<uint8_t>(b & 255);
+                if (needle == 0) {
+                    result = a + scanned;
+                    return true;
+                }
+                for (uint64_t k = scanned; k > 0; --k) {
+                    if (left[k - 1] == needle) {
+                        result = a + (k - 1);
+                        return true;
+                    }
+                }
+                result = 0;
+                return true;
+            }
+            if (op == Operation::string_copy) {
+                if (!foundNul) return false;
+                left[scanned] = 0;
+                if (!memory.write(a, left, scanned + 1)) return false;
+                result = a;
+                return true;
+            }
+            // padded_copy (strncpy): 剩余字节清零补齐至 c
+            if (scanned < c) std::memset(left + scanned, 0, size_t(c - scanned));
+            if (c && !memory.write(a, left, size_t(c))) return false;
+            result = a;
+            return true;
+        }
         if (length || op == Operation::strings || op == Operation::prefix) {
             const auto limit = op == Operation::prefix ? c : (op == Operation::checked_length ? b : UINT64_MAX);
             for (uint64_t offset = 0; offset < 4096;) {

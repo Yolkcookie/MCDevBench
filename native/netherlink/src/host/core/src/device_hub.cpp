@@ -36,6 +36,14 @@ std::string stringField(const json& object, const char* key) {
     return found != object.end() && found->is_string() ? found->get<std::string>() : std::string{};
 }
 
+int intField(const json& object, const char* key) {
+    if (!object.is_object()) {
+        return 0;
+    }
+    const auto found = object.find(key);
+    return found != object.end() && found->is_number_integer() ? found->get<int>() : 0;
+}
+
 std::string randomToken() {
     std::random_device                     device;
     std::uniform_int_distribution<unsigned> byte(0, 255);
@@ -58,6 +66,7 @@ struct Connection {
     std::string        name;
     std::string        platform;
     std::string        agentVersion;
+    int                agentVersionCode = 0;
     std::string        route; // usb | lan | remote；旧版 agent 不报告时为空
     Clock::time_point  since{};
 };
@@ -370,6 +379,9 @@ private:
         if (!connection.platform.empty()) {
             info["platform"] = connection.platform;
         }
+        if (connection.agentVersionCode > 0) {
+            info["agent_version_code"] = connection.agentVersionCode;
+        }
         return info;
     }
 
@@ -523,9 +535,10 @@ private:
         if (connection.name.empty()) {
             connection.name = connection.id;
         }
-        connection.platform     = stringField(device, "platform");
-        connection.agentVersion = stringField(params, "agent_version");
-        connection.route        = routeOf(
+        connection.platform         = stringField(device, "platform");
+        connection.agentVersion     = stringField(params, "agent_version");
+        connection.agentVersionCode = intField(params, "agent_version_code");
+        connection.route            = routeOf(
             stringField(params, "endpoint"),
             connection.link.mux ? connection.link.mux->info().remoteAddress : std::string{}
         );

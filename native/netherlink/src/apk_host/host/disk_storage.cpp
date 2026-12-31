@@ -63,24 +63,51 @@ namespace apk {
                 if (directory || !dirty || hostPath.empty()) return;
                 std::error_code ec;
                 fs::create_directories(hostPath.parent_path(), ec);
-                std::ofstream out(hostPath, std::ios::binary | std::ios::trunc);
-                if (!out) return;
-                if (!data.empty()) {
-                    out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+                const bool canPatchInPlace = !fullRewrite && !onFlushedToDisk
+                    && dirtyBegin < dirtyEnd && dirtyEnd <= data.size()
+                    && data.size() >= diskSize && fs::is_regular_file(hostPath, ec);
+                bool wroteInPlace = false;
+                if (canPatchInPlace) {
+                    std::fstream patch(hostPath, std::ios::binary | std::ios::in | std::ios::out);
+                    if (patch) {
+                        patch.seekp(static_cast<std::streamoff>(dirtyBegin), std::ios::beg);
+                        if (patch) {
+                            patch.write(
+                                reinterpret_cast<const char*>(data.data() + dirtyBegin),
+                                static_cast<std::streamsize>(dirtyEnd - dirtyBegin)
+                            );
+                            patch.flush();
+                            wroteInPlace = static_cast<bool>(patch);
+                        }
+                        patch.close();
+                    }
                 }
-                out.flush();
-                out.close();
-                dirty    = false;
+                if (!wroteInPlace) {
+                    std::ofstream out(hostPath, std::ios::binary | std::ios::trunc);
+                    if (!out) return;
+                    if (!data.empty()) {
+                        out.write(
+                            reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size())
+                        );
+                    }
+                    out.flush();
+                    out.close();
+                }
+                resetDirtyState();
                 diskSize = data.size();
                 const auto wt = fs::last_write_time(hostPath, ec);
                 if (!ec) mtime = fileTimeToUnixSeconds(wt);
-                if (onFlushedToDisk) onFlushedToDisk();
+                if (onFlushedToDisk) {
+                    auto cb = std::move(onFlushedToDisk);
+                    cb();
+                }
             }
         };
 
         class DiskVolume final : public Storage {
             Source&                  source;
             fs::path                 root;
+            bool                     silentAudio = false;
             std::map<string, string> overlayAssets; // guest 虚拟路径 -> APK 内置资产键
 
             static bool isFixedDirectory(const string& p) {
@@ -105,7 +132,10 @@ namespace apk {
             }
 
         public:
-            DiskVolume(Source& src, const fs::path& rootDir) : source(src), root(fs::absolute(rootDir)) {
+            DiskVolume(Source& src, const fs::path& rootDir, bool muteAudio)
+            : source(src),
+              root(fs::absolute(rootDir)),
+              silentAudio(muteAudio) {
                 std::error_code ec;
                 for (auto sub : {"data/files", "data/cache", "sdcard/files", "sdcard/obb"}) {
                     fs::create_directories(root / sub, ec);
@@ -139,8 +169,8 @@ namespace apk {
                     }
                     if (fs::is_regular_file(status)) {
                         f->directory = false;
-                        if (p.find("/resource_packs/") != string::npos && isSoundCatalogFileName(p)) {
-                            // 转译器无 Android 音频输出后端，模组资源包音频清单在内存中虚拟为空对象 "{}"（不修改磁盘原文件），防止触发 SoundEngine 空回调 bad_function_call 崩溃
+                        if (silentAudio && p.find("/resource_packs/") != string::npos && isSoundCatalogFileName(p)) {
+                            // 仅在显式开启 --no-audio 静音模式时将模组音频清单在内存中虚拟为空对象 "{}"（不修改磁盘原文件）
                             f->hostPath.clear();
                             f->data     = {'{', '}'};
                             f->diskSize = 2;
@@ -313,7 +343,7 @@ namespace apk {
         };
     } // namespace
 
-    std::unique_ptr<Storage> diskStorage(Source& src, const std::filesystem::path& rootDir) {
-        return std::make_unique<DiskVolume>(src, rootDir);
+    std::unique_ptr<Storage> diskStorage(Source& src, const std::filesystem::path& rootDir, bool silentAudio) {
+        return std::make_unique<DiskVolume>(src, rootDir, silentAudio);
     }
 } // namespace apk

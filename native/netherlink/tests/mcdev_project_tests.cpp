@@ -85,6 +85,7 @@ void fullConfig() {
         "reset_world": true,
         "world_name": "冒烟测试",
         "world_folder_name": "smoke_world",
+        "user_name": "custom_dev",
         "world_type": 1,
         "game_mode": 0,
         "enable_cheats": false,
@@ -105,6 +106,7 @@ void fullConfig() {
     CHECK(project.modDirs[1] == fs::weakly_canonical(fixture.root / "shared")); // 相对路径以工程目录为基准
     CHECK(project.worldId == "smoke_world");
     CHECK(project.worldSettings["name"] == "冒烟测试");
+    CHECK(project.worldSettings["user_name"] == "custom_dev");
     CHECK(project.worldSettings["type"] == "infinite" && project.worldSettings["game_mode"] == "survival");
     CHECK(project.worldSettings["seed"] == "12345");
     CHECK(project.worldSettings["cheats"] == false && project.worldSettings["keep_inventory"] == false);

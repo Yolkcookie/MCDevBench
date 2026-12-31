@@ -5,8 +5,11 @@
 #ifdef _WIN32
 
 #include "nemc/thunk/graphics_backend.hpp"
+#include "thunk/graphics/cache/win32_shader_precompiler.hpp"
 #include "thunk/graphics/frame_interval_tracker.hpp"
+#include "thunk/graphics/headless/gl_guest_id_pool.hpp"
 #include "thunk/graphics/win32/gl/win32_gles_bridge.hpp"
+#include "thunk/graphics/win32/gl/win32_tex_compat.hpp"
 #include "thunk/graphics/win32/win32_egl_loader.hpp"
 #include "thunk/graphics/win32/win32_frame_capture.hpp"
 #include "thunk/graphics/win32/win32_window.hpp"
@@ -47,12 +50,15 @@ public:
     bool IsCaptureEnabled() const noexcept override;
     void RequestSingleFrameCapture() noexcept override;
     void SetShaderCacheDir(const std::filesystem::path& dir) override;
+    void SetPrewarmShadersBlocking(bool blocking) noexcept override;
+    void TriggerBackgroundShaderPrewarm() override;
     void SetPointerCapture(bool captured) noexcept override;
     bool IsPointerCaptured() const noexcept override;
     void SetTextInputActive(bool active) noexcept override;
     bool IsTextInputActive() const noexcept override;
     void SetLoadingSwapPacing(bool enabled) noexcept override;
     void SetLobbySwapPacing(bool active, int max_fps = 120) noexcept override;
+    void NotifyHudScreenReached() noexcept override;
     void SetUiFontMipmapsEnabled(bool enabled) noexcept override;
     void BindGlShadowState(GlShadowState* s) noexcept override;
     bool IsPrimaryLiveContextOnCurrentThread() const noexcept override;
@@ -271,14 +277,14 @@ private:
     template <typename GlFn, typename HeadlessFn, typename... Args>
     void LiveTexParam(std::uint32_t target, GlFn fn, HeadlessFn&& fallback, Args... args) noexcept {
         LiveOr([&] {
-            bridge_.state_cache.InvalidateBoundTexParams(target);
+            bridge_.CurrentStateCache().InvalidateBoundTexParams(target);
             bridge_.FwdLiveUnchecked(fn, target, args...);
         }, std::forward<HeadlessFn>(fallback));
     }
     template <typename LiveFn, typename HeadlessFn>
     void LiveCount(std::atomic<std::uint64_t>& ctr, LiveFn&& live, HeadlessFn&& fallback) {
         if (bridge_.IsLiveOnCurrentThreadFast()) {
-            Win32GlesBridge::BumpSingleWriter(ctr);
+            bridge_.BumpCounter(ctr);
             live();
         } else {
             fallback();
@@ -290,7 +296,13 @@ private:
     }
     template <typename LiveFn, typename HeadlessFn>
     void LiveTex(LiveFn&& live, HeadlessFn&& fallback) {
-        LiveCount(bridge_.live_tex_uploads, std::forward<LiveFn>(live), std::forward<HeadlessFn>(fallback));
+        LiveCount(bridge_.live_tex_uploads, [&] {
+            MaybeTrimThreadLocalTexScratch();
+            live();
+            if (!bridge_.IsPrimaryLiveOnCurrentThreadFast() && bridge_.fwd.glFlush) {
+                bridge_.fwd.glFlush();
+            }
+        }, std::forward<HeadlessFn>(fallback));
     }
     template <typename LiveFn, typename HeadlessFn>
     void LiveDraw(LiveFn&& live, HeadlessFn&& fallback) noexcept {
@@ -302,9 +314,9 @@ private:
     template <typename LiveFn, typename HeadlessFn>
     void LiveBuf(std::int64_t sz, LiveFn&& live, HeadlessFn&& fallback) {
         if (bridge_.IsLiveOnCurrentThreadFast()) {
-            Win32GlesBridge::BumpSingleWriter(bridge_.live_buf_uploads);
+            bridge_.BumpCounter(bridge_.live_buf_uploads);
             if (sz > 0) {
-                Win32GlesBridge::BumpSingleWriter(bridge_.live_buf_bytes, static_cast<std::uint64_t>(sz));
+                bridge_.BumpCounter(bridge_.live_buf_bytes, static_cast<std::uint64_t>(sz));
             }
             live();
         } else {
@@ -312,11 +324,36 @@ private:
         }
     }
 
+    void DeleteLiveObjectsFiltered(GlObjectKind k, std::int32_t n, const std::uint32_t* ids) {
+        if (n <= 0 || !ids) return;
+        const auto ns = ToGlIdNamespace(k);
+        std::uint32_t stack_ids[16]{};
+        std::vector<std::uint32_t> heap_ids;
+        std::int32_t live_n = 0;
+        for (std::int32_t i = 0; i < n; ++i) {
+            if (!id_pool_->BeginDelete(ns, ids[i])) continue;
+            if (live_n < 16 && heap_ids.empty()) stack_ids[live_n++] = ids[i];
+            else {
+                if (heap_ids.empty()) heap_ids.assign(stack_ids, stack_ids + live_n);
+                heap_ids.push_back(ids[i]);
+                ++live_n;
+            }
+        }
+        if (live_n == 0) return;
+        const std::uint32_t* ptr = heap_ids.empty() ? stack_ids : heap_ids.data();
+        headless_->GlDeleteObjects(k, live_n, ptr);
+        bridge_.DeleteObjects(k, live_n, ptr);
+    }
+
+    std::shared_ptr<GlGuestIdPool> id_pool_;
     std::unique_ptr<IGraphicsBackend> headless_;
     std::string title_;
     Win32SurfaceWindow win_;
     Win32GpuContext gpu_;
     Win32GlesBridge bridge_;
+    Win32ShaderPrecompiler shader_precompiler_;
+    std::atomic<bool> prewarm_shaders_blocking_{false};
+    std::atomic<bool> pending_hud_render_trim_{false};
     Win32FrameCapture frame_capture_;
     FrameIntervalTracker frame_timing_;
 };

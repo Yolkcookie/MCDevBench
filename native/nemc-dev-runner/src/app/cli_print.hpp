@@ -12,7 +12,7 @@ namespace nemc::app {
 
 inline void PrintUsage() {
     std::cout
-        << "NEMC-Dev-Runner v0.1.0 (Apache-2.0, BYOB Open-Source Runtime)\n\n"
+        << "NEMC-Dev-Runner v0.3.1 (Apache-2.0, BYOB Open-Source Runtime)\n\n"
         << "Quick Start (defaults to interactive 1280x720 window until closed):\n"
         << "  nemc-dev-runner <dev.apk>                       Direct launch (unmodified official client)\n"
         << "  nemc-dev-runner <dev.apk> --world dev_flat      Offline fast world entry (auto skip-lobby)\n"
@@ -47,6 +47,7 @@ inline void PrintUsage() {
         << "    --no-audio                                    Silent audio mode (skip decoding audio assets)\n"
         << "    --no-font-mipmaps                             Disable dynamic UI font atlas mipmaps\n"
         << "    --no-jit-cache                                Disable persistent JIT disk cache\n"
+        << "    --prewarm-shaders                             Pre-compile cached shader recipes before gameplay (blocking)\n"
         << "    --show-update-ui                              Keep launcher update/retry dialog in skip-lobby mode\n"
         << "  Window & Storage:\n"
         << "    --window | --headless                         Interactive window (default) vs headless CI (3f/8000ms)\n"
@@ -62,6 +63,7 @@ inline void PrintUsage() {
         << "    --device-seed <str>                           Deterministic sandbox device identity override\n"
         << "    --cocos-surface <auto|on|off>                 CocosUI RNGL surface mode (default: auto)\n"
         << "    --jit-cache <dir>                             Custom shared JIT disk cache directory\n"
+        << "    --no-native-interpose                         Disable native x64 host interposition (pure guest fallback)\n"
         << "    --no-shared-jit  --no-fastmem  --cycle-counting\n"
         << "    --py-eval <expr>  --py-script <file.py>  --js-call <json>  --launch-command <cmd>\n"
         << "    --trace-thunks  --debug\n";
@@ -166,7 +168,12 @@ inline void PrintRunSummary(const nemc::runtime::RunSummary& r) {
               << ", elapsed=" << r.run_elapsed_ms << " ms, ticks=" << std::fixed << std::setprecision(2)
               << mtps << " M/s, thunks=" << mthps << " M/s, avg_fps=" << r.avg_fps
               << ", steady_fps=" << steady_fps << ", avg_frame_ms=" << avg_fms
-              << ", p95_frame_ms=" << r.p95_frame_ms << ", vehFaults=" << r.fastmem_telemetry.veh_faults_observed << "\n";
+              << ", p95_frame_ms=" << r.p95_frame_ms << ", vehFaults=" << r.fastmem_telemetry.veh_faults_observed << "\n"
+              << "Frame Spikes:           p99_frame_ms=" << r.p99_frame_ms
+              << ", max_frame_ms=" << r.max_frame_ms
+              << ", >16ms=" << r.spikes_gt_16ms
+              << ", >50ms=" << r.spikes_gt_50ms
+              << ", >200ms=" << r.spikes_gt_200ms << "\n";
     if (r.shared_jit_stats.enabled) {
         const double alloc_mib = static_cast<double>(r.shared_jit_stats.allocated_bytes) / (1024.0 * 1024.0);
         const double ret_mib = static_cast<double>(r.shared_jit_stats.retired_bytes) / (1024.0 * 1024.0);

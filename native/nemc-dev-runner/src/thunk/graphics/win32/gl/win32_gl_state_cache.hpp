@@ -65,11 +65,28 @@ public:
         known_blend_func_ = known_blend_eq_ = known_depth_mask_ = false;
         known_depth_func_ = known_cull_face_ = known_front_face_ = false;
         known_color_mask_ = known_viewport_ = known_scissor_ = fbo_srgb_enabled_ = false;
+        tex_is_srgb_.Clear();
+        rbo_is_srgb_.Clear();
+        fbo_is_srgb_.Clear();
         tex_params_.Clear();
         ext.Reset();
         vao_attribs.Reset();
         uniforms.Reset();
         if (shadow_) shadow_->ResetState();
+    }
+
+    // Flushes per-ID caches & object bindings on secondary contexts when primary recycles guest IDs.
+    void InvalidateRecycledObjectCaches() noexcept {
+        program_ = vao_ = draw_fbo_ = read_fbo_ = rbo_ = {};
+        buffers_.fill({});
+        for (auto& u : textures_) u.fill({});
+        samplers_.fill({});
+        tex_is_srgb_.Clear();
+        rbo_is_srgb_.Clear();
+        fbo_is_srgb_.Clear();
+        tex_params_.Clear();
+        vao_attribs.Reset();
+        uniforms.Reset();
     }
 
     GlExtRasterStateCache ext;
@@ -363,7 +380,11 @@ private:
         return (target == 0x8892U) ? 0 : (target == 0x8893U) ? 1 : (target == 0x8A11U) ? 2 : (target == 0x88ECU) ? 3 : -1;
     }
     static constexpr int TexTargetIndex(std::uint32_t target) noexcept {
-        return (target == 0x0DE1U) ? 0 : (target == 0x8513U) ? 1 : (target == 0x806FU) ? 2 : (target == 0x8C1AU) ? 3 : -1;
+        if (target == 0x0DE1U) return 0; // GL_TEXTURE_2D
+        if (target == 0x8513U || (target >= 0x8515U && target <= 0x851AU)) return 1; // GL_TEXTURE_CUBE_MAP & faces
+        if (target == 0x806FU) return 2; // GL_TEXTURE_3D
+        if (target == 0x8C1AU) return 3; // GL_TEXTURE_2D_ARRAY
+        return -1;
     }
     static constexpr std::uint32_t CapBit(std::uint32_t cap) noexcept { return static_cast<std::uint32_t>(GlShadowCapMask(cap)); }
     [[nodiscard]] std::size_t ActiveTexUnitIndex() const noexcept {

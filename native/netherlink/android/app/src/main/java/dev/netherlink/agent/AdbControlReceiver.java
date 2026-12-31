@@ -16,7 +16,9 @@ import dev.netherlink.runtime.DevRuntime;
 public final class AdbControlReceiver extends BroadcastReceiver {
     public static final String ACTION_ADB_WAKE = "dev.netherlink.agent.ADB_WAKE";
     public static final String ACTION_ADB_PAIR = "dev.netherlink.agent.ADB_PAIR";
+    public static final String ACTION_ADB_AUDIO = "dev.netherlink.agent.ADB_AUDIO";
     public static final String EXTRA_PAIR_URI = "uri";
+    public static final String EXTRA_MUTED = "muted";
 
     private static final String TAG = "NetherLink";
 
@@ -26,6 +28,11 @@ public final class AdbControlReceiver extends BroadcastReceiver {
         if (action == null) {
             return;
         }
+        if (ACTION_ADB_AUDIO.equals(action)) {
+            boolean muted = intent.getBooleanExtra(EXTRA_MUTED, false);
+            BootReceiver.setUserMutedOnEmulator(context, muted);
+            return;
+        }
         if (!ACTION_ADB_WAKE.equals(action) && !ACTION_ADB_PAIR.equals(action)) {
             return;
         }
@@ -33,6 +40,9 @@ public final class AdbControlReceiver extends BroadcastReceiver {
         try {
             Onboarding.markDone(context);
             DevRuntime.enableAutoConfirm(context);
+            if (ACTION_ADB_WAKE.equals(action)) {
+                BootReceiver.setUserMutedOnEmulator(context, false);
+            }
             BootReceiver.ensureEnabledOnEmulator(context);
 
             if (ACTION_ADB_WAKE.equals(action)) {

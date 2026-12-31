@@ -65,6 +65,17 @@ std::string trimAsciiText(std::string_view s) {
     return std::string(s);
 }
 
+// 统一归一化转译引擎模式，并将历史配置值 "dual" 无缝升迁为 "multi"
+std::string normalizeApkJitMode(std::string_view raw) {
+    if (raw == "multi" || raw == "dual") {
+        return "multi";
+    }
+    if (raw == "single") {
+        return "single";
+    }
+    return "nemc";
+}
+
 json readJsonFile(const fs::path& file) {
     std::ifstream in(file, std::ios::binary);
     return in ? json::parse(in, nullptr, false) : json();
@@ -1080,7 +1091,7 @@ private:
             apkPath_       = pathFromUtf8(cfg.value("apk_path", ""));
             angleDir_      = pathFromUtf8(cfg.value("angle_dir", ""));
             runtimeDir_    = pathFromUtf8(cfg.value("runtime_dir", ""));
-            jitMode_       = cfg.value("jit_mode", "dual");
+            jitMode_       = cfg.value("jit_mode", "nemc");
             windowVisible_ = cfg.value("window_visible", false);
             if (cfg.contains("paired_pc") && cfg["paired_pc"].is_object()) {
                 pairedPc_ = cfg["paired_pc"];
@@ -1099,9 +1110,7 @@ private:
         if (deviceName_.empty() || deviceName_ == "APK 动态转译器") {
             deviceName_ = "APK Translator";
         }
-        if (jitMode_ != "single" && jitMode_ != "dual" && jitMode_ != "nemc") {
-            jitMode_ = "dual";
-        }
+        jitMode_ = normalizeApkJitMode(jitMode_);
         saveConfig();
     }
 
@@ -1462,7 +1471,7 @@ private:
         const fs::path recPath    = hostRecordPath();
         const fs::path sdFiles   = sdcardFilesDir();
         const fs::path intFiles  = filesDir();
-        const bool     dualJit   = (jitMode_ == "dual");
+        const bool     multiJit  = (jitMode_ == "multi" || jitMode_ == "dual");
         const bool     hideWin   = !windowVisible_;
 
         runOffIo([this,
@@ -1483,7 +1492,7 @@ private:
                   worldId,
                   worldName,
                   newSessionId,
-                  dualJit,
+                  multiJit,
                   hideWin,
                   reply]() {
             if (oldPid > 0 || oldPort > 0) {
@@ -1518,8 +1527,8 @@ private:
                 L"--jit-cache",
                 cachePath.wstring(),
             });
-            if (dualJit) {
-                args.push_back(L"--dual-jit");
+            if (multiJit) {
+                args.push_back(L"--multi-jit");
             }
             if (hideWin) {
                 args.push_back(L"--hidden");
@@ -1679,6 +1688,11 @@ private:
         if (prt == 0 || gamePhase_ != "in_world") {
             reply(makeError(ErrorCode::game_not_running, "Game is not in world in APK translator"));
             return;
+        }
+        if (kind == "world" || kind == "addons") {
+            gamePhase_ = "loading";
+            bootStage_ = "reloading_world";
+            publishStateOnIo();
         }
         runOffIo([this, prt, tok, params, reply]() {
             auto resp = controlCall(prt, tok, "host.reload", params, std::chrono::seconds(45));
@@ -2188,10 +2202,13 @@ private:
             }
         }
         if (params.contains("jit_mode") && params["jit_mode"].is_string()) {
-            const std::string m = params["jit_mode"].get<std::string>();
-            if ((m == "dual" || m == "single" || m == "nemc") && m != jitMode_) {
-                jitMode_ = m;
-                changed  = true;
+            const std::string rawMode = params["jit_mode"].get<std::string>();
+            if (rawMode == "multi" || rawMode == "dual" || rawMode == "single" || rawMode == "nemc") {
+                const std::string normalized = normalizeApkJitMode(rawMode);
+                if (normalized != jitMode_) {
+                    jitMode_ = normalized;
+                    changed  = true;
+                }
             }
         }
         if (params.contains("window_visible") && params["window_visible"].is_boolean()) {
@@ -2452,7 +2469,7 @@ private:
     fs::path                 apkPath_;
     fs::path                 angleDir_;
     fs::path                 runtimeDir_;
-    std::string              jitMode_       = "dual";
+    std::string              jitMode_       = "nemc";
     bool                     windowVisible_ = false;
     std::vector<std::string> savedEndpointList_;
     std::string              savedToken_;

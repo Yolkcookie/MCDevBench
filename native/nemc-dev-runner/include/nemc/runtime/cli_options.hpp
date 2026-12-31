@@ -91,6 +91,8 @@ namespace detail {
             out.options.ephemeral_profile = true;
         } else if (arg == "--no-jit-cache") {
             out.options.enable_jit_disk_cache = false;
+        } else if (arg == "--no-native-interpose") {
+            out.options.enable_native_interpose = false;
         } else if (allow_boot_flags && arg == "--trace-thunks") {
             out.options.jit_cfg.trace_thunks = true;
         } else if (allow_boot_flags && arg == "--no-fastmem") {
@@ -140,6 +142,7 @@ namespace detail {
         else if (arg == "--profile") { auto v = need_val(); if (!v) return Result<ParsedCliCommand>::Err(v.error()); opts.profile_name = std::string(v.value()); }
         else if (arg == "--ephemeral") opts.ephemeral_profile = true;
         else if (arg == "--no-jit-cache") opts.enable_jit_disk_cache = false;
+        else if (arg == "--prewarm-shaders") opts.prewarm_shaders = true;
         else if (arg == "--no-font-mipmaps") opts.ui_font_mipmaps = false;
         else if (arg == "--ingame-ui") opts.offline_cocos_gui = true;
         else if (arg == "--no-watermark") opts.hide_dev_watermark = true;
@@ -219,6 +222,7 @@ namespace detail {
         else if (arg == "--headless") opts.windowed = false;
         else if (arg == "--no-fastmem") { opts.enable_direct_fastmem = false; opts.jit_cfg.enable_fastmem = false; }
         else if (arg == "--no-shared-jit") opts.jit_cfg.enable_shared_code_cache = false;
+        else if (arg == "--no-native-interpose") opts.enable_native_interpose = false;
         else if (arg == "--jit-cache") { auto v = need_val(); if (!v) return Result<ParsedCliCommand>::Err(v.error()); opts.jit_cfg.jit_cache_dir = Utf8ToHostPath(v.value()); }
         else if (arg == "--no-audio") opts.silent_audio = true;
         else if (arg == "--show-update-ui") show_update_ui = true;

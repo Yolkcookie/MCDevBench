@@ -571,6 +571,7 @@ export interface I18nText {
   builtinEmuCancelDeployBtn: string;
   builtinEmuStartBtn: string;
   builtinEmuStopBtn: string;
+  builtinEmuConfirmActionBtn: string;
   builtinEmuShowWindowBtn: string;
   builtinEmuHideWindowBtn: string;
   builtinEmuDockToTabBtn: string;
@@ -610,13 +611,13 @@ export interface I18nText {
   apkTranslatorChangeDirTooltip: string;
   apkTranslatorJitLabel: string;
   apkTranslatorJitLockedTooltip: string;
-  apkTranslatorJitDual: string;
+  apkTranslatorJitMulti: string;
   apkTranslatorJitSingle: string;
   apkTranslatorJitNemc: string;
   apkTranslatorJitHelpAria: string;
-  apkTranslatorJitDualTag: string;
-  apkTranslatorJitDualMetrics: string;
-  apkTranslatorJitDualDesc: string;
+  apkTranslatorJitMultiTag: string;
+  apkTranslatorJitMultiMetrics: string;
+  apkTranslatorJitMultiDesc: string;
   apkTranslatorJitSingleTag: string;
   apkTranslatorJitSingleMetrics: string;
   apkTranslatorJitSingleDesc: string;
@@ -1171,7 +1172,7 @@ export const i18n: Record<string, I18nText> = {
     netherlinkResolutionAuto: 'Auto',
     netherlinkCodecTooltip: 'Video Codec Mode',
     netherlinkFpsTooltip: 'Stream Frame Rate',
-    netherlinkResolutionTooltip: 'Stream Resolution',
+    netherlinkResolutionTooltip: 'Stream Resolution (caps to device native max if exceeded)',
     netherlinkRefreshNowBtn: 'Refresh Cross-Platform Screen',
     netherlinkReloadPyBtn: 'Reload Python',
     netherlinkReloadWorldBtn: 'Reload World',
@@ -1239,6 +1240,7 @@ export const i18n: Record<string, I18nText> = {
     builtinEmuCancelDeployBtn: 'Cancel Download',
     builtinEmuStartBtn: 'Start Emulator',
     builtinEmuStopBtn: 'Stop Emulator',
+    builtinEmuConfirmActionBtn: 'Confirm',
     builtinEmuShowWindowBtn: 'Show Screen',
     builtinEmuHideWindowBtn: 'Hide in Background',
     builtinEmuDockToTabBtn: 'Dock to Tab',
@@ -1277,21 +1279,21 @@ export const i18n: Record<string, I18nText> = {
     apkTranslatorChangeDirBtn: 'Change Dir',
     apkTranslatorChangeDirTooltip: 'Change sandbox runtime data & Dynarmic JIT cache directory',
     apkTranslatorJitLabel: 'JIT Engine',
-    apkTranslatorJitLockedTooltip: 'Stop the running game before changing JIT engine mode',
-    apkTranslatorJitDual: 'Dual-Lane Parallel',
+    apkTranslatorJitLockedTooltip: 'Switching JIT engine while running takes effect on next game launch',
+    apkTranslatorJitMulti: 'Multi-Lane Parallel',
     apkTranslatorJitSingle: 'Single-Lane Compatible',
     apkTranslatorJitNemc: 'Virtual Memory Mapping',
     apkTranslatorJitHelpAria: 'Compare JIT translation engine modes',
-    apkTranslatorJitDualTag: 'Balanced',
-    apkTranslatorJitDualMetrics: 'Boot Speed: Fast\nCompatibility: High\nGame FPS: High',
-    apkTranslatorJitDualDesc: 'Dual render & worker JIT lanes without large contiguous VM reservation. Reliable for daily debugging.',
+    apkTranslatorJitMultiTag: 'Balanced',
+    apkTranslatorJitMultiMetrics: 'Boot Speed: Fast\nCompatibility: High\nGame FPS: High',
+    apkTranslatorJitMultiDesc: 'Up to 3 parallel JIT lanes with async compilation and server-thread priority, without large contiguous VM reservation.',
     apkTranslatorJitSingleTag: 'Safest',
-    apkTranslatorJitSingleMetrics: 'Boot Speed: Moderate\nCompatibility: Highest\nGame FPS: Lower',
-    apkTranslatorJitSingleDesc: 'Single-lane serialized execution eliminates thread races. Best for restricted setups or crash troubleshooting.',
+    apkTranslatorJitSingleMetrics: 'Boot Speed: Moderate\nCompatibility: Highest\nGame FPS: Moderate',
+    apkTranslatorJitSingleDesc: 'Single-lane serialized execution with upgraded atomic/TLS inline fast paths. Best for restricted setups or crash troubleshooting.',
     apkTranslatorJitNemcTag: 'Best FPS',
     apkTranslatorJitNemcMetrics: 'Boot Speed: Slower 1st / Fast cached\nCompatibility: Good\nGame FPS: Highest',
     apkTranslatorJitNemcDesc: 'Direct host virtual memory mapping with multi-core parallel JIT. Ideal for large worlds and heavy mods.',
-    apkTranslatorJitHelpFooter: 'All three modes share the same sandbox and test worlds; switch anytime when the game is stopped.',
+    apkTranslatorJitHelpFooter: 'All three modes share the same sandbox and test worlds; switching while stopped only saves preference, and switching while in-game applies on next launch.',
     apkTranslatorEnableBtn: 'Start Translator',
     apkTranslatorDisableBtn: 'Stop Translator',
     apkTranslatorInstallGameBtn: 'Install Game',
@@ -1837,7 +1839,7 @@ export const i18n: Record<string, I18nText> = {
     netherlinkResolutionAuto: 'Auto',
     netherlinkCodecTooltip: '视频编码模式',
     netherlinkFpsTooltip: '实时画面帧率',
-    netherlinkResolutionTooltip: '实时画面分辨率',
+    netherlinkResolutionTooltip: '实时画面分辨率（超过设备最高分辨率时以设备原生分辨率为准）',
     netherlinkRefreshNowBtn: '刷新画面',
     netherlinkReloadPyBtn: '热更脚本',
     netherlinkReloadWorldBtn: '重进存档',
@@ -1905,6 +1907,7 @@ export const i18n: Record<string, I18nText> = {
     builtinEmuCancelDeployBtn: '取消下载',
     builtinEmuStartBtn: '启动模拟器',
     builtinEmuStopBtn: '停止模拟器',
+    builtinEmuConfirmActionBtn: '确认执行',
     builtinEmuShowWindowBtn: '显示屏幕',
     builtinEmuHideWindowBtn: '后台隐藏',
     builtinEmuDockToTabBtn: '嵌入标签',
@@ -1943,21 +1946,21 @@ export const i18n: Record<string, I18nText> = {
     apkTranslatorChangeDirBtn: '更改目录',
     apkTranslatorChangeDirTooltip: '切换转译器沙盒运行数据与 Dynarmic JIT 缓存目录',
     apkTranslatorJitLabel: '转译引擎',
-    apkTranslatorJitLockedTooltip: '请先停止运行中的游戏后再修改转译引擎模式',
-    apkTranslatorJitDual: '双路并行',
+    apkTranslatorJitLockedTooltip: '游戏运行中切换转译引擎将在下次启动游戏时生效',
+    apkTranslatorJitMulti: '多路并行',
     apkTranslatorJitSingle: '单路兼容',
     apkTranslatorJitNemc: '虚拟内存映射',
     apkTranslatorJitHelpAria: '查看三种转译引擎模式说明',
-    apkTranslatorJitDualTag: '均衡通用',
-    apkTranslatorJitDualMetrics: '启动速度：较快\n兼容性：高\n游戏帧率：较高',
-    apkTranslatorJitDualDesc: '渲染与后台双通道并发，不依赖大块连续虚拟内存，适合日常通用调试。',
+    apkTranslatorJitMultiTag: '均衡通用',
+    apkTranslatorJitMultiMetrics: '启动速度：较快\n兼容性：高\n游戏帧率：较高',
+    apkTranslatorJitMultiDesc: '最多 3 路并发执行、后台异步编译与服务端优先调度，不依赖大块连续虚拟内存，适合日常通用调试。',
     apkTranslatorJitSingleTag: '排障兜底',
-    apkTranslatorJitSingleMetrics: '启动速度：中等\n兼容性：最高\n游戏帧率：较低',
-    apkTranslatorJitSingleDesc: '单通道顺序执行以规避多线程并发竞态，适合受限环境或排查底层崩溃。',
+    apkTranslatorJitSingleMetrics: '启动速度：中等\n兼容性：最高\n游戏帧率：中等',
+    apkTranslatorJitSingleDesc: '单通道顺序执行并内联原子与 TLS 快路径，规避多线程并发竞态，适合受限环境或排查底层崩溃。',
     apkTranslatorJitNemcTag: '高帧率',
     apkTranslatorJitNemcMetrics: '启动速度：首次较慢 / 缓存后极快\n兼容性：良好\n游戏帧率：最高',
     apkTranslatorJitNemcDesc: '宿主连续虚拟内存直通与多核并行，适合大型存档与重度模组高帧率运行。',
-    apkTranslatorJitHelpFooter: '三种模式共用同一沙盒与测试存档，停止游戏后可随时切换。',
+    apkTranslatorJitHelpFooter: '三种模式共用同一沙盒与测试存档；转译器未运行时切换仅保存首选引擎，游戏运行中切换将在下次启动游戏时生效。',
     apkTranslatorEnableBtn: '启动转译器',
     apkTranslatorDisableBtn: '停止转译器',
     apkTranslatorInstallGameBtn: '安装游戏',

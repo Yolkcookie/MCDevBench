@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Bounded hot-recycling + OS-decommitting large Guest allocator (>=256 KiB).
-// Keeps hot 256 KiB..4 MiB spans RW-committed (zero TLB shootdowns) within a 48 MiB budget.
+// Keeps hot 256 KiB..4 MiB spans RW-committed within dynamic world/lobby budgets and recycles VA via FastmemArena.
 #pragma once
 
 #include "thunk/bionic/bionic_internal.hpp"
@@ -16,11 +16,12 @@
 
 namespace nemc::thunk::bionic::detail {
 
-inline constexpr std::size_t   kLargeAllocThreshold     = 256ULL * 1024;
-inline constexpr std::uint64_t kLargeHotMaxBlockBytes   = 4ULL * 1024 * 1024;
-inline constexpr std::uint64_t kLargeHotBudgetBytes     = 32ULL * 1024 * 1024;
-inline constexpr std::size_t   kMaxHotLargeSpans        = 64;
-inline constexpr std::size_t   kMaxCachedLargeSpans     = 64;
+inline constexpr std::size_t   kLargeAllocThreshold        = 256ULL * 1024;
+inline constexpr std::uint64_t kLargeHotMaxBlockBytes      = 4ULL * 1024 * 1024;
+inline constexpr std::uint64_t kLargeHotBudgetBytes        = 128ULL * 1024 * 1024;
+inline constexpr std::uint64_t kPostHudLargeHotBudgetBytes = 64ULL * 1024 * 1024;
+inline constexpr std::uint64_t kLobbyLargeHotBudgetBytes   = 16ULL * 1024 * 1024;
+inline constexpr std::size_t   kMaxHotLargeSpans           = 128;
 
 inline void SubAtomicClamped(std::atomic<std::uint64_t>& target, std::uint64_t delta) noexcept {
     std::uint64_t cur = target.load(std::memory_order_relaxed);
@@ -35,7 +36,8 @@ inline void SubAtomicClamped(std::atomic<std::uint64_t>& target, std::uint64_t d
     return (flags & kFlagLarge) != 0U;
 }
 
-[[nodiscard]] inline std::size_t FindBestFitSpan(const std::vector<LargeSpanEntry>& spans,
+template <typename SpanContainer>
+[[nodiscard]] inline std::size_t FindBestFitSpan(const SpanContainer& spans,
                                                  std::uint64_t need_bytes) noexcept {
     std::size_t best_idx = spans.size();
     const std::uint64_t max_accept = need_bytes + (need_bytes / 2U);
@@ -69,24 +71,11 @@ inline void SubAtomicClamped(std::atomic<std::uint64_t>& target, std::uint64_t d
             ctx.heap.hot_large_bytes = (ctx.heap.hot_large_bytes >= region_cap)
                 ? (ctx.heap.hot_large_bytes - region_cap) : 0ULL;
             from_hot_cache = true;
-        } else {
-            auto& cold = ctx.heap.decommitted_large_spans;
-            if (const std::size_t cidx = FindBestFitSpan(cold, need_bytes); cidx < cold.size()) {
-                region_base = cold[cidx].base;
-                region_cap = cold[cidx].size;
-                cold[cidx] = cold.back();
-                cold.pop_back();
-            }
         }
     }
 
-    if (region_base != 0 && !from_hot_cache) {
-        // Recommit full region_cap so the span remains uniform RW and never splits MappingRecord.
-        if (!ctx.arena.Protect(region_base, region_cap, mem::Prot::RW)) {
-            region_base = 0;
-        }
-    }
     if (region_base == 0) {
+        // FastmemArena::AllocateRegion automatically reuses freed VA spans from DecommitRegion.
         auto reg = ctx.arena.AllocateRegion(need_bytes, kPageSize64K, mem::Prot::RW);
         if (!reg) {
             log::Error("BionicHeap", "Large Guest allocation failed: " + reg.error());
@@ -112,32 +101,26 @@ inline void SubAtomicClamped(std::atomic<std::uint64_t>& target, std::uint64_t d
     return aligned_payload;
 }
 
-inline void FreeLargeBlock(BionicContext& ctx, GuestHeapBlock* hdr) noexcept {
-    std::uint32_t expected = std::atomic_ref<std::uint32_t>(hdr->flags).load(std::memory_order_acquire);
-    if ((expected & (kFlagFree | kFlagCached)) != 0U || (expected & kFlagLarge) == 0U) return;
-    if (!std::atomic_ref<std::uint32_t>(hdr->flags).compare_exchange_strong(
-            expected, expected | kFlagFree, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-        return;
-    }
-
-    const GuestAddr region_base = hdr->prev_block;
-    const std::uint64_t region_cap = hdr->next_block;
-    const std::uint64_t req_size = hdr->size;
+inline void FreeClaimedLargeBlock(BionicContext& ctx,
+                                  GuestAddr region_base,
+                                  std::uint64_t region_cap,
+                                  std::uint64_t req_size) noexcept {
     SubAtomicClamped(ctx.heap.large_in_use, req_size);
     if (region_base == 0 || region_cap == 0) return;
 
+    const std::uint64_t hot_budget = ctx.heap.hot_large_budget_bytes.load(std::memory_order_relaxed);
     std::vector<LargeSpanEntry> to_decommit;
-    if (region_cap <= kLargeHotMaxBlockBytes) {
+    if (region_cap <= kLargeHotMaxBlockBytes && region_cap <= hot_budget) {
         std::lock_guard<std::mutex> lk(ctx.heap.large_mu);
         auto& hot = ctx.heap.hot_large_spans;
-        // Evict oldest hot spans (FIFO) if adding this span would exceed budget or slot cap.
+        // Evict oldest hot spans (FIFO) in O(1) if adding this span exceeds budget or slot cap.
         while (!hot.empty() &&
                (hot.size() >= kMaxHotLargeSpans ||
-                ctx.heap.hot_large_bytes + region_cap > kLargeHotBudgetBytes)) {
+                ctx.heap.hot_large_bytes + region_cap > hot_budget)) {
             to_decommit.push_back(hot.front());
             ctx.heap.hot_large_bytes = (ctx.heap.hot_large_bytes >= hot.front().size)
                 ? (ctx.heap.hot_large_bytes - hot.front().size) : 0ULL;
-            hot.erase(hot.begin());
+            hot.pop_front();
         }
         hot.push_back(LargeSpanEntry{region_base, region_cap});
         ctx.heap.hot_large_bytes += region_cap;
@@ -147,11 +130,52 @@ inline void FreeLargeBlock(BionicContext& ctx, GuestHeapBlock* hdr) noexcept {
 
     for (const auto& span : to_decommit) {
         SubAtomicClamped(ctx.heap.large_allocated, span.size);
+        (void)ctx.arena.DecommitRegion(span.base, span.size);
+    }
+}
+
+inline void FreeLargeBlock(BionicContext& ctx, GuestHeapBlock* hdr) noexcept {
+    const GuestAddr cur_va = reinterpret_cast<GuestAddr>(hdr);
+    GuestAddr region_base = 0;
+    std::uint64_t region_cap = 0;
+    std::uint64_t req_size = 0;
+    bool claimed = false;
+    (void)ctx.arena.WithWritableRangeLocked(cur_va, kHeaderSize, [&]() noexcept {
+        std::uint32_t expected = std::atomic_ref<std::uint32_t>(hdr->flags).load(std::memory_order_acquire);
+        if ((expected & (kFlagFree | kFlagCached)) != 0U || (expected & kFlagLarge) == 0U) return;
+        if (!std::atomic_ref<std::uint32_t>(hdr->flags).compare_exchange_strong(
+                expected, expected | kFlagFree, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            return;
+        }
+        region_base = hdr->prev_block;
+        region_cap = hdr->next_block;
+        req_size = hdr->size;
+        claimed = true;
+    });
+    if (!claimed) return;
+    FreeClaimedLargeBlock(ctx, region_base, region_cap, req_size);
+}
+
+inline void TrimLargeHotSpans(BionicContext& ctx,
+                              std::uint64_t target_budget_bytes,
+                              std::uint64_t& out_freed_bytes) noexcept {
+    out_freed_bytes = 0;
+    std::vector<LargeSpanEntry> to_decommit;
+    {
+        std::lock_guard<std::mutex> lk(ctx.heap.large_mu);
+        auto& hot = ctx.heap.hot_large_spans;
+        while (!hot.empty() && ctx.heap.hot_large_bytes > target_budget_bytes) {
+            const LargeSpanEntry span = hot.front();
+            hot.pop_front();
+            ctx.heap.hot_large_bytes = (ctx.heap.hot_large_bytes >= span.size)
+                ? (ctx.heap.hot_large_bytes - span.size) : 0ULL;
+            to_decommit.push_back(span);
+        }
+    }
+    for (const auto& span : to_decommit) {
+        SubAtomicClamped(ctx.heap.large_allocated, span.size);
         if (ctx.arena.DecommitRegion(span.base, span.size).ok()) {
-            std::lock_guard<std::mutex> lk(ctx.heap.large_mu);
-            if (ctx.heap.decommitted_large_spans.size() < kMaxCachedLargeSpans) {
-                ctx.heap.decommitted_large_spans.push_back(span);
-            }
+            out_freed_bytes += span.size;
         }
     }
 }

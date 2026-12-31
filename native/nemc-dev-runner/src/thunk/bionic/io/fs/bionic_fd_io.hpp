@@ -83,47 +83,56 @@ inline void RegisterPosixFdAndPipeIo(const std::shared_ptr<BionicContext>& ctx) 
         const int fd = static_cast<int>(st.x[0]);
         const GuestAddr buf_va = st.x[1];
         const std::size_t count = static_cast<std::size_t>(st.x[2]);
+        const std::int64_t off = is_pread ? static_cast<std::int64_t>(st.x[3]) : -1;
+        if (is_pread && off < 0) { FailPosixInt(*ctx, st, 22); return; }
         if (count == 0) { st.x[0] = 0; return; }
         if (!ctx->arena.IsWritable(buf_va, count)) { FailPosixInt(*ctx, st, 14); return; }
         std::uint8_t* dst = ctx->arena.HostPtr(buf_va);
-        if (!is_pread && ep->IsEventFd(fd)) {
-            int err = 11;
-            const auto got = ep->ReadEventFd(fd, dst, count, err);
-            if (got < 0) { FailPosixInt(*ctx, st, err); return; }
-            st.x[0] = static_cast<std::uint64_t>(got);
+        // Dispatch directly by disjoint FD range so regular file I/O (>=4000) never touches FdHub::mu_.
+        if (fd >= SandboxFs::kMinSandboxFd) {
+            std::int64_t got = -1;
+            if (hub->fs().TryRead(fd, dst, count, off, got)) {
+                st.x[0] = (got >= 0) ? static_cast<std::uint64_t>(got) : static_cast<std::uint64_t>(-1LL);
+                return;
+            }
+            FailPosixInt(*ctx, st, 9);
             return;
         }
-        if (!is_pread && socks->Has(fd)) {
-            int err = 5;
-            const auto got = socks->Recv(fd, dst, count, err);
-            if (got < 0) { FailPosixInt(*ctx, st, err); return; }
-            st.x[0] = static_cast<std::uint64_t>(got);
+        if (fd >= VirtualFdTable::kMinVirtualFd && fd <= VirtualFdTable::kMaxVirtualFd) {
+            const auto kind = vfds->Lookup(fd);
+            if (kind == VirtualDevKind::None) { FailPosixInt(*ctx, st, 9); return; }
+            if (kind == VirtualDevKind::Null) { st.x[0] = 0; return; }
+            if (kind == VirtualDevKind::TextBuffer) {
+                st.x[0] = vfds->ReadText(fd, dst, count, off);
+                return;
+            }
+            if (kind == VirtualDevKind::Urandom) vfds->FillRandom(dst, count);
+            else std::memset(dst, 0, count);
+            st.x[0] = count;
             return;
         }
-        if (hub->IsPipeFd(fd)) {
+        if (fd >= FdHub::kPipeFdMin && fd <= FdHub::kPipeFdMax && hub->IsPipeFd(fd)) {
             int err = 0;
             const auto got = hub->ReadPipe(fd, dst, count, err);
             if (got < 0) { FailPosixInt(*ctx, st, err); return; }
             st.x[0] = static_cast<std::uint64_t>(got);
             return;
         }
-        if (hub->fs().Has(fd)) {
-            const std::int64_t off = is_pread ? static_cast<std::int64_t>(st.x[3]) : -1;
-            const auto got = hub->fs().Read(fd, dst, count, off);
-            st.x[0] = (got >= 0) ? static_cast<std::uint64_t>(got) : static_cast<std::uint64_t>(-1LL);
+        if (!is_pread && fd >= EpollHub::kMinEventFd && fd <= EpollHub::kMaxEventFd && ep->IsEventFd(fd)) {
+            int err = 11;
+            const auto got = ep->ReadEventFd(fd, dst, count, err);
+            if (got < 0) { FailPosixInt(*ctx, st, err); return; }
+            st.x[0] = static_cast<std::uint64_t>(got);
             return;
         }
-        const auto kind = vfds->Lookup(fd);
-        if (kind == VirtualDevKind::None) { ctx->SetGuestErrno(st, 9); st.x[0] = static_cast<std::uint64_t>(-1LL); return; }
-        if (kind == VirtualDevKind::Null) { st.x[0] = 0; return; }
-        if (kind == VirtualDevKind::TextBuffer) {
-            const std::int64_t off = is_pread ? static_cast<std::int64_t>(st.x[3]) : -1;
-            st.x[0] = vfds->ReadText(fd, dst, count, off);
+        if (!is_pread && fd >= SocketTable::kMinSocketFd && fd <= SocketTable::kMaxSocketFd && socks->Has(fd)) {
+            int err = 5;
+            const auto got = socks->Recv(fd, dst, count, err);
+            if (got < 0) { FailPosixInt(*ctx, st, err); return; }
+            st.x[0] = static_cast<std::uint64_t>(got);
             return;
         }
-        if (kind == VirtualDevKind::Urandom) vfds->FillRandom(dst, count);
-        else std::memset(dst, 0, count);
-        st.x[0] = count;
+        FailPosixInt(*ctx, st, 9);
     };
     (void)t.Register("read", "libc.so", [do_read](GuestCpuState& st) { do_read(st, false); }, false);
     (void)t.Register("__read_chk", "libc.so", [do_read](GuestCpuState& st) { do_read(st, false); }, false);
@@ -134,7 +143,9 @@ inline void RegisterPosixFdAndPipeIo(const std::shared_ptr<BionicContext>& ctx) 
     auto do_write = [ctx, vfds, hub, socks, ep, std_bufs](GuestCpuState& st, bool is_pwrite) {
         const int fd = static_cast<int>(st.x[0]);
         const std::size_t count = static_cast<std::size_t>(st.x[2]);
-        if ((fd == 1 || fd == 2) && count > 0 && ctx->arena.Contains(st.x[1], count)) {
+        const std::int64_t off = is_pwrite ? static_cast<std::int64_t>(st.x[3]) : -1;
+        if (is_pwrite && off < 0) { FailPosixInt(*ctx, st, 22); return; }
+        if ((fd == 1 || fd == 2) && !is_pwrite && count > 0 && ctx->arena.Contains(st.x[1], count)) {
             const std::size_t chunk_len = std::min<std::size_t>(count, 65536);
             const char* src = reinterpret_cast<const char*>(ctx->arena.HostPtr(st.x[1]));
             const log::Level lvl = (fd == 2) ? log::Level::Warn : log::Level::Info;
@@ -162,23 +173,21 @@ inline void RegisterPosixFdAndPipeIo(const std::shared_ptr<BionicContext>& ctx) 
             st.x[0] = count;
             return;
         }
-        if (!is_pwrite && ep->IsEventFd(fd)) {
+        if (fd >= SandboxFs::kMinSandboxFd) {
             if (count > 0 && !ctx->arena.Contains(st.x[1], count)) { FailPosixInt(*ctx, st, 14); return; }
-            int err = 22;
-            const auto put = ep->WriteEventFd(fd, ctx->arena.HostPtr(st.x[1]), count, err);
-            if (put < 0) { FailPosixInt(*ctx, st, err); return; }
-            st.x[0] = static_cast<std::uint64_t>(put);
+            std::int64_t put = -1;
+            bool read_only = false;
+            const std::uint8_t* src = (count > 0) ? ctx->arena.HostPtr(st.x[1]) : nullptr;
+            if (hub->fs().TryWrite(fd, src, count, off, put, read_only)) {
+                if (read_only) { FailPosixInt(*ctx, st, kPosixErofs); return; }
+                if (put < 0) { FailPosixInt(*ctx, st, 9); return; }
+                st.x[0] = static_cast<std::uint64_t>(put);
+                return;
+            }
+            FailPosixInt(*ctx, st, 9);
             return;
         }
-        if (!is_pwrite && socks->Has(fd)) {
-            if (count > 0 && !ctx->arena.Contains(st.x[1], count)) { FailPosixInt(*ctx, st, 14); return; }
-            int err = 5;
-            const auto put = socks->Send(fd, ctx->arena.HostPtr(st.x[1]), count, err);
-            if (put < 0) { FailPosixInt(*ctx, st, err); return; }
-            st.x[0] = static_cast<std::uint64_t>(put);
-            return;
-        }
-        if (!is_pwrite && hub->IsPipeFd(fd)) {
+        if (!is_pwrite && fd >= FdHub::kPipeFdMin && fd <= FdHub::kPipeFdMax && hub->IsPipeFd(fd)) {
             if (count > 0 && !ctx->arena.Contains(st.x[1], count)) { FailPosixInt(*ctx, st, 14); return; }
             int err = 0;
             const auto put = hub->WritePipe(fd, ctx->arena.HostPtr(st.x[1]), count, err);
@@ -186,16 +195,27 @@ inline void RegisterPosixFdAndPipeIo(const std::shared_ptr<BionicContext>& ctx) 
             st.x[0] = static_cast<std::uint64_t>(put);
             return;
         }
-        if (hub->fs().Has(fd) && (count == 0 || ctx->arena.Contains(st.x[1], count))) {
-            if (hub->fs().IsReadOnlyFd(fd)) { FailPosixInt(*ctx, st, kPosixErofs); return; }
-            const std::int64_t off = is_pwrite ? static_cast<std::int64_t>(st.x[3]) : -1;
-            const auto put = hub->fs().Write(fd, ctx->arena.HostPtr(st.x[1]), count, off);
-            st.x[0] = (put >= 0) ? static_cast<std::uint64_t>(put) : static_cast<std::uint64_t>(-1LL);
+        if (!is_pwrite && fd >= SocketTable::kMinSocketFd && fd <= SocketTable::kMaxSocketFd && socks->Has(fd)) {
+            if (count > 0 && !ctx->arena.Contains(st.x[1], count)) { FailPosixInt(*ctx, st, 14); return; }
+            int err = 5;
+            const auto put = socks->Send(fd, ctx->arena.HostPtr(st.x[1]), count, err);
+            if (put < 0) { FailPosixInt(*ctx, st, err); return; }
+            st.x[0] = static_cast<std::uint64_t>(put);
             return;
         }
-        if (vfds->Lookup(fd) != VirtualDevKind::None) { st.x[0] = count; return; }
-        ctx->SetGuestErrno(st, 9);
-        st.x[0] = static_cast<std::uint64_t>(-1LL);
+        if (!is_pwrite && fd >= EpollHub::kMinEventFd && fd <= EpollHub::kMaxEventFd && ep->IsEventFd(fd)) {
+            if (count > 0 && !ctx->arena.Contains(st.x[1], count)) { FailPosixInt(*ctx, st, 14); return; }
+            int err = 22;
+            const auto put = ep->WriteEventFd(fd, ctx->arena.HostPtr(st.x[1]), count, err);
+            if (put < 0) { FailPosixInt(*ctx, st, err); return; }
+            st.x[0] = static_cast<std::uint64_t>(put);
+            return;
+        }
+        if (fd >= VirtualFdTable::kMinVirtualFd && fd <= VirtualFdTable::kMaxVirtualFd) {
+            if (count > 0 && !ctx->arena.Contains(st.x[1], count)) { FailPosixInt(*ctx, st, 14); return; }
+            if (vfds->Lookup(fd) != VirtualDevKind::None) { st.x[0] = count; return; }
+        }
+        FailPosixInt(*ctx, st, 9);
     };
     (void)t.Register("write", "libc.so", [do_write](GuestCpuState& st) { do_write(st, false); }, false);
     (void)t.Register("pwrite", "libc.so", [do_write](GuestCpuState& st) { do_write(st, true); }, false);
@@ -204,8 +224,8 @@ inline void RegisterPosixFdAndPipeIo(const std::shared_ptr<BionicContext>& ctx) 
 
     auto do_lseek = [ctx, hub](GuestCpuState& st) {
         const int fd = static_cast<int>(st.x[0]);
-        if (hub->fs().Has(fd)) {
-            const auto pos = hub->fs().Seek(fd, static_cast<std::int64_t>(st.x[1]), static_cast<int>(st.x[2]));
+        std::int64_t pos = -1;
+        if (hub->fs().TrySeek(fd, static_cast<std::int64_t>(st.x[1]), static_cast<int>(st.x[2]), pos)) {
             st.x[0] = (pos >= 0) ? static_cast<std::uint64_t>(pos) : static_cast<std::uint64_t>(-1LL);
             return;
         }
@@ -245,7 +265,20 @@ inline void RegisterPosixFdAndPipeIo(const std::shared_ptr<BionicContext>& ctx) 
 
     (void)t.Register("close", "libc.so", [vfds, hub, socks, ep](GuestCpuState& st) {
         const int fd = static_cast<int>(st.x[0]);
-        (void)ep->Close(fd); (void)socks->Close(fd); (void)hub->ClosePipe(fd); (void)hub->fs().Close(fd); (void)vfds->Close(fd);
+        if (fd >= SandboxFs::kMinSandboxFd) {
+            (void)hub->fs().Close(fd);
+        } else {
+            if (fd >= SocketTable::kMinSocketFd && fd <= EpollHub::kMaxEventFd) {
+                (void)ep->Close(fd);
+            }
+            if (fd >= SocketTable::kMinSocketFd && fd <= SocketTable::kMaxSocketFd) {
+                (void)socks->Close(fd);
+            } else if (fd >= VirtualFdTable::kMinVirtualFd && fd <= VirtualFdTable::kMaxVirtualFd) {
+                (void)vfds->Close(fd);
+            } else if (fd >= FdHub::kPipeFdMin && fd <= FdHub::kPipeFdMax) {
+                (void)hub->ClosePipe(fd);
+            }
+        }
         st.x[0] = 0;
     }, false);
     (void)t.Register("dup", "libc.so", [ctx, hub](GuestCpuState& st) {
@@ -257,20 +290,32 @@ inline void RegisterPosixFdAndPipeIo(const std::shared_ptr<BionicContext>& ctx) 
 
     auto do_fstat = [ctx, vfds, hub](GuestCpuState& st) {
         const int fd = static_cast<int>(st.x[0]);
-        std::filesystem::path host_p;
-        bool is_synthetic = false;
-        std::uint32_t syn_mode = 0;
-        std::string gkey;
-        if (hub->fs().StatFdDetailed(fd, host_p, is_synthetic, syn_mode, gkey)) {
-            const bool ok = is_synthetic ? WriteSyntheticDirStat(*ctx, st.x[1], gkey, syn_mode)
-                                         : WriteHostPathStat(*ctx, st.x[1], host_p);
-            st.x[0] = ok ? 0ULL : static_cast<std::uint64_t>(-1LL);
+        if (fd >= SandboxFs::kMinSandboxFd) {
+            std::filesystem::path host_p;
+            bool is_synthetic = false;
+            std::uint32_t syn_mode = 0;
+            std::string gkey;
+            if (hub->fs().StatFdDetailed(fd, host_p, is_synthetic, syn_mode, gkey)) {
+                const bool ok = is_synthetic ? WriteSyntheticDirStat(*ctx, st.x[1], gkey, syn_mode)
+                                             : WriteHostPathStat(*ctx, st.x[1], host_p);
+                st.x[0] = ok ? 0ULL : static_cast<std::uint64_t>(-1LL);
+                return;
+            }
+            ctx->SetGuestErrno(st, 9);
+            st.x[0] = static_cast<std::uint64_t>(-1LL);
             return;
         }
-        if (fd <= 2 || hub->IsPipeFd(fd) || vfds->Lookup(fd) != VirtualDevKind::None) {
-            const std::uint64_t sz = (vfds->Lookup(fd) == VirtualDevKind::TextBuffer) ? vfds->GetTextSize(fd) : 0ULL;
-            st.x[0] = WriteCharDevStat(*ctx, st.x[1], sz) ? 0ULL : static_cast<std::uint64_t>(-1LL);
+        if (fd <= 2 || (fd >= FdHub::kPipeFdMin && fd <= FdHub::kPipeFdMax && hub->IsPipeFd(fd))) {
+            st.x[0] = WriteCharDevStat(*ctx, st.x[1], 0ULL) ? 0ULL : static_cast<std::uint64_t>(-1LL);
             return;
+        }
+        if (fd >= VirtualFdTable::kMinVirtualFd && fd <= VirtualFdTable::kMaxVirtualFd) {
+            const auto kind = vfds->Lookup(fd);
+            if (kind != VirtualDevKind::None) {
+                const std::uint64_t sz = (kind == VirtualDevKind::TextBuffer) ? vfds->GetTextSize(fd) : 0ULL;
+                st.x[0] = WriteCharDevStat(*ctx, st.x[1], sz) ? 0ULL : static_cast<std::uint64_t>(-1LL);
+                return;
+            }
         }
         ctx->SetGuestErrno(st, 9);
         st.x[0] = static_cast<std::uint64_t>(-1LL);
@@ -317,6 +362,11 @@ inline void RegisterPosixFdAndPipeIo(const std::shared_ptr<BionicContext>& ctx) 
                 st.x[0] = 0; return;
             }
             if (res.kind == ResolvedPathKind::OverlayFileOrDir) {
+                if (res.read_only && res.has_cached_stat) {
+                    if (res.cached_stat.exists) { st.x[0] = 0; return; }
+                    hub->fs().enoent_cache().NoteMissing(res.host_path);
+                    FailPosixInt(*ctx, st, 2); return;
+                }
                 if (res.read_only && hub->fs().enoent_cache().IsMissing(res.host_path)) {
                     FailPosixInt(*ctx, st, 2); return;
                 }
@@ -341,7 +391,7 @@ inline void RegisterPosixFdAndPipeIo(const std::shared_ptr<BionicContext>& ctx) 
             const auto io_p = ToHostIoPath(res.host_path);
             if (std::filesystem::is_regular_file(io_p, ec) && !ec) { FailPosixInt(*ctx, st, 17); return; }
             std::filesystem::create_directories(io_p, ec);
-            hub->fs().enoent_cache().Clear();
+            hub->fs().InvalidateEnoentPath(res.host_path);
             st.x[0] = ec ? static_cast<std::uint64_t>(-1LL) : 0ULL;
             return;
         }
@@ -353,31 +403,52 @@ inline void RegisterPosixFdAndPipeIo(const std::shared_ptr<BionicContext>& ctx) 
     (void)t.Register("fcntl", "libc.so", [ctx, vfds, hub, socks, ep](GuestCpuState& st) {
         const int fd = static_cast<int>(st.x[0]);
         const int cmd = static_cast<int>(st.x[1]);
-        if (ep->IsEventFd(fd) || ep->IsEpollFd(fd)) {
+        if (fd >= SandboxFs::kMinSandboxFd) {
+            if (cmd == 0 || cmd == 1030) { // F_DUPFD / F_DUPFD_CLOEXEC
+                int err = 9;
+                const int nfd = hub->fs().DuplicateFd(fd, err);
+                if (nfd >= 0) { st.x[0] = static_cast<std::uint64_t>(nfd); return; }
+            }
+            if (cmd == 5 && st.x[2] != 0 && ctx->arena.IsWritable(st.x[2], 2)) { // F_GETLK -> F_UNLCK (2)
+                const std::int16_t unlck = 2;
+                (void)ctx->WriteGuestBytes(st.x[2], &unlck, 2);
+                st.x[0] = 0;
+                return;
+            }
+            if (hub->fs().Has(fd)) { st.x[0] = 0; return; }
+            ctx->SetGuestErrno(st, 9);
+            st.x[0] = static_cast<std::uint64_t>(-1LL);
+            return;
+        }
+        if (fd >= EpollHub::kMinEpollFd && fd <= EpollHub::kMaxEventFd &&
+            (ep->IsEventFd(fd) || ep->IsEpollFd(fd))) {
             if (cmd == 3) { st.x[0] = ep->IsEventFdNonBlocking(fd) ? 0x800ULL : 0ULL; return; }
             if (cmd == 4 && ep->IsEventFd(fd)) { ep->SetEventFdNonBlocking(fd, (st.x[2] & 0x800ULL) != 0); }
             st.x[0] = 0;
             return;
         }
-        if (socks->Has(fd)) {
+        if (fd >= SocketTable::kMinSocketFd && fd <= SocketTable::kMaxSocketFd && socks->Has(fd)) {
             if (cmd == 3) { st.x[0] = socks->IsNonBlocking(fd) ? 0x800ULL : 0ULL; return; }
             if (cmd == 4) { (void)socks->SetNonBlocking(fd, (st.x[2] & 0x800ULL) != 0); st.x[0] = 0; return; }
             st.x[0] = 0;
             return;
         }
-        if (hub->IsPipeFd(fd)) { if (cmd == 4) hub->SetPipeNonBlocking(fd, (st.x[2] & 0x800ULL) != 0); st.x[0] = 0; return; }
-        if (cmd == 0 || cmd == 1030) { // F_DUPFD / F_DUPFD_CLOEXEC
-            int err = 9;
-            const int nfd = hub->fs().DuplicateFd(fd, err);
-            if (nfd >= 0) { st.x[0] = static_cast<std::uint64_t>(nfd); return; }
+        if (fd >= FdHub::kPipeFdMin && fd <= FdHub::kPipeFdMax && hub->IsPipeFd(fd)) {
+            if (cmd == 4) hub->SetPipeNonBlocking(fd, (st.x[2] & 0x800ULL) != 0);
+            st.x[0] = 0;
+            return;
         }
-        if (cmd == 5 && st.x[2] != 0 && ctx->arena.IsWritable(st.x[2], 2)) { // F_GETLK -> F_UNLCK (2)
+        if (cmd == 5 && st.x[2] != 0 && ctx->arena.IsWritable(st.x[2], 2)) {
             const std::int16_t unlck = 2;
             (void)ctx->WriteGuestBytes(st.x[2], &unlck, 2);
             st.x[0] = 0;
             return;
         }
-        if (fd <= 2 || hub->fs().Has(fd) || vfds->Lookup(fd) != VirtualDevKind::None) { st.x[0] = 0; return; }
+        if (fd <= 2 || (fd >= VirtualFdTable::kMinVirtualFd && fd <= VirtualFdTable::kMaxVirtualFd &&
+                        vfds->Lookup(fd) != VirtualDevKind::None)) {
+            st.x[0] = 0;
+            return;
+        }
         ctx->SetGuestErrno(st, 9);
         st.x[0] = static_cast<std::uint64_t>(-1LL);
     });

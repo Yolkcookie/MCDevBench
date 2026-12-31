@@ -896,7 +896,7 @@ Result<CommandOutcome> runStatus(const ParsedArgs& args, Context& context) {
     outcome.data["timeline"]  = std::move(events);
     outcome.data["runtime"]   = state.value("runtime", json(nullptr));
     outcome.data["readiness"] = state.value("readiness", json(nullptr));
-    outcome.data["state_at"]  = response.result.value("state_at", 0);
+    outcome.data["state_at"]  = response.result.value("state_at", std::int64_t{0});
     return outcome;
 }
 

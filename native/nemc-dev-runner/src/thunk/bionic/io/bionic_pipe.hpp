@@ -6,6 +6,7 @@
 #include "thunk/bionic/io/fs/bionic_sandbox_fs.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -64,9 +65,14 @@ public:
         return true;
     }
 
-    bool IsPipeFd(int fd) const { std::lock_guard lk(mu_); return pipes_.contains(fd); }
+    bool IsPipeFd(int fd) const {
+        if (fd < kPipeFdMin || fd > kPipeFdMax) return false;
+        std::lock_guard lk(mu_);
+        return pipes_.contains(fd);
+    }
 
     bool IsPipeReadable(int fd) const {
+        if (fd < kPipeFdMin || fd > kPipeFdMax) return false;
         std::shared_ptr<PipeChannel> ch;
         {
             std::lock_guard lk(mu_);
@@ -79,6 +85,7 @@ public:
     }
 
     void SetPipeNonBlocking(int fd, bool nonblocking) {
+        if (fd < kPipeFdMin || fd > kPipeFdMax) return;
         std::shared_ptr<PipeChannel> ch;
         bool is_write = false;
         {
@@ -94,6 +101,7 @@ public:
     }
 
     std::int64_t ReadPipe(int fd, std::uint8_t* dst, std::size_t count, int& out_errno) {
+        if (fd < kPipeFdMin || fd > kPipeFdMax) { out_errno = 9; return -1; }
         std::shared_ptr<PipeChannel> ch;
         {
             std::lock_guard lk(mu_);
@@ -103,12 +111,13 @@ public:
         }
         if (count == 0) return 0;
         std::unique_lock clk(ch->mu);
-        if (ch->buf.empty() && !ch->write_closed) {
+        while (ch->buf.empty() && !ch->write_closed) {
             if (ch->nonblocking_read) { out_errno = 11; return -1; }
-            ch->cv.wait_for(clk, std::chrono::milliseconds(50), [&] {
-                return !ch->buf.empty() || ch->write_closed || shutdown_requested_;
+            if (shutdown_requested_.load(std::memory_order_acquire)) { out_errno = 4; return -1; }
+            (void)ch->cv.wait_for(clk, std::chrono::milliseconds(50), [&] {
+                return !ch->buf.empty() || ch->write_closed ||
+                       shutdown_requested_.load(std::memory_order_acquire);
             });
-            if (ch->buf.empty() && !ch->write_closed) { out_errno = 11; return -1; }
         }
         if (ch->buf.empty()) return 0;
         const std::size_t n = std::min(count, ch->buf.size());
@@ -117,6 +126,7 @@ public:
     }
 
     std::int64_t WritePipe(int fd, const std::uint8_t* src, std::size_t count, int& out_errno) {
+        if (fd < kPipeFdMin || fd > kPipeFdMax) { out_errno = 9; return -1; }
         std::shared_ptr<PipeChannel> ch;
         {
             std::lock_guard lk(mu_);
@@ -136,6 +146,7 @@ public:
     }
 
     bool ClosePipe(int fd) {
+        if (fd < kPipeFdMin || fd > kPipeFdMax) return false;
         std::shared_ptr<PipeChannel> ch;
         bool is_write = false;
         {
@@ -180,7 +191,7 @@ public:
         std::vector<std::shared_ptr<PipeChannel>> channels;
         {
             std::lock_guard lk(mu_);
-            shutdown_requested_ = true;
+            shutdown_requested_.store(true, std::memory_order_release);
             for (const auto& [fd, ep] : pipes_) channels.push_back(ep.channel);
         }
         for (const auto& ch : channels) ch->cv.notify_all();
@@ -202,7 +213,7 @@ private:
     }
 
     mutable std::mutex mu_;
-    bool shutdown_requested_ = false;
+    std::atomic<bool> shutdown_requested_{false};
     int next_pipe_fd_ = kPipeFdMin;
     std::vector<int> free_pipe_fds_;
     std::uint64_t next_waiter_id_ = 1;

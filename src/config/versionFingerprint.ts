@@ -178,7 +178,7 @@ export function getCurrentExtensionVersion(): string {
     } catch {
         // fallback below
     }
-    return '1.5.0';
+    return '1.6.0';
 }
 
 /**
@@ -711,6 +711,11 @@ export function upgradeGlobalSettingsData(
         out['logFilter.mode'] !== 'include'
     ) {
         delete out['logFilter.mode'];
+    }
+
+    // 4. 将旧版动态转译器引擎值 "dual" 自动迁移为 "multi"，避免 Schema 枚举警告
+    if (out['apkTranslator.jitMode'] === 'dual') {
+        out['apkTranslator.jitMode'] = 'multi';
     }
 
     return out;

@@ -230,9 +230,25 @@ public:
     void SetTextInputActive(bool active) noexcept {
         text_input_active_.store(active, std::memory_order_release);
     }
+    void SetInputModeStatus(bool alt_touch_mode, bool pointer_captured) noexcept {
+        alt_touch_mode_.store(alt_touch_mode, std::memory_order_release);
+        pointer_captured_.store(pointer_captured, std::memory_order_release);
+    }
     void SetWorldName(std::string name) { std::lock_guard lk(state_mu_); world_name_ = std::move(name); }
+    void UpdateAudioTelemetry(std::uint64_t streams, std::uint64_t callbacks, std::uint64_t nonzero_cbs,
+                              std::uint64_t frames, std::uint64_t wasapi_streams, float peak) {
+        std::lock_guard lk(state_mu_);
+        audio_streams_ = streams;
+        audio_callbacks_ = callbacks;
+        audio_nonzero_callbacks_ = nonzero_cbs;
+        audio_frames_ = frames;
+        audio_wasapi_streams_ = wasapi_streams;
+        audio_peak_ = peak;
+    }
+
     void MarkEnteredWorld() { std::lock_guard lk(state_mu_); phase_ = "in_world"; boot_stage_ = "in_world"; ++world_epoch_; }
-    void MarkReloadingWorld() { std::lock_guard lk(state_mu_); phase_ = "loading"; boot_stage_ = "starting_world"; }
+    void MarkReloadingWorld() { std::lock_guard lk(state_mu_); phase_ = "loading"; boot_stage_ = "reloading_world"; }
+    [[nodiscard]] int world_epoch() { std::lock_guard lk(state_mu_); return world_epoch_; }
 
     [[nodiscard]] std::shared_ptr<PendingRpcCmd> PopNextCommand() {
         std::lock_guard lk(cmd_mu_);
@@ -318,8 +334,16 @@ private:
                 {"swaps", swaps_},
                 {"window_visible", window_visible_},
                 {"text_input", text_input_active_.load(std::memory_order_acquire)},
+                {"alt_touch_mode", alt_touch_mode_.load(std::memory_order_acquire)},
+                {"pointer_captured", pointer_captured_.load(std::memory_order_acquire)},
                 {"engine_version", engine_ver_},
                 {"game_semver", game_semver_},
+                {"audio_streams", audio_streams_},
+                {"audio_callbacks", audio_callbacks_},
+                {"audio_nonzero_callbacks", audio_nonzero_callbacks_},
+                {"audio_frames", audio_frames_},
+                {"audio_wasapi_streams", audio_wasapi_streams_},
+                {"audio_peak", audio_peak_},
             });
         }
         if (method == "host.logs") {
@@ -451,6 +475,8 @@ private:
     std::thread accept_thread_;
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> text_input_active_{false};
+    std::atomic<bool> alt_touch_mode_{false};
+    std::atomic<bool> pointer_captured_{false};
 
     std::mutex state_mu_;
     thunk::IGraphicsBackend* graphics_ = nullptr;
@@ -466,6 +492,12 @@ private:
     std::uint32_t pending_resize_h_ = 0;
     std::string engine_ver_;
     std::string game_semver_;
+    std::uint64_t audio_streams_ = 0;
+    std::uint64_t audio_callbacks_ = 0;
+    std::uint64_t audio_nonzero_callbacks_ = 0;
+    std::uint64_t audio_frames_ = 0;
+    std::uint64_t audio_wasapi_streams_ = 0;
+    float audio_peak_ = 0.0f;
     std::deque<ServeLogLine> log_ring_;
     std::uint64_t last_log_seq_ = 0;
     RemoteInputState input_state_{};

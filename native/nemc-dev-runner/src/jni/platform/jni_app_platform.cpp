@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Implements Android AppPlatform storage-location, device-info, and React Callback JNI mocks.
 // Uses constexpr sorted tables for O(log N) method dispatch and keeps legacy storage empty on API 33.
+// nemc-size-exempt: Android AppPlatform JNI constexpr dispatch tables and bounded React Callback mocks.
 #include "jni/jvm/fake_jvm_internal.hpp"
 #include "jni/platform/jni_textbox_clipboard.hpp"
 #include "nemc/common/log.hpp"
@@ -8,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdio>
 #include <string_view>
 
 #ifdef _WIN32
@@ -23,6 +25,52 @@ struct DirMethodEntry {
     std::string_view target;
 };
 
+float QueryHostDisplayRefreshRateHz() noexcept {
+    static const float cached_hz = []() noexcept -> float {
+#ifdef _WIN32
+        DEVMODEW dm{};
+        dm.dmSize = sizeof(dm);
+        if (::EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) != FALSE &&
+            dm.dmDisplayFrequency > 1U) {
+            return std::clamp(static_cast<float>(dm.dmDisplayFrequency), 30.0f, 360.0f);
+        }
+#endif
+        return 60.0f;
+    }();
+    return cached_hz;
+}
+
+std::uint64_t QueryHostFramePeriodNanos() noexcept {
+    return static_cast<std::uint64_t>(1'000'000'000.0 / static_cast<double>(QueryHostDisplayRefreshRateHz()));
+}
+
+std::int32_t QueryHostUtcOffsetMinutes() noexcept {
+    static const std::int32_t cached_min = []() noexcept -> std::int32_t {
+#ifdef _WIN32
+        TIME_ZONE_INFORMATION tzi{};
+        const DWORD state = ::GetTimeZoneInformation(&tzi);
+        if (state != TIME_ZONE_ID_INVALID) {
+            LONG bias = tzi.Bias;
+            if (state == TIME_ZONE_ID_DAYLIGHT) bias += tzi.DaylightBias;
+            else if (state == TIME_ZONE_ID_STANDARD) bias += tzi.StandardBias;
+            return static_cast<std::int32_t>(-bias); // local - UTC in minutes
+        }
+#endif
+        return 0;
+    }();
+    return cached_min;
+}
+
+std::string FormatHostTimeZoneId() {
+    const std::int32_t off = QueryHostUtcOffsetMinutes();
+    if (off == 0) return "UTC";
+    const char sign = (off >= 0) ? '+' : '-';
+    const std::int32_t abs_min = (off >= 0) ? off : -off;
+    char buf[16]{};
+    std::snprintf(buf, sizeof(buf), "GMT%c%02d:%02d", sign, abs_min / 60, abs_min % 60);
+    return std::string(buf);
+}
+
 constexpr std::array<DirMethodEntry, 5> kDirMethodTable = {{
     {"getCacheDir",         kGuestCacheDir},
     {"getExternalCacheDir", kGuestExternalCacheDir},
@@ -33,26 +81,10 @@ constexpr std::array<DirMethodEntry, 5> kDirMethodTable = {{
 static_assert(IsSortedDispatchTable(kDirMethodTable), "kDirMethodTable must stay sorted");
 
 enum class StrPlatAction : std::uint8_t {
-    TextBoxBackend,
-    ReadClipboard,
-    LegacyExternalDir,
-    InternalDir,
-    ExternalDir,
-    SharingDir,
-    GalleryDir,
-    PackageName,
-    ConstStr,
-    UuidV4,
-    AndroidIdHex16,
-    DeviceId,
-    MacAddress,
-    Board,
-    Model,
-    Brand,
-    OsVersion,
-    Abi,
-    FilePath,
-    ReceiverClassName,
+    TextBoxBackend, ReadClipboard, LegacyExternalDir, InternalDir, ExternalDir,
+    SharingDir, GalleryDir, PackageName, ConstStr, UuidV4, AndroidIdHex16,
+    DeviceId, MacAddress, Board, Model, Brand, OsVersion, Abi, FilePath,
+    ReceiverClassName, LocalTimeZone,
 };
 
 struct StrPlatEntry {
@@ -105,7 +137,7 @@ constexpr std::array<StrPlatEntry, 47> kStrPlatTable = {{
     {"getSoCName",                   StrPlatAction::ConstStr, "Qualcomm Snapdragon 8 Gen 2"},
     {"getSysLanguage",               StrPlatAction::ConstStr, "en_US"},
     {"getTextBoxBackend",            StrPlatAction::TextBoxBackend},
-    {"getTimeZone",                  StrPlatAction::ConstStr, "UTC"},
+    {"getTimeZone",                  StrPlatAction::LocalTimeZone},
     {"getUserLanguage",              StrPlatAction::ConstStr, "en_US"},
     {"readFromClipboard",            StrPlatAction::ReadClipboard},
     {"toLanguageTag",                StrPlatAction::ConstStr, "en-US"},
@@ -113,23 +145,10 @@ constexpr std::array<StrPlatEntry, 47> kStrPlatTable = {{
 static_assert(IsSortedDispatchTable(kStrPlatTable), "kStrPlatTable must stay sorted");
 
 enum class PrimPlatAction : std::uint8_t {
-    ConstU64,
-    ConstF32,
-    WindowWidth,
-    WindowHeight,
-    HideLogo,
-    LockCursor,
-    UnlockCursor,
-    HasHardwareKeyboard,
-    SdkInt,
-    NumCores,
-    TotalMemory,
-    MemoryLimit,
-    FreeMemory,
-    SignaturesHashCode,
-    TimeFromProcessStart,
-    IsRootedOrEmulator,
-    DensityDpi,
+    ConstU64, ConstF32, WindowWidth, WindowHeight, HideLogo, LockCursor, UnlockCursor,
+    HasHardwareKeyboard, SdkInt, NumCores, PerfCoreCount, TotalMemory, MemoryLimit, FreeMemory,
+    SignaturesHashCode, TimeFromProcessStart, IsRootedOrEmulator, DensityDpi,
+    RefreshRate, PresentationDeadlineNanos, TimezoneOffsetMinutes, TimezoneOffsetMs,
 };
 
 struct PrimPlatEntry {
@@ -139,7 +158,7 @@ struct PrimPlatEntry {
     float imm_f32 = 0.0f;
 };
 
-constexpr std::array<PrimPlatEntry, 53> kPrimPlatTable = {{
+constexpr std::array<PrimPlatEntry, 55> kPrimPlatTable = {{
     {"captionBar",                        PrimPlatAction::ConstU64, 4ULL},
     {"checkKeepStartSize",                PrimPlatAction::IsRootedOrEmulator},
     {"copyInnerAssetDir",                 PrimPlatAction::ConstU64, 1ULL},
@@ -166,14 +185,16 @@ constexpr std::array<PrimPlatEntry, 53> kPrimPlatTable = {{
     {"getNumCores",                       PrimPlatAction::NumCores},
     {"getOrientation",                    PrimPlatAction::ConstU64, 2ULL},
     {"getPSSMemory",                      PrimPlatAction::ConstU64, 512ULL * 1024 * 1024},
-    {"getPerformanceCoreCount",           PrimPlatAction::ConstU64, kDefaultGuestPerfCoreCount},
+    {"getPerformanceCoreCount",           PrimPlatAction::PerfCoreCount},
     {"getPlatformDpi",                    PrimPlatAction::DensityDpi},
-    {"getPresentationDeadlineNanos",      PrimPlatAction::ConstU64, 16'666'666ULL},
-    {"getRefreshRate",                    PrimPlatAction::ConstF32, 0ULL, 60.0f},
+    {"getPresentationDeadlineNanos",      PrimPlatAction::PresentationDeadlineNanos},
+    {"getRawOffset",                      PrimPlatAction::TimezoneOffsetMs},
+    {"getRefreshRate",                    PrimPlatAction::RefreshRate},
     {"getScreenHeight",                   PrimPlatAction::WindowHeight},
     {"getScreenWidth",                    PrimPlatAction::WindowWidth},
     {"getSignaturesHashCode",             PrimPlatAction::SignaturesHashCode},
     {"getTimeFromProcessStart",           PrimPlatAction::TimeFromProcessStart},
+    {"getTimezoneOffset",                 PrimPlatAction::TimezoneOffsetMinutes},
     {"getTotalMemory",                    PrimPlatAction::TotalMemory},
     {"getUsedMemory",                     PrimPlatAction::ConstU64, 512ULL * 1024 * 1024},
     {"getWidth",                          PrimPlatAction::WindowWidth},
@@ -198,11 +219,56 @@ static_assert(IsSortedDispatchTable(kPrimPlatTable), "kPrimPlatTable must stay s
 
 } // namespace
 
+void FakeJvm::Impl::PruneJsCallbacksLocked() noexcept {
+    auto delete_if_host_owned = [this](std::uint64_t id) noexcept {
+        auto oit = objects.find(id);
+        if (oit != objects.end() && oit->second.linked_handle == id) {
+            DeleteRefLocked(id);
+        }
+    };
+    // Pass 1: Prefer evicting already-invoked callbacks so pending uninvoked callbacks are preserved.
+    if (js_callbacks.size() > kMaxJsCallbacks) {
+        for (auto it = js_callback_order.begin();
+             it != js_callback_order.end() && js_callbacks.size() > kMaxJsCallbacks;) {
+            const std::uint64_t id = *it;
+            auto cbit = js_callbacks.find(id);
+            if (cbit == js_callbacks.end()) {
+                it = js_callback_order.erase(it);
+                continue;
+            }
+            if (cbit->second.invoked) {
+                js_callbacks.erase(cbit);
+                delete_if_host_owned(id);
+                it = js_callback_order.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    // Pass 2: Hard-cap fallback if > kMaxJsCallbacks fire-and-forget uninvoked callbacks accumulate.
+    while (js_callbacks.size() > kMaxJsCallbacks && !js_callback_order.empty()) {
+        const std::uint64_t old_id = js_callback_order.front();
+        js_callback_order.pop_front();
+        if (js_callbacks.erase(old_id) > 0) {
+            delete_if_host_owned(old_id);
+        }
+    }
+    if (js_callback_order.size() > kMaxJsCallbacks * 4U) {
+        std::deque<std::uint64_t> compacted;
+        for (const std::uint64_t id : js_callback_order) {
+            if (js_callbacks.contains(id)) compacted.push_back(id);
+        }
+        js_callback_order.swap(compacted);
+    }
+}
+
 std::uint64_t FakeJvm::CreateJsCallback() {
     std::lock_guard<std::mutex> lock(impl_->mu);
     const std::uint64_t id = impl_->CreateObjectLocked("com/facebook/react/bridge/Callback");
     impl_->objects[id].linked_handle = id;
     impl_->js_callbacks[id] = JsCallbackResult{};
+    impl_->js_callback_order.push_back(id);
+    impl_->PruneJsCallbacksLocked();
     return id;
 }
 
@@ -217,8 +283,17 @@ JsCallbackResult FakeJvm::ReadJsCallbackResult(std::uint64_t handle) const {
 void FakeJvm::ReleaseJsCallback(std::uint64_t handle) {
     if (handle == 0) return;
     std::lock_guard<std::mutex> lock(impl_->mu);
-    impl_->js_callbacks.erase(handle);
-    impl_->DeleteRefLocked(handle);
+    if (impl_->js_callbacks.erase(handle) > 0) {
+        auto oit = impl_->objects.find(handle);
+        if (oit != impl_->objects.end() && oit->second.linked_handle == handle) {
+            impl_->DeleteRefLocked(handle);
+        }
+    }
+}
+
+std::size_t FakeJvm::JsCallbackCount() const noexcept {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    return impl_->js_callbacks.size();
 }
 
 void FakeJvm::EnqueueTickAction(GuestTickAction action) {
@@ -236,6 +311,13 @@ bool FakeJvm::HasRuntimeMsgToken(std::string_view token) const {
 std::string FakeJvm::LastTopScreen() const {
     std::lock_guard<std::mutex> lock(impl_->mu);
     return impl_->last_top_screen;
+}
+
+void FakeJvm::ClearLastTopScreenIf(std::string_view expected) {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    if (expected.empty() || impl_->last_top_screen == expected) {
+        impl_->last_top_screen.clear();
+    }
 }
 
 bool FakeJvm::IsCursorLockRequested() const noexcept {
@@ -374,6 +456,9 @@ bool FakeJvm::Impl::TryHandleAppPlatformObjectCallLocked(std::uint64_t receiver_
                     std::replace(val.begin(), val.end(), '/', '.');
                 }
                 break;
+            case StrPlatAction::LocalTimeZone:
+                val = FormatHostTimeZoneId();
+                break;
         }
     } else if (m.name.find("Path") != std::string::npos ||
                m.name.find("Dir") != std::string::npos ||
@@ -393,35 +478,43 @@ bool FakeJvm::Impl::TryHandleAppPlatformPrimCallLocked(std::uint64_t receiver_id
                                                        JniCallStyle style,
                                                        std::size_t first_reg) {
     // React/NetEase Callback capture for nativeJsCall(env, activity, json, callback).
-    if (auto oit = objects.find(receiver_id); oit != objects.end()) {
-        if (auto cit = class_names_by_id.find(oit->second.class_id);
-            cit != class_names_by_id.end() &&
-            (cit->second == "com/facebook/react/bridge/Callback" ||
-             m.name == "Result" || m.name == "Reject")) {
-            const std::uint64_t cb_key = oit->second.linked_handle != 0 ? oit->second.linked_handle : receiver_id;
-            auto& cb_res = js_callbacks[cb_key];
-            if (m.name == "Result") {
-                const auto args = ReadJniArgsLocked(st, style, first_reg, 2);
-                cb_res.invoked = true;
-                cb_res.rejected = false;
-                cb_res.code = static_cast<std::int32_t>(static_cast<std::int64_t>(args[0]));
-                cb_res.payload = ExtractFirstStringArgLocked(args[1]);
-                log::Debug("JsBridge", "Callback.Result(code=" + std::to_string(cb_res.code) + ")");
-                return true;
-            }
-            if (m.name == "Reject") {
-                const auto args = ReadJniArgsLocked(st, style, first_reg, 1);
-                cb_res.invoked = true;
-                cb_res.rejected = true;
-                cb_res.code = static_cast<std::int32_t>(static_cast<std::int64_t>(args[0]));
-                log::Warn("JsBridge", "Callback.Reject(code=" + std::to_string(cb_res.code) + ")");
-                return true;
-            }
-            if (m.name == "invoke") {
-                const auto args = ReadJniArgsLocked(st, style, first_reg, 1);
-                cb_res.invoked = true;
-                cb_res.payload = ExtractFirstStringArgLocked(args[0]);
-                return true;
+    const bool is_cb_method = (m.name == "Result" || m.name == "Reject" || m.name == "invoke");
+    if (is_cb_method) {
+        if (auto oit = objects.find(receiver_id); oit != objects.end()) {
+            auto cit = class_names_by_id.find(oit->second.class_id);
+            const bool is_cb_class = (cit != class_names_by_id.end() &&
+                                      cit->second == "com/facebook/react/bridge/Callback");
+            if (is_cb_class || m.name == "Result" || m.name == "Reject") {
+                const std::uint64_t cb_key = oit->second.linked_handle != 0 ? oit->second.linked_handle : receiver_id;
+                const auto [cb_it, inserted] = js_callbacks.try_emplace(cb_key);
+                if (inserted) {
+                    js_callback_order.push_back(cb_key);
+                    PruneJsCallbacksLocked();
+                }
+                auto& cb_res = js_callbacks[cb_key];
+                if (m.name == "Result") {
+                    const auto args = ReadJniArgsLocked(st, style, first_reg, 2);
+                    cb_res.invoked = true;
+                    cb_res.rejected = false;
+                    cb_res.code = static_cast<std::int32_t>(static_cast<std::int64_t>(args[0]));
+                    cb_res.payload = ExtractFirstStringArgLocked(args[1]);
+                    log::Debug("JsBridge", "Callback.Result(code=" + std::to_string(cb_res.code) + ")");
+                    return true;
+                }
+                if (m.name == "Reject") {
+                    const auto args = ReadJniArgsLocked(st, style, first_reg, 1);
+                    cb_res.invoked = true;
+                    cb_res.rejected = true;
+                    cb_res.code = static_cast<std::int32_t>(static_cast<std::int64_t>(args[0]));
+                    log::Warn("JsBridge", "Callback.Reject(code=" + std::to_string(cb_res.code) + ")");
+                    return true;
+                }
+                if (m.name == "invoke") {
+                    const auto args = ReadJniArgsLocked(st, style, first_reg, 1);
+                    cb_res.invoked = true;
+                    cb_res.payload = ExtractFirstStringArgLocked(args[0]);
+                    return true;
+                }
             }
         }
     }
@@ -484,6 +577,9 @@ bool FakeJvm::Impl::TryHandleAppPlatformPrimCallLocked(std::uint64_t receiver_id
             break;
         case PrimPlatAction::SdkInt:             st.x[0] = cfg.device_profile.sdk_int; break;
         case PrimPlatAction::NumCores:           st.x[0] = cfg.device_profile.cpu_cores; break;
+        case PrimPlatAction::PerfCoreCount:
+            st.x[0] = DetectGuestPerformanceCoreCount(cfg.device_profile.cpu_cores);
+            break;
         case PrimPlatAction::TotalMemory:        st.x[0] = cfg.device_profile.total_memory_bytes; break;
         case PrimPlatAction::MemoryLimit:        st.x[0] = cfg.device_profile.total_memory_bytes - (128ULL * 1024 * 1024); break;
         case PrimPlatAction::FreeMemory:         st.x[0] = (cfg.device_profile.total_memory_bytes * 3ULL) / 4ULL; break;
@@ -494,7 +590,15 @@ bool FakeJvm::Impl::TryHandleAppPlatformPrimCallLocked(std::uint64_t receiver_id
         case PrimPlatAction::IsRootedOrEmulator:
             st.x[0] = (cfg.device_profile.is_rooted || cfg.device_profile.is_emulator) ? 1ULL : 0ULL;
             break;
-        case PrimPlatAction::DensityDpi:         st.x[0] = cfg.device_profile.density_dpi; break;
+        case PrimPlatAction::DensityDpi:                st.x[0] = cfg.device_profile.density_dpi; break;
+        case PrimPlatAction::RefreshRate:               st.SetS(0, QueryHostDisplayRefreshRateHz()); break;
+        case PrimPlatAction::PresentationDeadlineNanos: st.x[0] = QueryHostFramePeriodNanos(); break;
+        case PrimPlatAction::TimezoneOffsetMinutes:
+            st.x[0] = static_cast<std::uint64_t>(static_cast<std::int64_t>(-QueryHostUtcOffsetMinutes()));
+            break;
+        case PrimPlatAction::TimezoneOffsetMs:
+            st.x[0] = static_cast<std::uint64_t>(static_cast<std::int64_t>(QueryHostUtcOffsetMinutes()) * 60'000LL);
+            break;
     }
     return true;
 }

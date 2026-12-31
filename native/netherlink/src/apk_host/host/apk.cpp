@@ -74,7 +74,7 @@ namespace apk {
         } else if (e.method || e.size != e.packed) throw std::runtime_error("unsupported ZIP compression");
         if (nl_crc(raw.data(), e.size) != e.crc) throw std::runtime_error("APK CRC mismatch: " + key);
         // Verify before caching. Callers receive a copy, not a mutable shared stream.
-        if (e.size <= 64 * 1024 && key.starts_with("assets/")) {
+        if (e.size <= 512 * 1024 && key.starts_with("assets/")) {
             cached.bytes = Bytes(raw);
             cached.entry = &e;
         }

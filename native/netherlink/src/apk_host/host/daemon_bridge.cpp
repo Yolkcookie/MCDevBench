@@ -48,8 +48,11 @@ constexpr auto kLevelQuery =
 constexpr auto kSceneQuery =
     "(lambda s: s is not None and s.getName()=='launcher_scene' and s.setVisible(False) is "
     "None)(getattr(__import__('sys').modules.get('launcher.launcher'),'base_scene',None))";
-constexpr auto kHudQuery = "[__import__('clientlevel').get_level_id(), "
-                           "__import__('mod.client.extraClientApi',fromlist=['GetTopUI']).GetTopUI()]";
+constexpr auto kHudQuery =
+    "[__import__('clientlevel').get_level_id(), "
+    "__import__('mod.client.extraClientApi',fromlist=['GetTopUI']).GetTopUI(), "
+    "any((s == 'hud_screen' or s.endswith('.hud_screen') or s == 'in_game_play_screen' or s.endswith('.in_game_play_screen')) "
+    "for s in (__import__('_gui').get_all_screen_fullnames() or []))]";
 constexpr auto kTopUiQuery =
     "[__import__('clientlevel').get_level_id(), "
     "(lambda s: s[-1] if s else __import__('mod.client.extraClientApi',fromlist=['GetTopUI']).GetTopUI())"
@@ -114,6 +117,8 @@ MappedKeyPair resolveNamedKey(string_view rawName) {
     if (k == "rshift") return {60, 54};
     if (k == "lctrl") return {113, 29};
     if (k == "rctrl") return {114, 97};
+    if (k == "alt" || k == "lalt" || k == "altleft") return {57, 56};
+    if (k == "ralt" || k == "altright") return {58, 100};
     if (k == "up" || k == "arrowup") return {19, 103};
     if (k == "down" || k == "arrowdown") return {20, 108};
     if (k == "left" || k == "arrowleft") return {21, 105};
@@ -558,10 +563,23 @@ public:
             }
         }
         if (!activeCmd_) {
-            // 空闲时周期同步顶层 UI 屏幕名，确保桌面窗口打开背包/暂停/聊天时自动释放鼠标光标
+            // 空闲游玩期使用零开销原生 C++ nativeIsInGame 检测是否仍在存档内（顶层屏幕名由 setRuntimeMsg 实时推送），
+            // 避免每 280ms 注入 Python eval 触发 RN Call / RN Return 刷屏、磁盘写日志与 GIL 抢占掉帧
+            if (h.hasNativeIsInGame()) {
+                if ((curTicks % 16U) == 0U && !h.queryNativeIsInGame()) {
+                    if (h.nowGameNs() >= nextTopUiCheckNs_) {
+                        topUiPollActive_  = true;
+                        nextTopUiCheckNs_ = h.nowGameNs() + 350'000'000ULL;
+                        return issueJsCall(h, "__builtin__", "eval", Json::array({kTopUiQuery}));
+                    }
+                } else if ((curTicks % 16U) == 0U) {
+                    leftWorldPollCount_ = 0;
+                }
+                return 0;
+            }
             if (h.nowGameNs() >= nextTopUiCheckNs_) {
                 topUiPollActive_  = true;
-                nextTopUiCheckNs_ = h.nowGameNs() + 280'000'000ULL;
+                nextTopUiCheckNs_ = h.nowGameNs() + 1'500'000'000ULL;
                 return issueJsCall(h, "__builtin__", "eval", Json::array({kTopUiQuery}));
             }
             return 0;
@@ -634,6 +652,7 @@ private:
         refreshAddons,
         bootstrapBridge,
         startWorld,
+        checkPlayWorld,
         waitLevel,
         hideLauncher,
         waitHud,
@@ -677,12 +696,16 @@ private:
     Addr driveBootStage(Host& h) {
         ++bootAttempts_;
         auto syncWinBootCopy = [this](const char* stageKey, const wchar_t* badge, const wchar_t* title, const wchar_t* detail, int idx) {
+            bool isReloadingExistingWorld = false;
             {
                 std::lock_guard lock(stateMutex_);
-                bootStageName_ = stageKey;
+                isReloadingExistingWorld = (worldEpoch_ > 0);
+                bootStageName_           = isReloadingExistingWorld ? "reloading_world" : stageKey;
             }
-            if (auto* win = graphics_.nativeWindow()) {
-                win->setLoadingStage(badge, title, detail, idx, 4);
+            if (!isReloadingExistingWorld) {
+                if (auto* win = graphics_.nativeWindow()) {
+                    win->setLoadingStage(badge, title, detail, idx, 4);
+                }
             }
         };
         if (bootStage_ == BootStage::quitWorld) {
@@ -700,7 +723,12 @@ private:
                 h,
                 "__builtin__",
                 "eval",
-                Json::array({"__import__('clientlevel').get_level_id() in (None, -1, '-1', '')"})
+                Json::array({
+                    "[__import__('clientlevel').get_level_id() in (None, -1, '-1', ''), "
+                    "not any(('saving' in s or s == 'hud_screen' or s.endswith('.hud_screen') "
+                    "or s == 'in_game_play_screen' or s.endswith('.in_game_play_screen') or 'pause_screen' in s) "
+                    "for s in (__import__('_gui').get_all_screen_fullnames() or []))]"
+                })
             );
         }
         if (bootStage_ == BootStage::refreshAddons) {
@@ -764,9 +792,19 @@ private:
                 {"DATA_ROOTS", {"/sdcard/files", "/data/files"}},
                 {"SESSION_DIR", kSessionDir},
                 {"WORLDS_DIR", "/data/files/nl/worlds"},
+                {"ALLOW_PLAY_RETRY", true},
+                {"IS_PLAY_RETRY_ATTEMPT", playWorldRetries_ > 0},
                 {"NL_CONFIG", nlCfg},
             };
             return issueJsCall(h, "__builtin__", "execfile", Json::array({kWorldScriptPath, globalsArg}));
+        }
+        if (bootStage_ == BootStage::checkPlayWorld) {
+            return issueJsCall(
+                h,
+                "__builtin__",
+                "eval",
+                Json::array({"bool(getattr(__import__('sys'), '_nl_last_play_world_ok', False))"})
+            );
         }
         if (bootStage_ == BootStage::waitLevel) {
             syncWinBootCopy(
@@ -794,8 +832,15 @@ private:
         return 0;
     }
 
+    void resetBootAttemptClock() {
+        bootAttempts_       = 0;
+        bootStageWallStart_ = Clock::now();
+    }
+
     void scheduleBootRetry(Host& h, uint64_t delayNs = 500'000'000ULL) {
-        if (bootAttempts_ > 360) {
+        // 非实时加载态下虚拟时钟在线程睡眠时会快进，必须同时满足真实墙钟满 150 秒才判定进入世界超时，避免全新生成无限地形时被虚拟时钟提前中断
+        const auto wallElapsed = Clock::now() - bootStageWallStart_;
+        if (bootAttempts_ > 360 && wallElapsed > std::chrono::seconds(150)) {
             throw std::runtime_error("APK translator timed out entering world");
         }
         nextRetryNs_ = h.nowGameNs() + delayNs;
@@ -803,38 +848,59 @@ private:
 
     void handleBootReply(Host& h, const Json& ret) {
         if (bootStage_ == BootStage::quitWorld) {
-            bootStage_    = BootStage::waitLeftWorld;
-            bootAttempts_ = 0;
-            nextRetryNs_  = h.nowGameNs() + 500'000'000ULL;
+            bootStage_ = BootStage::waitLeftWorld;
+            resetBootAttemptClock();
+            nextRetryNs_ = h.nowGameNs() + 1'500'000'000ULL;
             return;
         }
         if (bootStage_ == BootStage::waitLeftWorld) {
-            if (!ret.is_boolean() || !ret.get<bool>()) {
-                scheduleBootRetry(h);
+            const bool lvlCleared = ret.is_array() && ret.size() >= 1 && ret[0].is_boolean() && ret[0].get<bool>();
+            const bool uiCleared  = ret.is_array() && ret.size() >= 2 && ret[1].is_boolean() && ret[1].get<bool>();
+            if (!lvlCleared || (!uiCleared && bootAttempts_ < 8)) {
+                scheduleBootRetry(h, 300'000'000ULL);
                 return;
             }
-            bootStage_    = reloadRefreshAddons_ ? BootStage::refreshAddons : BootStage::bootstrapBridge;
-            bootAttempts_ = 0;
-            nextRetryNs_  = h.nowGameNs() + 1'000'000'000ULL;
+            playWorldRetries_ = 0;
+            bootStage_        = reloadRefreshAddons_ ? BootStage::refreshAddons : BootStage::bootstrapBridge;
+            resetBootAttemptClock();
+            nextRetryNs_ = h.nowGameNs() + 600'000'000ULL;
             return;
         }
         if (bootStage_ == BootStage::refreshAddons) {
             reloadRefreshAddons_ = false;
             bootStage_           = BootStage::bootstrapBridge;
-            bootAttempts_        = 0;
-            nextRetryNs_         = 0;
+            resetBootAttemptClock();
+            nextRetryNs_ = 0;
             return;
         }
         if (bootStage_ == BootStage::bootstrapBridge) {
-            bootStage_    = BootStage::startWorld;
-            bootAttempts_ = 0;
-            nextRetryNs_  = 0;
+            playWorldRetries_ = 0;
+            bootStage_        = BootStage::startWorld;
+            resetBootAttemptClock();
+            nextRetryNs_ = 0;
             return;
         }
         if (bootStage_ == BootStage::startWorld) {
-            bootStage_    = BootStage::waitLevel;
-            bootAttempts_ = 0;
-            nextRetryNs_  = 0;
+            bootStage_ = BootStage::checkPlayWorld;
+            resetBootAttemptClock();
+            nextRetryNs_ = 0;
+            return;
+        }
+        if (bootStage_ == BootStage::checkPlayWorld) {
+            if (ret.is_boolean() && ret.get<bool>()) {
+                playWorldRetries_ = 0;
+                bootStage_        = BootStage::waitLevel;
+                resetBootAttemptClock();
+                nextRetryNs_ = 0;
+                return;
+            }
+            if (++playWorldRetries_ > 40) {
+                pushLog("E", "[ApkTranslator] world.play_world returned False after 40 retries");
+                playWorldRetries_ = 0;
+            }
+            bootStage_ = BootStage::startWorld;
+            resetBootAttemptClock();
+            nextRetryNs_ = h.nowGameNs() + 600'000'000ULL;
             return;
         }
         if (bootStage_ == BootStage::waitLevel) {
@@ -842,31 +908,45 @@ private:
                 scheduleBootRetry(h);
                 return;
             }
-            bootStage_    = BootStage::hideLauncher;
-            bootAttempts_ = 0;
-            nextRetryNs_  = 0;
+            bootStage_ = BootStage::hideLauncher;
+            resetBootAttemptClock();
+            nextRetryNs_ = 0;
             return;
         }
         if (bootStage_ == BootStage::hideLauncher) {
-            bootStage_    = BootStage::waitHud;
-            bootAttempts_ = 0;
-            nextRetryNs_  = 0;
+            bootStage_ = BootStage::waitHud;
+            resetBootAttemptClock();
+            nextRetryNs_ = 0;
             return;
         }
         if (bootStage_ == BootStage::waitHud) {
-            if (!ret.is_array() || ret.size() != 2 || !ret[1].is_string()) {
+            if (!ret.is_array() || ret.size() < 2) {
                 scheduleBootRetry(h);
                 return;
             }
-            const string topUi = ret[1].get<string>();
-            const auto dotPos  = topUi.rfind('.');
-            const string leaf  = dotPos == string::npos ? topUi : topUi.substr(dotPos + 1);
-            if (leaf != "hud_screen" && leaf != "in_game_play_screen") {
+            const auto& lvl = ret[0];
+            const bool validLvl = !lvl.is_null()
+                && !(lvl.is_number_integer() && lvl.get<int64_t>() == -1)
+                && !(lvl.is_string() && (lvl.get<string>().empty() || lvl.get<string>() == "-1"));
+            if (!validLvl) {
                 scheduleBootRetry(h);
                 return;
             }
-            h.updateTopScreen(topUi);
+            const string topUi  = ret[1].is_string() ? ret[1].get<string>() : string{};
+            const auto   dotPos = topUi.rfind('.');
+            const string leaf   = dotPos == string::npos ? topUi : topUi.substr(dotPos + 1);
+            const bool   hasHud = (ret.size() >= 3 && ret[2].is_boolean() && ret[2].get<bool>());
+            const bool   hudReady = (leaf == "hud_screen" || leaf == "in_game_play_screen")
+                || (hasHud && leaf.find("progress_screen") == string::npos && leaf.find("saving") == string::npos);
+            if (!hudReady) {
+                scheduleBootRetry(h);
+                return;
+            }
+            if (auto* win = graphics_.nativeWindow()) {
+                win->markInWorld();
+            }
             h.enterRealtimeMode();
+            h.updateTopScreen((leaf == "hud_screen" || leaf == "in_game_play_screen") ? topUi : string("hud_screen"));
             bootStage_        = BootStage::inWorld;
             bootAttempts_     = 0;
             leftWorldPollCount_ = 0;
@@ -877,9 +957,6 @@ private:
                 phase_         = "in_world";
                 bootStageName_ = "in_world";
                 ++worldEpoch_;
-            }
-            if (auto* win = graphics_.nativeWindow()) {
-                win->markInWorld();
             }
             pushLog("I", "[ApkTranslator] World ready (" + worldId_ + ")");
 
@@ -928,14 +1005,21 @@ private:
                     return issueJsCall(h, "_nl_win64_bridge", "poll_server", Json::array({cmd.serverReqId}));
                 }
             } else {
-                // addons 或 world 重载：异步退档并重进存档，立即回复调用方以便主控等待 world_epoch 自增
+                // addons 或 world 重载：异步退档并重进存档，保持转译器进程与多路线程池常驻原地切换世界
                 {
                     std::lock_guard lock(stateMutex_);
-                    phase_ = "loading";
+                    phase_         = "loading";
+                    bootStageName_ = "reloading_world";
                 }
                 reloadRefreshAddons_ = (kind == "addons");
+                if (auto* win = graphics_.nativeWindow()) {
+                    win->markOutOfWorld();
+                }
+                h.leaveRealtimeMode();
                 bootStage_           = BootStage::quitWorld;
-                bootAttempts_        = 0;
+                leftWorldPollCount_  = 0;
+                playWorldRetries_    = 0;
+                resetBootAttemptClock();
                 nextRetryNs_         = 0;
                 finishActiveCommand(makeOkReply(Json{
                     {"kind", kind},
@@ -1159,7 +1243,9 @@ private:
 
     Json dispatchControlRequest(const string& method, const Json& params) {
         if (method == "host.status") {
-            std::lock_guard lock(stateMutex_);
+            std::lock_guard  lock(stateMutex_);
+            const AudioStats astats = host_.audioStats();
+            auto*            win    = graphics_.nativeWindow();
             return makeOkReply(Json{
                 {"pid", int(GetCurrentProcessId())},
                 {"phase", phase_},
@@ -1172,8 +1258,16 @@ private:
                 {"swaps", swapsSnap_},
                 {"window_visible", windowVisibleSnap_},
                 {"text_input", host_.isTextInputActive()},
+                {"alt_touch_mode", win ? win->isAltTouchMode() : false},
+                {"pointer_captured", win ? win->isPointerCaptured() : false},
                 {"engine_version", engineVerSnap_},
                 {"game_semver", gameSemVerSnap_},
+                {"audio_streams", astats.streamsStarted},
+                {"audio_callbacks", astats.callbacksInvoked},
+                {"audio_nonzero_callbacks", astats.nonZeroCallbacks},
+                {"audio_frames", astats.framesRendered},
+                {"audio_wasapi_streams", astats.wasapiStreamsStarted},
+                {"audio_peak", astats.peakAmplitude},
             });
         }
 
@@ -1297,6 +1391,19 @@ private:
                 const auto mapped = resolveNamedKey(params.value("key", ""));
                 if (mapped.androidCode <= 0) {
                     return makeOkReply(Json{{"accepted", false}, {"reason", "unmapped_key"}});
+                }
+                if ((mapped.androidCode == 57 || mapped.androidCode == 58) && !host_.isTextInputActive()) {
+                    bool isInWorldNow = false;
+                    {
+                        std::lock_guard lock(stateMutex_);
+                        isInWorldNow = (phase_ == "in_world");
+                    }
+                    if (isInWorldNow) {
+                        if (action == "down" || action == "press") {
+                            win->toggleAltTouchMode();
+                        }
+                        return makeOkReply(Json{{"accepted", true}, {"alt_touch_toggle", true}});
+                    }
                 }
                 const bool     suppressChar = params.value("suppress_char", false);
                 const unsigned explicitMeta = (params.value("shift", false) ? 0x41u : 0u)
@@ -1457,7 +1564,9 @@ private:
     bool      reloadRefreshAddons_ = false;
     bool      topUiPollActive_     = false;
     int       leftWorldPollCount_  = 0;
+    int       playWorldRetries_    = 0;
     unsigned  bootAttempts_        = 0;
+    Clock::time_point bootStageWallStart_ = Clock::now();
     Addr      activeCallback_      = 0;
     uint64_t  nextRetryNs_         = 0;
     uint64_t  nextTopUiCheckNs_    = 0;
@@ -1481,6 +1590,7 @@ int runServeSession(Host& host, Graphics& graphics, const ServeOptions& options)
         std::cerr << "blocked: cannot start local control server for APK translator\n";
         return 1;
     }
+    host.setIgnoreActivityQuit(true);
     host.logSink = [&controller](string_view level, string_view text) {
         controller.pushLog(level, text);
     };

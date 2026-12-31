@@ -6,6 +6,7 @@ import * as vscode from 'vscode';
 import {
     MCDEV_ROOT_SETTING_KEY,
     annotateBatchWithLogFilter,
+    getCurrentExtensionVersion,
     getGlobalSettings,
     getMcdevSetting,
     reconcileProjectMcdevJsonOnDisk,
@@ -14,8 +15,10 @@ import {
 import { McdkProcessManager, ParsedLogLine } from '../runtime';
 import { writeNlkRuntimeConfig } from '../utils';
 import {
+    capturePcMinecraftWindowAudio,
     capturePcMinecraftWindowFrame,
     postPcMinecraftWindowInput,
+    shutdownPcMinecraftWindowAudio,
 } from '../native/pcWindowStream';
 import {
     BUNDLED_NETHERLINK_APK_NAME,
@@ -30,17 +33,24 @@ import {
     NETHERLINK_DEFAULT_PORT,
     NETHERLINK_LAUNCHER_COMPONENT,
     NETHERLINK_PAIR_URI_PREFIX,
+    VALID_STREAM_CODEC_MODES,
+    VALID_STREAM_FPS_VALUES,
+    VALID_STREAM_MAX_EDGE_VALUES,
     applyDeviceOrder,
+    assignDeviceAdbSerial,
     buildShareablePairingUri,
     clampRelativeCoord,
     classifyNlkDeviceRoute,
     classifyPairingAddresses,
     convertNlkLogRecord,
+    deduplicateManagedBuiltinEmulatorDevices,
     extractPairingOffer,
     hasCrossPlatformGameLeftWorld,
     isApkSignatureConflictError,
     isApkTranslatorDevice,
     isConnectorAgentOutdated,
+    isManagedBuiltinSdkEmulatorName,
+    isNlkDaemonOutdated,
     isNlkGamePhaseLive,
     isRemoteWindowsPcDevice,
     isUnsupportedWirelessApkPushError,
@@ -52,8 +62,11 @@ import {
     pickLaunchTargetDevice,
     pickSyncTargetDevices,
     pickTargetDevice,
+    pruneStaleDeviceAdbSerials,
+    reconcileDeviceAdbSerialMapOnInit,
     resolveConnectedPeConnectorTarget,
     resolvePairingCompletion,
+    resolveUninstallConnectorPackage,
     shouldPromptEmulatorInfiniteWorldWarning,
     shouldShowDeviceStreamDropdowns,
     summarizeSyncResult,
@@ -75,7 +88,7 @@ import {
     waitEmulatorInputEventsNative,
 } from '../emulator/nativeWindow';
 import { isRemoteNameActive } from '../utils/remoteUri';
-import type { ApkTranslatorManager } from '../translator';
+import { shouldSuggestMultiLaneFallbackOnLaunchFailure, type ApkTranslatorManager } from '../translator';
 import {
     CrossPlatformTargetKind,
     buildCrossPlatformLaunchProgress,
@@ -121,9 +134,6 @@ const AUTO_CONNECTOR_SCAN_INTERVAL_MS = 4500;
 const AUTO_PAIR_SERIAL_COOLDOWN_MS = 15_000;
 const DEFAULT_AUTO_REFRESH_MS = -1;
 const VALID_AUTO_REFRESH_VALUES = [-1, 500, 1000, 1500] as const;
-const VALID_STREAM_CODEC_MODES: readonly NetherLinkStreamCodecMode[] = ['auto', 'h265', 'h264', 'mjpeg'];
-const VALID_STREAM_FPS_VALUES = [0, 60, 45, 30, 15] as const;
-const VALID_STREAM_MAX_EDGE_VALUES = [0, 2560, 1920, 1280, 960, 640] as const;
 const APK_FILENAME = BUNDLED_NETHERLINK_APK_NAME;
 
 interface RunNlkOptions {
@@ -168,6 +178,7 @@ export class NetherLinkManager implements vscode.Disposable {
     private readonly notifiedLegacyVanillaSerials = new Set<string>();
     private readonly busyByDevice = new Map<string, string>();
     private readonly stoppingDeviceIds = new Set<string>();
+    private readonly reloadingWorldUntilByDevice = new Map<string, number>();
     private readonly enteredWorldDeviceIds = new Set<string>();
     private readonly userExitedWorldDeviceIds = new Set<string>();
     private readonly pendingLaunchBaselineByDevice = new Map<
@@ -237,6 +248,7 @@ export class NetherLinkManager implements vscode.Disposable {
     private lastError?: string;
     private builtinEmulator?: BuiltinEmulatorManager;
     private apkTranslator?: ApkTranslatorManager;
+    private lastNemcFallbackPromptAt = 0;
     private readonly emulatorDisposables: vscode.Disposable[] = [];
     private readonly translatorDisposables: vscode.Disposable[] = [];
 
@@ -252,14 +264,15 @@ export class NetherLinkManager implements vscode.Disposable {
         this.deviceOrder = Array.isArray(savedOrder) ? normalizeDeviceOrderIds(savedOrder) : [];
         const savedUsbIds = context.workspaceState.get<string[]>(USB_PAIRED_DEVICES_KEY, []);
         this.usbPairedDeviceIds = new Set(Array.isArray(savedUsbIds) ? savedUsbIds.filter(Boolean) : []);
-        const rawSerialMap = context.workspaceState.get<Record<string, string>>(DEVICE_ADB_SERIAL_MAP_KEY, {});
-        this.deviceAdbSerials = {};
-        if (rawSerialMap && typeof rawSerialMap === 'object') {
-            for (const [devId, serial] of Object.entries(rawSerialMap)) {
-                if (devId && typeof serial === 'string' && serial.trim()) {
-                    this.deviceAdbSerials[devId] = serial.trim();
-                }
-            }
+        const globalSerialMap = context.globalState.get<Record<string, string>>(DEVICE_ADB_SERIAL_MAP_KEY);
+        const workspaceSerialMap = context.workspaceState.get<Record<string, string>>(DEVICE_ADB_SERIAL_MAP_KEY);
+        const serialInit = reconcileDeviceAdbSerialMapOnInit(globalSerialMap, workspaceSerialMap);
+        this.deviceAdbSerials = serialInit.serials;
+        if (serialInit.shouldUpdateGlobal) {
+            void context.globalState.update(DEVICE_ADB_SERIAL_MAP_KEY, { ...this.deviceAdbSerials });
+        }
+        if (serialInit.shouldClearWorkspace) {
+            void context.workspaceState.update(DEVICE_ADB_SERIAL_MAP_KEY, undefined);
         }
         const savedRefresh = context.workspaceState.get<number>(AUTO_REFRESH_MS_KEY, DEFAULT_AUTO_REFRESH_MS);
         this.autoRefreshMs = (VALID_AUTO_REFRESH_VALUES as readonly number[]).includes(savedRefresh)
@@ -353,6 +366,8 @@ export class NetherLinkManager implements vscode.Disposable {
             },
             capturePcWindowFrame: (pid, maxHeight) =>
                 capturePcMinecraftWindowFrame(this.context.extensionPath, pid, maxHeight),
+            capturePcWindowAudio: pid =>
+                capturePcMinecraftWindowAudio(this.context.extensionPath, pid),
             postPcWindowInput: (pid, cmd) =>
                 postPcMinecraftWindowInput(this.context.extensionPath, pid, cmd),
         });
@@ -402,15 +417,18 @@ export class NetherLinkManager implements vscode.Disposable {
         if (deviceId === '__booting_emulator__') {
             return true;
         }
+        const dev = this.devices.find(d => d.id === deviceId);
+        if (dev?.isRemotePc || dev?.isApkTranslator) {
+            return false;
+        }
         const mappedSerial = this.deviceAdbSerials[deviceId];
         if (mappedSerial && mappedSerial === this.builtinEmulator.serial) {
             return true;
         }
         const rawName = this.rawDeviceNamesById.get(deviceId) || '';
-        if (/\bsdk_gphone/i.test(rawName)) {
+        if (isManagedBuiltinSdkEmulatorName(rawName, dev?.platform)) {
             return true;
         }
-        const dev = this.devices.find(d => d.id === deviceId);
         return Boolean(dev && /^(?:Android \d+|mcdk_android_\d+)$/i.test((dev.name || '').trim()));
     }
 
@@ -556,14 +574,17 @@ export class NetherLinkManager implements vscode.Disposable {
             this.builtinEmulator.getSnapshot().vmState === 'running' &&
             !this.builtinEmulator.getSnapshot().mcTestInstalled
         ) {
-            return {
-                ready: false,
-                revealMode: 'emulator',
-                targetDevice: readiness.targetDevice,
-                message: this.isZh
-                    ? '安卓模拟器尚未安装网易《我的世界测试版》，请先在安卓模拟器面板点击「安装游戏」'
-                    : 'Minecraft Dev APK is not installed in the Android emulator yet. Click "Install Game" first.',
-            };
+            const refreshedSnap = await this.builtinEmulator.recheckInstalledPackages();
+            if (!refreshedSnap.mcTestInstalled) {
+                return {
+                    ready: false,
+                    revealMode: 'emulator',
+                    targetDevice: readiness.targetDevice,
+                    message: this.isZh
+                        ? '安卓模拟器尚未安装网易《我的世界测试版》，请先在安卓模拟器面板点击「安装游戏」'
+                        : 'Minecraft Dev APK is not installed in the Android emulator yet. Click "Install Game" first.',
+                };
+            }
         }
 
         return readiness;
@@ -576,7 +597,7 @@ export class NetherLinkManager implements vscode.Disposable {
                       ...progress,
                       deviceName: formatTranslatorLaunchBadgeName(
                           progress.deviceName,
-                          this.apkTranslator?.getSnapshot().jitMode ?? 'dual',
+                          this.apkTranslator?.getSnapshot().jitMode ?? 'nemc',
                           this.isZh
                       ),
                   }
@@ -662,20 +683,29 @@ export class NetherLinkManager implements vscode.Disposable {
         const workspacePath = this.requireWorkspacePath();
 
         if (this.apkTranslator) {
+            await this.apkTranslator.waitForPendingJitSwitch();
             await this.apkTranslator.refreshEnvironment().catch(() => undefined);
+            await this.refreshStatusGuaranteed(false).catch(() => undefined);
         }
         let emuSnap = this.builtinEmulator?.getSnapshot();
         const transSnap = this.apkTranslator?.getSnapshot();
         const translatorGraphicsReady = Boolean(
             transSnap && (transSnap.jitMode === 'nemc' || transSnap.angleReady)
         );
-        const target =
-            this.devices.length > 0
-                ? pickLaunchTargetDevice(this.devices, this.selectedDeviceId)
-                : undefined;
+        const explicitTransSelected = Boolean(
+            this.selectedDeviceId &&
+                transSnap?.deviceId &&
+                this.selectedDeviceId === transSnap.deviceId
+        );
+        const target = explicitTransSelected
+            ? this.devices.find(d => d.id === transSnap!.deviceId || d.isApkTranslator)
+            : this.devices.length > 0
+              ? pickLaunchTargetDevice(this.devices, this.selectedDeviceId)
+              : undefined;
 
         const wantTranslator = Boolean(
-            target?.isApkTranslator ||
+            explicitTransSelected ||
+                target?.isApkTranslator ||
                 (!target &&
                     transSnap?.supported &&
                     transSnap.hostBinaryReady &&
@@ -883,6 +913,11 @@ export class NetherLinkManager implements vscode.Disposable {
                 if (!aborted) {
                     const errText = err instanceof Error ? err.message : String(err);
                     this.appendNoticeToLog(errText, 'error', curDeviceId);
+                    this.promptSwitchToMultiLaneOnPrimaryEngineFailure(errText, {
+                        canAutoRelaunch: true,
+                        deviceId: curDeviceId,
+                        aborted,
+                    });
                     const liveDev = this.devices.find(d => d.id === curDeviceId);
                     if (!liveDev?.online || !isNlkGamePhaseLive(liveDev.game?.phase)) {
                         this.pendingLaunchSessions.delete(curSessionId);
@@ -909,6 +944,9 @@ export class NetherLinkManager implements vscode.Disposable {
                         ? '安卓模拟器尚未部署，请先在展开的安卓模拟器面板点击「一键部署」'
                         : 'Android emulator is not deployed yet. Deploy it in the emulator panel first.',
                 };
+            }
+            if (emuSnap.vmState === 'running' && !emuSnap.mcTestInstalled) {
+                emuSnap = await this.builtinEmulator.recheckInstalledPackages();
             }
             if (emuSnap.vmState === 'running' && !emuSnap.mcTestInstalled) {
                 return {
@@ -1025,6 +1063,9 @@ export class NetherLinkManager implements vscode.Disposable {
                 }
 
                 emuSnap = this.builtinEmulator.getSnapshot();
+                if (!emuSnap.mcTestInstalled) {
+                    emuSnap = await this.builtinEmulator.recheckInstalledPackages();
+                }
                 if (!emuSnap.mcTestInstalled) {
                     this.pendingLaunchSessions.delete(curSessionId);
                     this.activeExternalSessions.delete(curSessionId);
@@ -1387,7 +1428,7 @@ export class NetherLinkManager implements vscode.Disposable {
                 : this.streamFps,
             deviceStreamFps: { ...this.deviceStreamFps },
             streamMaxEdge: target
-                ? (this.deviceStreamMaxEdge[target.id] ?? (target.isEmulator ? 1280 : this.streamMaxEdge))
+                ? (this.deviceStreamMaxEdge[target.id] ?? this.streamMaxEdge)
                 : this.streamMaxEdge,
             deviceStreamMaxEdge: { ...this.deviceStreamMaxEdge },
             streamCodecs: { ...this.activeStreamCodecs },
@@ -1553,9 +1594,9 @@ export class NetherLinkManager implements vscode.Disposable {
         if (!this.daemonRunning) {
             await this.evictLegacyNlkHomeDaemons(nlkPath);
         }
-        if (this.daemonRunning && this.isRunningDaemonOutdated(nlkPath)) {
-            await this.runNlk(['daemon', 'stop'], { timeoutMs: 5000 }).catch(() => undefined);
-            this.daemonRunning = false;
+        const liveInfo = readNlkDaemonInfo();
+        if (liveInfo && this.isRunningDaemonOutdated(nlkPath, liveInfo)) {
+            await this.stopRunningDaemonForUpgrade();
         }
         this.ensurePersistentDaemonIfNeeded();
         let res = await this.runNlk<Record<string, unknown>>(['pair', '--no-window'], { timeoutMs: 15_000 });
@@ -1701,8 +1742,72 @@ export class NetherLinkManager implements vscode.Disposable {
         }
     }
 
-    public async getStreamEndpoint(): Promise<NlkStreamEndpointInfo> {
+    public getStreamEndpoint(): Promise<NlkStreamEndpointInfo> {
         return this.streamServer.ensureStarted();
+    }
+
+    /**
+     * 当动态转译器第一引擎「虚拟内存映射 (nemc)」启动失败时，在 VS Code 通知里建议切换为「多路并行」引擎。
+     */
+    private promptSwitchToMultiLaneOnPrimaryEngineFailure(
+        errorMessage: string,
+        options?: {
+            readonly canAutoRelaunch?: boolean;
+            readonly deviceId?: string;
+            readonly aborted?: boolean;
+        }
+    ): void {
+        const translator = this.apkTranslator;
+        if (!translator) {
+            return;
+        }
+        const isTranslatorTarget = options?.deviceId
+            ? this.isManagedApkTranslatorDevice(options.deviceId)
+            : true;
+        const jitMode = translator.getSnapshot().jitMode;
+        if (
+            !shouldSuggestMultiLaneFallbackOnLaunchFailure({
+                isTranslatorTarget,
+                jitMode,
+                aborted: options?.aborted,
+                errorMessage,
+            })
+        ) {
+            return;
+        }
+        // 避免 runCrossPlatformWithAutoBoot 与 launchGame 冒泡异常重复弹窗
+        const now = Date.now();
+        if (now - this.lastNemcFallbackPromptAt < 3000) {
+            return;
+        }
+        this.lastNemcFallbackPromptAt = now;
+
+        const switchAndRetryBtn = this.isZh ? '切换为多路并行并重试' : 'Switch to Multi-Lane & Retry';
+        const switchOnlyBtn = this.isZh ? '切换为多路并行' : 'Switch to Multi-Lane';
+        const promptText = this.isZh
+            ? '动态转译器「虚拟内存映射」引擎启动失败，建议切换为「多路并行」引擎。'
+            : 'Dynamic translator "Virtual Memory Mapping" engine failed to start. Switching to "Multi-Lane Parallel" is recommended.';
+        const buttons = options?.canAutoRelaunch
+            ? [switchAndRetryBtn, switchOnlyBtn]
+            : [switchOnlyBtn];
+
+        void vscode.window.showWarningMessage(promptText, ...buttons).then(async picked => {
+            if (!picked || this.disposed || !this.apkTranslator) {
+                return;
+            }
+            try {
+                await this.apkTranslator.setJitMode('multi');
+                if (picked === switchAndRetryBtn) {
+                    const res = await this.runCrossPlatformWithAutoBoot();
+                    if (!res.launched && res.message) {
+                        void vscode.window.showWarningMessage(res.message);
+                    }
+                }
+            } catch (err) {
+                const errMsg = err instanceof Error ? err.message : String(err);
+                void vscode.window.showErrorMessage(`MCDevBench: ${errMsg}`);
+            }
+        });
     }
 
     public async ensureStreamCapableDaemon(): Promise<NlkDaemonInfo | null> {
@@ -1711,19 +1816,23 @@ export class NetherLinkManager implements vscode.Disposable {
             return null;
         }
         const existing = readNlkDaemonInfo();
-        if (existing && existing.streamCapable && existing.keepAliveCapable && !this.isRunningDaemonOutdated(nlkPath)) {
-            return existing;
+        if (
+            existing &&
+            existing.streamCapable &&
+            existing.keepAliveCapable &&
+            !this.isRunningDaemonOutdated(nlkPath, existing)
+        ) {
+            const probe = await this.daemonControl
+                .call<Record<string, unknown>>('daemon.status', {}, 1500)
+                .catch(() => null);
+            if (probe?.ok) {
+                return existing;
+            }
         }
         if (existing) {
-            await this.runNlk(['daemon', 'stop'], { timeoutMs: 5000 }).catch(() => undefined);
-            this.daemonRunning = false;
-            this.daemonStartedAtMs = 0;
+            await this.stopRunningDaemonForUpgrade();
         }
-        this.ensurePersistentDaemonIfNeeded();
-        const statusRes = await this.runNlk<Record<string, unknown>>(['daemon', 'status'], { timeoutMs: 6000 }).catch(() => null);
-        if (statusRes?.envelope?.data) {
-            this.applyDaemonStatusPayload(statusRes.envelope.data);
-        }
+        await this.startAndWaitForDaemonReady();
         return readNlkDaemonInfo();
     }
 
@@ -1778,8 +1887,10 @@ export class NetherLinkManager implements vscode.Disposable {
             const rawName = (this.rawDeviceNamesById.get(deviceId) || targetDev?.name || '').trim();
             const mappedSerial = this.deviceAdbSerials[deviceId];
             const isBuiltinEmu =
-                /\bsdk_gphone/i.test(rawName) ||
-                /^(?:Android \d+|mcdk_android_\d+)$/i.test((targetDev?.name || '').trim());
+                !targetDev?.isRemotePc &&
+                !targetDev?.isApkTranslator &&
+                (isManagedBuiltinSdkEmulatorName(rawName, targetDev?.platform) ||
+                    /^Android \d+$/i.test((targetDev?.name || '').trim()));
             const wasOnlyPairedDevice = this.devices.length <= 1;
 
             const sessionId = `netherlink-${deviceId}`;
@@ -1829,7 +1940,7 @@ export class NetherLinkManager implements vscode.Disposable {
             }
             if (this.deviceAdbSerials[deviceId] !== undefined) {
                 delete this.deviceAdbSerials[deviceId];
-                await this.context.workspaceState.update(DEVICE_ADB_SERIAL_MAP_KEY, this.deviceAdbSerials);
+                await this.persistDeviceAdbSerials();
             }
             if (this.usbPairedDeviceIds.delete(deviceId)) {
                 await this.persistUsbPairedDeviceIds();
@@ -1839,10 +1950,15 @@ export class NetherLinkManager implements vscode.Disposable {
                 await this.context.globalState.update(DEVICE_ORDER_GLOBAL_KEY, this.deviceOrder);
             }
 
-            // 从设备列表删除手机/模拟器时，同步通过 ADB 自动卸载该设备上的连接器 APK（转译器与远程 PC 节点跳过 ADB 卸载）
+            // 若删除的只是历史残留的重复受管安卓模拟器记录，且列表中仍留有另一条受管安卓模拟器记录，绝不能误卸载模拟器内的连接器
+            const hasRemainingBuiltinEmu =
+                isBuiltinEmu &&
+                this.devices.some(d => d.id !== deviceId && this.isManagedBuiltinEmulatorDevice(d.id));
+
+            // 从设备列表删除手机/模拟器时，同步通过 ADB 自动卸载该设备上的连接器 APK（转译器、远程 PC 节点与重复模拟器残留项跳过 ADB 卸载）
             if (targetDev?.isApkTranslator) {
                 await this.apkTranslator?.handleRemovedFromDeviceList();
-            } else if (!targetDev?.isRemotePc) {
+            } else if (!targetDev?.isRemotePc && !hasRemainingBuiltinEmu) {
                 await this.uninstallConnectorForRemovedDevice({
                     rawName,
                     mappedSerial,
@@ -1920,7 +2036,13 @@ export class NetherLinkManager implements vscode.Disposable {
                 if (this.devices.some(d => d.online)) {
                     this.devices = this.devices.map(d => ({ ...d, online: false }));
                 }
-            } else if (!forceStartDaemon && liveInfo && liveInfo.keepAliveCapable && liveInfo.streamCapable && !this.isRunningDaemonOutdated(nlkPath)) {
+            } else if (
+                !forceStartDaemon &&
+                liveInfo &&
+                liveInfo.keepAliveCapable &&
+                liveInfo.streamCapable &&
+                !this.isRunningDaemonOutdated(nlkPath, liveInfo)
+            ) {
                 const statusReply = await this.daemonControl.call<Record<string, unknown>>('daemon.status', {}, 4000).catch(() => null);
                 if (statusReply?.ok && statusReply.result) {
                     handledViaTcp = true;
@@ -1955,17 +2077,16 @@ export class NetherLinkManager implements vscode.Disposable {
                     this.applyDaemonStatusPayload(daemonRes.envelope?.data);
                 }
 
-                // 若后台常驻 daemon 早于当前磁盘上的 nlk.exe 编译时间，或为外部启动的原版 nlk（缺少实时流 / keep_alive 能力），立即静默重启切换
+                // 若后台常驻 daemon 版本落后于当前扩展、二进制已更新或缺少流能力，立即停旧并拉起新版常驻进程
                 const currentInfo = readNlkDaemonInfo();
                 if (
                     this.daemonRunning &&
-                    (this.isRunningDaemonOutdated(nlkPath) || !currentInfo?.streamCapable || !currentInfo?.keepAliveCapable)
+                    (this.isRunningDaemonOutdated(nlkPath, currentInfo) ||
+                        !currentInfo?.streamCapable ||
+                        !currentInfo?.keepAliveCapable)
                 ) {
-                    await this.runNlk(['daemon', 'stop'], { timeoutMs: 5000 }).catch(() => undefined);
-                    this.daemonRunning = false;
-                    this.daemonStartedAtMs = 0;
-                    const restartedRes = await this.runNlk<Record<string, unknown>>(['daemon', 'status'], { timeoutMs: 6000 });
-                    this.applyDaemonStatusPayload(restartedRes.envelope?.data);
+                    await this.stopRunningDaemonForUpgrade();
+                    await this.startAndWaitForDaemonReady();
                 }
 
                 if (this.daemonRunning) {
@@ -2021,9 +2142,9 @@ export class NetherLinkManager implements vscode.Disposable {
             if (!this.daemonRunning) {
                 await this.evictLegacyNlkHomeDaemons(nlkPath);
             }
-            if (this.daemonRunning && this.isRunningDaemonOutdated(nlkPath)) {
-                await this.runNlk(['daemon', 'stop'], { timeoutMs: 5000 }).catch(() => undefined);
-                this.daemonRunning = false;
+            const liveInfo = readNlkDaemonInfo();
+            if (liveInfo && this.isRunningDaemonOutdated(nlkPath, liveInfo)) {
+                await this.stopRunningDaemonForUpgrade();
             }
             this.ensurePersistentDaemonIfNeeded();
 
@@ -2436,6 +2557,12 @@ export class NetherLinkManager implements vscode.Disposable {
                 if (this.userExitedWorldDeviceIds.delete(resolvedDeviceId)) {
                     return;
                 }
+                if (platform === 'apk_translator') {
+                    this.promptSwitchToMultiLaneOnPrimaryEngineFailure(
+                        err instanceof Error ? err.message : String(err),
+                        { canAutoRelaunch: true, deviceId: resolvedDeviceId }
+                    );
+                }
                 const latestDev = this.devices.find(d => d.id === resolvedDeviceId);
                 if (!latestDev?.online || !isNlkGamePhaseLive(latestDev.game?.phase)) {
                     this.activeExternalSessions.delete(sessionId);
@@ -2515,42 +2642,54 @@ export class NetherLinkManager implements vscode.Disposable {
         await Promise.all(
             targets.map(async target => {
                 try {
+                    if (reloadMode === 'world' || reloadMode === 'addons') {
+                        this.reloadingWorldUntilByDevice.set(target.id, Date.now() + 45_000);
+                    }
                     const singleSummary = await this.runForDevice(target.id, 'sync', async resolvedDeviceId => {
-                        const res = await this.runNlk<Record<string, unknown>>(
-                            [
-                                'sync',
-                                '--reload',
-                                reloadMode,
-                                '--project',
-                                workspacePath,
-                                '--config',
-                                nlkConfig.configPath,
-                            ],
-                            {
-                                cwd: workspacePath,
-                                timeoutMs: 120_000,
-                                includeDeviceSelector: false,
-                                deviceIdOverride: resolvedDeviceId,
+                        if (reloadMode === 'world' || reloadMode === 'addons') {
+                            this.reloadingWorldUntilByDevice.set(resolvedDeviceId, Date.now() + 45_000);
+                        }
+                        try {
+                            const res = await this.runNlk<Record<string, unknown>>(
+                                [
+                                    'sync',
+                                    '--reload',
+                                    reloadMode,
+                                    '--project',
+                                    workspacePath,
+                                    '--config',
+                                    nlkConfig.configPath,
+                                ],
+                                {
+                                    cwd: workspacePath,
+                                    timeoutMs: 120_000,
+                                    includeDeviceSelector: false,
+                                    deviceIdOverride: resolvedDeviceId,
+                                }
+                            );
+                            if (!res.envelope?.ok) {
+                                throw new Error(
+                                    res.envelope?.error?.message || res.stderr.trim() || 'Failed to sync mods to Android'
+                                );
                             }
-                        );
-                        if (!res.envelope?.ok) {
-                            throw new Error(
-                                res.envelope?.error?.message || res.stderr.trim() || 'Failed to sync mods to Android'
-                            );
+                            const summary = summarizeSyncResult(res.envelope.data, this.isZh);
+                            this.appendNoticeToLog(summary, 'system', resolvedDeviceId, '[HotReload]');
+                            if (res.exitCode === 6) {
+                                this.appendNoticeToLog(
+                                    this.isZh
+                                        ? '部分 Python 模块热重载出现异常，请检查上方报错堆栈'
+                                        : 'Some Python modules failed during hot-reload',
+                                    'error',
+                                    resolvedDeviceId,
+                                    '[HotReload]'
+                                );
+                            }
+                            return targets.length > 1 ? `${target.name}: ${summary}` : summary;
+                        } finally {
+                            if (reloadMode === 'world' || reloadMode === 'addons') {
+                                this.reloadingWorldUntilByDevice.set(resolvedDeviceId, Date.now() + 2500);
+                            }
                         }
-                        const summary = summarizeSyncResult(res.envelope.data, this.isZh);
-                        this.appendNoticeToLog(summary, 'system', resolvedDeviceId, '[HotReload]');
-                        if (res.exitCode === 6) {
-                            this.appendNoticeToLog(
-                                this.isZh
-                                    ? '部分 Python 模块热重载出现异常，请检查上方报错堆栈'
-                                    : 'Some Python modules failed during hot-reload',
-                                'error',
-                                resolvedDeviceId,
-                                '[HotReload]'
-                            );
-                        }
-                        return targets.length > 1 ? `${target.name}: ${summary}` : summary;
                     });
                     summaries.push(singleSummary);
                 } catch (err) {
@@ -2590,27 +2729,39 @@ export class NetherLinkManager implements vscode.Disposable {
         await Promise.all(
             effectiveIds.map(async devId => {
                 try {
+                    if (kind === 'world' || kind === 'addons') {
+                        this.reloadingWorldUntilByDevice.set(devId, Date.now() + 45_000);
+                    }
                     await this.runForDevice(devId, `reload-${kind}`, async resolvedDeviceId => {
-                        const res = await this.runNlk<Record<string, unknown>>(['reload', kind], {
-                            timeoutMs: 100_000,
-                            includeDeviceSelector: false,
-                            deviceIdOverride: resolvedDeviceId,
-                        });
-                        if (!res.envelope?.ok) {
-                            throw new Error(
-                                res.envelope?.error?.message || res.stderr.trim() || `Failed to reload ${kind}`
-                            );
+                        if (kind === 'world' || kind === 'addons') {
+                            this.reloadingWorldUntilByDevice.set(resolvedDeviceId, Date.now() + 45_000);
                         }
-                        const isWorld = kind === 'world';
-                        const reloadText = this.isZh
-                            ? (kind === 'world' ? '已重新进入存档' : kind === 'addons' ? '已重载附加包' : '已重载脚本')
-                            : `Reload (${kind}) finished`;
-                        this.appendNoticeToLog(
-                            reloadText,
-                            'system',
-                            resolvedDeviceId,
-                            isWorld ? '[MCDK] [Game]' : '[HotReload]'
-                        );
+                        try {
+                            const res = await this.runNlk<Record<string, unknown>>(['reload', kind], {
+                                timeoutMs: 100_000,
+                                includeDeviceSelector: false,
+                                deviceIdOverride: resolvedDeviceId,
+                            });
+                            if (!res.envelope?.ok) {
+                                throw new Error(
+                                    res.envelope?.error?.message || res.stderr.trim() || `Failed to reload ${kind}`
+                                );
+                            }
+                            const isWorld = kind === 'world';
+                            const reloadText = this.isZh
+                                ? (kind === 'world' ? '已重新进入存档' : kind === 'addons' ? '已重载附加包' : '已重载脚本')
+                                : `Reload (${kind}) finished`;
+                            this.appendNoticeToLog(
+                                reloadText,
+                                'system',
+                                resolvedDeviceId,
+                                isWorld ? '[MCDK] [Game]' : '[HotReload]'
+                            );
+                        } finally {
+                            if (kind === 'world' || kind === 'addons') {
+                                this.reloadingWorldUntilByDevice.set(resolvedDeviceId, Date.now() + 2500);
+                            }
+                        }
                     });
                 } catch (err) {
                     errors.push(err instanceof Error ? err : new Error(String(err)));
@@ -3022,9 +3173,10 @@ export class NetherLinkManager implements vscode.Disposable {
         const targetDev = this.devices.find(d => d.id === deviceId);
         const rawName = (this.rawDeviceNamesById.get(deviceId) || targetDev?.name || '').trim().toLowerCase();
         if (rawName) {
+            const activeDeviceIds = new Set(this.devices.map(d => d.id));
             const occupiedSerials = new Set(
                 Object.entries(this.deviceAdbSerials)
-                    .filter(([id, s]) => id !== deviceId && onlineSerials.includes(s))
+                    .filter(([id, s]) => id !== deviceId && activeDeviceIds.has(id) && onlineSerials.includes(s))
                     .map(([, s]) => s)
             );
             for (const serial of onlineSerials) {
@@ -3400,6 +3552,7 @@ export class NetherLinkManager implements vscode.Disposable {
         this.emuNativeInputTargetId = '';
         this.emuNativeTextInputActive = false;
         void setEmulatorGameInputStateNative(this.context.extensionPath, false, false);
+        void shutdownPcMinecraftWindowAudio(this.context.extensionPath);
         this.streamServer.dispose();
         this.daemonControl.dispose();
         this.cancelControl.dispose();
@@ -3429,13 +3582,13 @@ export class NetherLinkManager implements vscode.Disposable {
                 sysApi === 34 ? 14 : sysApi === 33 ? 13 : sysApi === 32 || sysApi === 31 ? 12 : sysApi === 30 ? 11 : 15;
             const emuDisplayName = `Android ${androidVer}`;
             this.rawDeviceNamesById.clear();
-            this.devices = (data.devices as NlkDeviceSummary[]).map(dev => {
+            const mappedDevices = (data.devices as NlkDeviceSummary[]).map(dev => {
                 const rawName = dev.name || '';
                 this.rawDeviceNamesById.set(dev.id, rawName);
                 const mappedSerial = this.deviceAdbSerials[dev.id] || '';
                 const isRemotePc = isRemoteWindowsPcDevice(dev);
                 const isApkTranslator = !isRemotePc && isApkTranslatorDevice(dev);
-                const isBuiltinSdk = !isRemotePc && !isApkTranslator && /\bsdk_gphone/i.test(rawName);
+                const isBuiltinSdk = !isRemotePc && !isApkTranslator && isManagedBuiltinSdkEmulatorName(rawName, dev.platform);
                 const isEmulator =
                     !isRemotePc &&
                     !isApkTranslator &&
@@ -3443,7 +3596,14 @@ export class NetherLinkManager implements vscode.Disposable {
                         /\b(?:emulator|generic_x86|android sdk built for|vbox86p)\b/i.test(rawName) ||
                         /^(?:emulator-\d+|127\.0\.0\.1:\d+|localhost:\d+)$/i.test(mappedSerial));
                 const agentOutdated = Boolean(
-                    !isRemotePc && !isApkTranslator && dev.online && isConnectorAgentOutdated(dev.agent_version)
+                    !isRemotePc &&
+                        !isApkTranslator &&
+                        dev.online &&
+                        isConnectorAgentOutdated(
+                            dev.agent_version,
+                            BUNDLED_NETHERLINK_MIN_AGENT_VERSION,
+                            dev.agent_version_code
+                        )
                 );
                 const route = dev.online
                     ? isApkTranslator
@@ -3464,7 +3624,30 @@ export class NetherLinkManager implements vscode.Disposable {
                     agentOutdated,
                 };
             });
-            this.devices = applyDeviceOrder(this.devices, this.deviceOrder);
+            const activeMappedIds = new Set(mappedDevices.map(d => d.id));
+            const prunedSerials = pruneStaleDeviceAdbSerials(this.deviceAdbSerials, activeMappedIds);
+            if (prunedSerials.changed) {
+                this.deviceAdbSerials = prunedSerials.serials;
+                void this.persistDeviceAdbSerials();
+            }
+            const emuDedup = deduplicateManagedBuiltinEmulatorDevices(
+                mappedDevices,
+                this.rawDeviceNamesById,
+                this.selectedDeviceId
+            );
+            if (emuDedup.duplicateIdsToRemove.length > 0) {
+                if (
+                    emuDedup.keptEmulatorId &&
+                    emuDedup.duplicateIdsToRemove.includes(this.selectedDeviceId)
+                ) {
+                    this.selectedDeviceId = emuDedup.keptEmulatorId;
+                    void this.context.workspaceState.update(SELECTED_DEVICE_KEY, this.selectedDeviceId);
+                }
+                for (const staleId of emuDedup.duplicateIdsToRemove) {
+                    void this.pruneDuplicateBuiltinEmulatorRecord(staleId);
+                }
+            }
+            this.devices = applyDeviceOrder(emuDedup.devices, this.deviceOrder);
             for (const dev of this.devices) {
                 if (dev.online && dev.agentOutdated && !this.notifiedOutdatedDeviceIds.has(dev.id)) {
                     this.notifiedOutdatedDeviceIds.add(dev.id);
@@ -3514,15 +3697,79 @@ export class NetherLinkManager implements vscode.Disposable {
         }
     }
 
-    private isRunningDaemonOutdated(nlkPath: string): boolean {
-        if (!this.daemonRunning || this.daemonStartedAtMs <= 0) {
+    private isRunningDaemonOutdated(nlkPath: string, liveInfo?: NlkDaemonInfo | null): boolean {
+        const info = liveInfo === undefined ? readNlkDaemonInfo() : liveInfo;
+        const startedAtMs = info?.startedAt ?? this.daemonStartedAtMs;
+        if (!info && (!this.daemonRunning || startedAtMs <= 0)) {
+            return false;
+        }
+        let binaryMtimeMs = 0;
+        try {
+            binaryMtimeMs = fs.statSync(nlkPath).mtimeMs;
+        } catch {
+            binaryMtimeMs = 0;
+        }
+        return isNlkDaemonOutdated({
+            runningVersion: info?.version,
+            expectedVersion: getCurrentExtensionVersion(),
+            daemonStartedAtMs: startedAtMs,
+            binaryMtimeMs,
+        });
+    }
+
+    private isLocalPidAlive(pid: number): boolean {
+        if (!Number.isInteger(pid) || pid <= 0) {
             return false;
         }
         try {
-            const stat = fs.statSync(nlkPath);
-            return stat.mtimeMs > this.daemonStartedAtMs + 1000;
-        } catch {
-            return false;
+            process.kill(pid, 0);
+            return true;
+        } catch (err: any) {
+            return Boolean(err && err.code === 'EPERM');
+        }
+    }
+
+    /**
+     * 停止旧版或过期的常驻主 daemon，并等待旧状态文件清理释放 47120 端口；若文件对应 PID 已退出则直接清理僵死状态文件。
+     */
+    private async stopRunningDaemonForUpgrade(): Promise<void> {
+        await this.runNlk(['daemon', 'stop'], { timeoutMs: 5000 }).catch(() => undefined);
+        this.daemonRunning = false;
+        this.daemonStartedAtMs = 0;
+        this.cachedVersion = undefined;
+        this.persistentDaemonProcess = undefined;
+        const deadline = Date.now() + 2500;
+        while (Date.now() < deadline) {
+            const info = readNlkDaemonInfo();
+            if (!info) {
+                break;
+            }
+            if (info.pid > 0 && !this.isLocalPidAlive(info.pid)) {
+                try {
+                    fs.rmSync(path.join(resolveNlkHomeDir(), 'daemon.json'), { force: true });
+                } catch {
+                    // ignore
+                }
+                break;
+            }
+            await new Promise(resolve => setTimeout(resolve, 100));
+        }
+    }
+
+    /**
+     * 拉起新版常驻主 daemon 并轮询等待控制端口就绪，随后同步最新运行状态。
+     */
+    private async startAndWaitForDaemonReady(): Promise<void> {
+        this.ensurePersistentDaemonIfNeeded();
+        const deadline = Date.now() + 3500;
+        while (Date.now() < deadline && !readNlkDaemonInfo()) {
+            await new Promise(resolve => setTimeout(resolve, 100));
+        }
+        const statusRes = await this.runNlk<Record<string, unknown>>(['daemon', 'status'], { timeoutMs: 6000 }).catch(
+            () => null
+        );
+        if (statusRes?.envelope?.data) {
+            this.applyDaemonStatusPayload(statusRes.envelope.data);
         }
     }
 
@@ -3693,15 +3940,23 @@ export class NetherLinkManager implements vscode.Disposable {
 
             // 用户在游戏内点击「保存并退出」离开存档（非首次进档加载、非存档/附加包重载期间从 in_world 退回 loading）：
             // 立即标记会话退出以秒关右侧标签页（绝不回退显示“正在加载”卡片），并后台结束残余主界面空壳游戏进程
-            const leftWorldInGame = hasCrossPlatformGameLeftWorld({
-                deviceOnline: Boolean(device.online),
-                gamePhase: device.game?.phase,
-                worldEpoch: device.game?.world_epoch,
-                enteredWorldObserved: this.enteredWorldDeviceIds.has(device.id),
-                pendingLaunch: this.pendingLaunchSessions.has(sessionId),
-                busyOperation: this.busyByDevice.get(device.id) ?? null,
-                stopping: this.stoppingDeviceIds.has(device.id),
-            });
+            const reloadGraceUntil = this.reloadingWorldUntilByDevice.get(device.id) ?? 0;
+            if (reloadGraceUntil > 0 && Date.now() >= reloadGraceUntil) {
+                this.reloadingWorldUntilByDevice.delete(device.id);
+            }
+            const inReloadGrace = reloadGraceUntil > Date.now();
+            const leftWorldInGame =
+                !inReloadGrace &&
+                hasCrossPlatformGameLeftWorld({
+                    deviceOnline: Boolean(device.online),
+                    gamePhase: device.game?.phase,
+                    bootStage: device.game?.boot_stage,
+                    worldEpoch: device.game?.world_epoch,
+                    enteredWorldObserved: this.enteredWorldDeviceIds.has(device.id),
+                    pendingLaunch: this.pendingLaunchSessions.has(sessionId),
+                    busyOperation: this.busyByDevice.get(device.id) ?? null,
+                    stopping: this.stoppingDeviceIds.has(device.id),
+                });
 
             if (leftWorldInGame) {
                 this.enteredWorldDeviceIds.delete(device.id);
@@ -3729,6 +3984,7 @@ export class NetherLinkManager implements vscode.Disposable {
                 !this.stoppingDeviceIds.has(device.id) &&
                 isNlkGamePhaseLive(device.game?.phase)
             ) {
+                const wasActiveSession = this.activeExternalSessions.has(sessionId);
                 this.offlineSessionSinceByDevice.delete(device.id);
                 seenLiveIds.add(sessionId);
                 this.activeExternalSessions.add(sessionId);
@@ -3738,6 +3994,10 @@ export class NetherLinkManager implements vscode.Disposable {
                     this.sessionLabelsByDevice.set(device.id, assignedLabel);
                 }
                 const isManagedEmu = this.isManagedBuiltinEmulatorDevice(device.id);
+                if (isManagedEmu && !wasActiveSession) {
+                    // 游戏启动即刻将模拟器旋至正立横屏 16:9（独立桌面窗口与后续进入世界无缝内嵌均直接横屏展示）
+                    void this.builtinEmulator?.ensureGameLandscapeWindow(true);
+                }
                 const isManagedTrans = Boolean(device.isApkTranslator);
                 const embedPref = this.isEmbedViewportByDefault();
                 const dockedByDefault = isManagedEmu
@@ -4193,6 +4453,7 @@ export class NetherLinkManager implements vscode.Disposable {
 
     private readLocalPcAgentFiles(): {
         hasDaemonJson: boolean;
+        daemonInfo: NlkDaemonInfo | null;
         configured: boolean;
         offlineStatus: RemotePcAgentStatus | null;
     } {
@@ -4200,8 +4461,9 @@ export class NetherLinkManager implements vscode.Disposable {
         const daemonJsonPath = path.join(home, 'daemon.json');
         const configJsonPath = path.join(home, 'config.json');
         const hasDaemonJson = fs.existsSync(daemonJsonPath);
+        const daemonInfo = hasDaemonJson ? readNlkDaemonInfo(home) : null;
         if (!fs.existsSync(configJsonPath)) {
-            return { hasDaemonJson, configured: false, offlineStatus: null };
+            return { hasDaemonJson, daemonInfo, configured: false, offlineStatus: null };
         }
         try {
             const cfg = JSON.parse(fs.readFileSync(configJsonPath, 'utf8')) as Record<string, unknown>;
@@ -4216,6 +4478,7 @@ export class NetherLinkManager implements vscode.Disposable {
                     : null;
             return {
                 hasDaemonJson,
+                daemonInfo,
                 configured,
                 offlineStatus: {
                     running: false,
@@ -4232,7 +4495,7 @@ export class NetherLinkManager implements vscode.Disposable {
                 },
             };
         } catch {
-            return { hasDaemonJson, configured: false, offlineStatus: null };
+            return { hasDaemonJson, daemonInfo, configured: false, offlineStatus: null };
         }
     }
 
@@ -4279,7 +4542,73 @@ export class NetherLinkManager implements vscode.Disposable {
             this.remotePcAgentStatus = localState.offlineStatus;
             return this.remotePcAgentStatus;
         }
-        if (autoStartIfConfigured && localState.configured && !localState.hasDaemonJson) {
+        let hasDaemonJson = localState.hasDaemonJson;
+        // 检测到后台残留的旧版 pc-agent 时，先核实其是否确实在运行；停旧清理后仅在原本运行中或允许自动拉起时启动新版
+        if (localState.daemonInfo) {
+            const nlkPath = this.resolveNlkPath();
+            let binaryMtimeMs = 0;
+            try {
+                binaryMtimeMs = fs.statSync(nlkPath).mtimeMs;
+            } catch {
+                binaryMtimeMs = 0;
+            }
+            if (
+                isNlkDaemonOutdated({
+                    runningVersion: localState.daemonInfo.version,
+                    expectedVersion: getCurrentExtensionVersion(),
+                    daemonStartedAtMs: localState.daemonInfo.startedAt,
+                    binaryMtimeMs,
+                })
+            ) {
+                const preRes = await this.runNlk<Record<string, unknown>>(['pc-agent', 'status'], {
+                    timeoutMs: 3000,
+                }).catch(() => null);
+                const wasRunning = Boolean(
+                    preRes?.envelope?.ok &&
+                        preRes.envelope.data &&
+                        parseRemotePcAgentStatus(preRes.envelope.data)?.running
+                );
+                const pcAgentHome = this.resolvePcAgentHomeDir();
+                this.remotePcAgentStatus = null;
+                this.persistentPcAgentProcess = undefined;
+                if (wasRunning) {
+                    await this.runNlk(['pc-agent', 'stop'], { timeoutMs: 5000 }).catch(() => undefined);
+                    const stopDeadline = Date.now() + 2500;
+                    while (Date.now() < stopDeadline) {
+                        const info = readNlkDaemonInfo(pcAgentHome);
+                        if (!info) {
+                            break;
+                        }
+                        if (info.pid > 0 && !this.isLocalPidAlive(info.pid)) {
+                            try {
+                                fs.rmSync(path.join(pcAgentHome, 'daemon.json'), { force: true });
+                            } catch {
+                                // ignore
+                            }
+                            break;
+                        }
+                        await new Promise(resolve => setTimeout(resolve, 100));
+                    }
+                } else {
+                    // 进程已退出但残留旧版僵死 daemon.json：直接清理避免后续轮询反复空等
+                    try {
+                        fs.rmSync(path.join(pcAgentHome, 'daemon.json'), { force: true });
+                    } catch {
+                        // ignore
+                    }
+                }
+                hasDaemonJson = Boolean(readNlkDaemonInfo(pcAgentHome));
+                if ((wasRunning || autoStartIfConfigured) && localState.configured) {
+                    this.ensurePersistentPcAgentIfNeeded();
+                    const startDeadline = Date.now() + 3000;
+                    while (Date.now() < startDeadline && !readNlkDaemonInfo(pcAgentHome)) {
+                        await new Promise(resolve => setTimeout(resolve, 100));
+                    }
+                    hasDaemonJson = Boolean(readNlkDaemonInfo(pcAgentHome));
+                }
+            }
+        }
+        if (autoStartIfConfigured && localState.configured && !hasDaemonJson) {
             this.ensurePersistentPcAgentIfNeeded();
             await new Promise(resolve => setTimeout(resolve, 250));
         }
@@ -4685,12 +5014,62 @@ export class NetherLinkManager implements vscode.Disposable {
         }
     }
 
-    private async recordDeviceAdbSerial(deviceId: string, serial: string): Promise<void> {
-        if (!deviceId || !serial || this.deviceAdbSerials[deviceId] === serial) {
+    private readonly pruningEmulatorIds = new Set<string>();
+
+    private async persistDeviceAdbSerials(): Promise<void> {
+        await this.context.globalState.update(DEVICE_ADB_SERIAL_MAP_KEY, { ...this.deviceAdbSerials });
+        await this.context.workspaceState.update(DEVICE_ADB_SERIAL_MAP_KEY, undefined);
+    }
+
+    private async pruneDuplicateBuiltinEmulatorRecord(staleDeviceId: string): Promise<void> {
+        if (!staleDeviceId || this.disposed || this.pruningEmulatorIds.has(staleDeviceId)) {
             return;
         }
-        this.deviceAdbSerials[deviceId] = serial;
-        await this.context.workspaceState.update(DEVICE_ADB_SERIAL_MAP_KEY, this.deviceAdbSerials);
+        this.pruningEmulatorIds.add(staleDeviceId);
+        try {
+            await this.runNlk(['devices', '--remove', staleDeviceId], { timeoutMs: 5000 }).catch(() => undefined);
+            if (this.deviceAdbSerials[staleDeviceId] !== undefined) {
+                delete this.deviceAdbSerials[staleDeviceId];
+                await this.persistDeviceAdbSerials();
+            }
+            if (this.usbPairedDeviceIds.delete(staleDeviceId)) {
+                await this.persistUsbPairedDeviceIds();
+            }
+            if (this.deviceRefreshMs[staleDeviceId] !== undefined) {
+                delete this.deviceRefreshMs[staleDeviceId];
+                await this.context.workspaceState.update(DEVICE_REFRESH_MAP_KEY, this.deviceRefreshMs);
+            }
+            if (this.deviceCodecModes[staleDeviceId] !== undefined) {
+                delete this.deviceCodecModes[staleDeviceId];
+                await this.context.workspaceState.update(DEVICE_CODEC_MODE_MAP_KEY, this.deviceCodecModes);
+            }
+            if (this.deviceStreamFps[staleDeviceId] !== undefined) {
+                delete this.deviceStreamFps[staleDeviceId];
+                await this.context.workspaceState.update(DEVICE_STREAM_FPS_MAP_KEY, this.deviceStreamFps);
+            }
+            if (this.deviceStreamMaxEdge[staleDeviceId] !== undefined) {
+                delete this.deviceStreamMaxEdge[staleDeviceId];
+                await this.context.workspaceState.update(
+                    DEVICE_STREAM_MAX_EDGE_MAP_KEY,
+                    this.deviceStreamMaxEdge
+                );
+            }
+            if (this.deviceOrder.includes(staleDeviceId)) {
+                this.deviceOrder = this.deviceOrder.filter(id => id !== staleDeviceId);
+                await this.context.globalState.update(DEVICE_ORDER_GLOBAL_KEY, this.deviceOrder);
+            }
+        } finally {
+            this.pruningEmulatorIds.delete(staleDeviceId);
+        }
+    }
+
+    private async recordDeviceAdbSerial(deviceId: string, serial: string): Promise<void> {
+        const assigned = assignDeviceAdbSerial(this.deviceAdbSerials, deviceId, serial);
+        if (!assigned.changed) {
+            return;
+        }
+        this.deviceAdbSerials = assigned.serials;
+        await this.persistDeviceAdbSerials();
     }
 
     private async queryAdbDeviceModelName(adbPath: string, serial: string): Promise<string> {
@@ -5055,7 +5434,7 @@ export class NetherLinkManager implements vscode.Disposable {
                 }).catch(() => undefined);
                 if (this.deviceAdbSerials[previousOfflineDeviceId] !== undefined) {
                     delete this.deviceAdbSerials[previousOfflineDeviceId];
-                    await this.context.workspaceState.update(DEVICE_ADB_SERIAL_MAP_KEY, this.deviceAdbSerials);
+                    await this.persistDeviceAdbSerials();
                 }
             }
             if (!userHadPairingOpen) {
@@ -5117,8 +5496,7 @@ export class NetherLinkManager implements vscode.Disposable {
 
         if (targetSerial) {
             this.autoPairCooldownBySerial.delete(targetSerial);
-            const isLegacyOutdated = isConnectorAgentOutdated(info.agentVersion);
-            const primaryPkg = isLegacyOutdated ? LEGACY_MCDK_ANDROID_PACKAGE : NETHERLINK_ANDROID_PACKAGE;
+            const primaryPkg = resolveUninstallConnectorPackage(info.agentVersion);
             await this.execBinary(adbPath, ['-s', targetSerial, 'uninstall', primaryPkg], 25_000).catch(
                 () => undefined
             );

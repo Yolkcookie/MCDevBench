@@ -22,10 +22,14 @@ import {
 import {
     buildAndroidBootRepairShellCommand,
     buildAndroidProvisionSettingsCommand,
+    buildEmulatorLaunchArgs,
     buildPostBootAppRepairShellCommand,
+    computeEmulatorRotateSteps,
     detectZygoteCrashProgress,
     diagnoseAndroidBootCrashLog,
     diagnosePostBootAppCrashLog,
+    needsEmulatorChineseLocaleSetup,
+    parseEmulatorAccelerationQuadrant,
 } from './bootRepair';
 
 test('buildEmptyExt4Image creates a valid 4KB-block ext4 image and toggles FBE encrypt flag', () => {
@@ -251,7 +255,13 @@ test('diagnoseAndroidBootCrashLog detects SettingsProvider XML corruption, SELin
     assert.equal(decodedScript.includes('restorecon -RD /data/data /data/user_de/0'), true);
     assert.equal(decodedScript.includes('com.android.providers.*/databases/*-shm'), true);
 
-    const cleanDiag = diagnoseAndroidBootCrashLog('12-27 13:08:00.000 I ActivityManager: System now ready');
+    const cleanDiag = diagnoseAndroidBootCrashLog(
+        [
+            '12-27 13:08:00.000 I ActivityManager: System now ready',
+            '12-29 19:42:26.487 E ResilientAtomicFile: Failed to verity-protect package manager settings',
+            '12-29 19:42:26.487 E ResilientAtomicFile: java.io.IOException: Failed to enable fs-verity on FD(466): Operation not supported on transport endpoint',
+        ].join('\n')
+    );
     assert.equal(cleanDiag.needsRepair, false);
 });
 
@@ -261,6 +271,13 @@ test('diagnosePostBootAppCrashLog and provision command repair android.process.a
     assert.equal(provisionCmd.includes('settings put secure user_setup_complete 1'), true);
     assert.equal(provisionCmd.includes('settings put global captive_portal_mode 0'), true);
     assert.equal(provisionCmd.includes('settings put secure show_ime_with_hard_keyboard 0'), true);
+    assert.equal(provisionCmd.includes('settings put global charging_sounds_enabled 0'), true);
+    assert.equal(provisionCmd.includes('cmd audio set-ringer-mode NORMAL'), true);
+    assert.equal(provisionCmd.includes('cmd media_session volume --stream 4 --adj mute'), true);
+    assert.equal(provisionCmd.includes('cmd media_session volume --stream 3 --adj unmute'), true);
+    assert.equal(provisionCmd.includes('cmd media_session volume --stream 3 --set 15'), true);
+    assert.equal(provisionCmd.includes('--stream 1 --set 0'), false);
+    assert.equal(provisionCmd.includes('--stream 2 --set 0'), false);
 
     const acoreCrashLog = [
         '12-27 14:02:11.412  3812  3812 E AndroidRuntime: FATAL EXCEPTION: main',
@@ -289,4 +306,69 @@ test('diagnosePostBootAppCrashLog and provision command repair android.process.a
     assert.equal(decoded.includes('CLOSE_SYSTEM_DIALOGS'), true);
 
     assert.equal(diagnosePostBootAppCrashLog('12-27 14:05:00.000 I ActivityTaskManager: Displayed com.android.settings/.Settings').needsRepair, false);
+});
+
+test('parseEmulatorAccelerationQuadrant and computeEmulatorRotateSteps keep game landscape upright and fix 180-degree inverted portrait', () => {
+    assert.equal(parseEmulatorAccelerationQuadrant('acceleration = 0:9.81:0\r\nOK'), 0);
+    assert.equal(parseEmulatorAccelerationQuadrant('acceleration = -9.81:-1.90735e-06:0  OK'), 1);
+    assert.equal(parseEmulatorAccelerationQuadrant('acceleration = -8.57617e-07:-9.81:0  OK'), 2);
+    assert.equal(parseEmulatorAccelerationQuadrant('acceleration = 9.81:-1.90735e-06:0  OK'), 3);
+    assert.equal(parseEmulatorAccelerationQuadrant('KO: unknown sensor'), null);
+
+    // 进入游戏（wantLandscape = true）：竖屏 0° 或倒立竖屏 180° 均只需 1 次旋转进入正立横屏；已在横屏 1 或 3 则 0 次旋转不抖动
+    assert.equal(computeEmulatorRotateSteps(0, true), 1);
+    assert.equal(computeEmulatorRotateSteps(1, true), 0);
+    assert.equal(computeEmulatorRotateSteps(2, true), 1);
+    assert.equal(computeEmulatorRotateSteps(3, true), 0);
+
+    // 退出游戏或桌面扶正（wantLandscape = false）：始终精确归位至象限 0（0° 标准正立竖屏），自动将象限 2（180° 倒立）转 2 次翻正
+    assert.equal(computeEmulatorRotateSteps(0, false), 0);
+    assert.equal(computeEmulatorRotateSteps(1, false), 3);
+    assert.equal(computeEmulatorRotateSteps(2, false), 2);
+    assert.equal(computeEmulatorRotateSteps(3, false), 1);
+});
+
+test('buildEmulatorLaunchArgs never passes -change-locale (prevents forced cold boot and mid-launch zygote SIGKILL)', () => {
+    const snapArgs = buildEmulatorLaunchArgs({
+        avdName: 'android_15',
+        port: 5554,
+        chosenGpu: 'host',
+        gpuVendor: 'nvidia',
+        memoryMB: 4096,
+        cores: 4,
+        lcdWidth: 1080,
+        lcdHeight: 1920,
+        snapshotName: 'mcdk_quickboot',
+        hasValidSnap: true,
+        accelReady: true,
+    });
+    assert.equal(snapArgs.includes('-change-locale'), false);
+    assert.equal(snapArgs.includes('-no-snapshot-load'), false);
+    assert.equal(snapArgs.includes('-snapshot'), true);
+    assert.equal(snapArgs.includes('mcdk_quickboot'), true);
+    assert.equal(snapArgs.includes('-Vulkan'), false);
+
+    const coldAmdArgs = buildEmulatorLaunchArgs({
+        avdName: 'android_15',
+        port: 5556,
+        chosenGpu: 'host',
+        gpuVendor: 'amd',
+        memoryMB: 4096,
+        cores: 4,
+        lcdWidth: 1080,
+        lcdHeight: 1920,
+        snapshotName: 'mcdk_quickboot',
+        hasValidSnap: false,
+        accelReady: false,
+    });
+    assert.equal(coldAmdArgs.includes('-change-locale'), false);
+    assert.equal(coldAmdArgs.includes('-no-snapshot-load'), true);
+    assert.equal(coldAmdArgs.includes('-Vulkan'), true);
+    assert.equal(coldAmdArgs.includes('-accel'), true);
+
+    assert.equal(needsEmulatorChineseLocaleSetup(''), true);
+    assert.equal(needsEmulatorChineseLocaleSetup('en-US'), true);
+    assert.equal(needsEmulatorChineseLocaleSetup('zh-CN'), false);
+    assert.equal(needsEmulatorChineseLocaleSetup('zh_CN'), false);
+    assert.equal(needsEmulatorChineseLocaleSetup('zh-Hans-CN'), false);
 });

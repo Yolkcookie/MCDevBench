@@ -585,3 +585,41 @@ test('end-to-end upgrade journey: real v0.2.4 / mcfp1 / vanilla users seamlessly
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
 });
+
+test('reconcileGlobalSettingsOnDisk migrates legacy apkTranslator.jitMode "dual" to "multi" on 1.5.0 -> 1.6.0 upgrade', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcdb-fp-dual-mig-'));
+    const settingsPath = path.join(tmpDir, 'settings.json');
+    try {
+        const fp150 = generateVersionFingerprint('1.5.0');
+        const fp160 = generateVersionFingerprint('1.6.0');
+        fs.writeFileSync(
+            settingsPath,
+            JSON.stringify(
+                {
+                    'mcdev-bench': {
+                        [fp150]: {
+                            'apkTranslator.jitMode': 'dual',
+                            'viewport.embedByDefault': false,
+                        },
+                    },
+                },
+                null,
+                4
+            ),
+            'utf8'
+        );
+
+        const res = await reconcileGlobalSettingsOnDisk(settingsPath, '1.6.0');
+        assert.equal(res.action, 'upgraded');
+        assert.equal(res.previousVersion, '1.5.0');
+
+        const parsed = jsonc.parse(fs.readFileSync(settingsPath, 'utf8')) as Record<string, any>;
+        assert.equal(parsed['mcdev-bench'][fp150], undefined);
+        assert.deepEqual(parsed['mcdev-bench'][fp160], {
+            'apkTranslator.jitMode': 'multi',
+            'viewport.embedByDefault': false,
+        });
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});

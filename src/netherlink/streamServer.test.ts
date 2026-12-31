@@ -9,7 +9,10 @@ import {
     DaemonControlClient,
     NetherLinkStreamServer,
     StreamPacketSplitter,
+    decodeImaAdpcmStereoBlock,
+    encodeImaAdpcmStereoBlock,
     encodeLengthPrefixedJson,
+    encodeNlsvAudioPacket,
 } from './streamServer';
 
 function buildNlsmPacket(meta: Record<string, unknown>): Buffer {
@@ -408,6 +411,176 @@ test('NetherLinkStreamServer streams PC background window MJPEG NLSV frames and 
         assert.ok(forwardedInputs.some(i => i.pid === 4242 && i.cmd.op === 'key' && i.cmd.key === 'w'));
         assert.ok(forwardedInputs.some(i => i.pid === 4242 && i.cmd.op === 'text' && i.cmd.text === '/say 你好'));
         assert.ok(forwardedInputs.some(i => i.pid === 4242 && i.cmd.op === 'touch' && i.cmd.phase === 'cancel'));
+    } finally {
+        streamServer.dispose();
+    }
+});
+
+test('IMA-ADPCM stereo block codec preserves dual-channel waveform SNR and recovers cleanly after packet loss', () => {
+    const frames = 960;
+    const state = { predL: 0, idxL: 0, predR: 0, idxR: 0 };
+    const block0Pcm = new Int16Array(frames * 2);
+    const block1Pcm = new Int16Array(frames * 2);
+    const block2Pcm = new Int16Array(frames * 2);
+
+    for (let i = 0; i < frames; i++) {
+        block0Pcm[i * 2] = Math.round(Math.sin((2 * Math.PI * 440 * i) / 48000) * 18000);
+        block0Pcm[i * 2 + 1] = Math.round(Math.cos((2 * Math.PI * 660 * i) / 48000) * 15000);
+        block1Pcm[i * 2] = Math.round(Math.sin((2 * Math.PI * 440 * (frames + i)) / 48000) * 18000);
+        block1Pcm[i * 2 + 1] = Math.round(Math.cos((2 * Math.PI * 660 * (frames + i)) / 48000) * 15000);
+        block2Pcm[i * 2] = Math.round(Math.sin((2 * Math.PI * 440 * (frames * 2 + i)) / 48000) * 18000);
+        block2Pcm[i * 2 + 1] = Math.round(Math.cos((2 * Math.PI * 660 * (frames * 2 + i)) / 48000) * 15000);
+    }
+
+    const enc0 = encodeImaAdpcmStereoBlock(block0Pcm, state);
+    const _droppedEnc1 = encodeImaAdpcmStereoBlock(block1Pcm, state);
+    const enc2 = encodeImaAdpcmStereoBlock(block2Pcm, state);
+
+    assert.equal(enc0.length, 8 + frames);
+    assert.equal(_droppedEnc1.length, 8 + frames);
+    assert.equal(enc2.length, 8 + frames);
+
+    const dec0 = decodeImaAdpcmStereoBlock(enc0, frames);
+    const dec2 = decodeImaAdpcmStereoBlock(enc2, frames);
+    assert.ok(dec0 && dec2);
+    assert.equal(dec0.left.length, frames);
+    assert.equal(dec2.right.length, frames);
+
+    let errEnergy = 0;
+    let sigEnergy = 0;
+    for (let i = 0; i < frames; i++) {
+        const refL = block2Pcm[i * 2] / 32768;
+        const refR = block2Pcm[i * 2 + 1] / 32768;
+        errEnergy += (dec2.left[i] - refL) ** 2 + (dec2.right[i] - refR) ** 2;
+        sigEnergy += refL ** 2 + refR ** 2;
+    }
+    const snrDb = 10 * Math.log10(sigEnergy / Math.max(1e-12, errEnergy));
+    assert.ok(snrDb > 24, `丢包恢复后 IMA-ADPCM 信噪比应大于 24dB（实测 ${snrDb.toFixed(2)}dB）`);
+});
+
+test('NetherLinkStreamServer multiplexes IMA-ADPCM audio NLSV packets alongside PC window video stream', async () => {
+    const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+    const pcm = new Int16Array(480 * 2);
+    for (let i = 0; i < 480; i++) {
+        pcm[i * 2] = Math.round(Math.sin((2 * Math.PI * 523.25 * i) / 48000) * 14000);
+        pcm[i * 2 + 1] = -pcm[i * 2];
+    }
+    const fakeAdpcm = encodeImaAdpcmStereoBlock(pcm);
+    let audioPullCount = 0;
+
+    const audioPacketForSplitter = encodeNlsvAudioPacket({
+        codecId: 4,
+        sampleRate: 48000,
+        channels: 2,
+        sampleFrames: 480,
+        ptsUs: 12000,
+        payload: fakeAdpcm,
+    });
+    const splitter = new StreamPacketSplitter();
+    const splitOut = splitter.push(audioPacketForSplitter);
+    assert.equal(splitOut.length, 1);
+    assert.equal(splitOut[0].kind, 'video');
+    if (splitOut[0].kind === 'video') {
+        assert.equal(splitOut[0].packet[4], 4);
+        assert.equal(splitOut[0].packet.readUInt16BE(6), 48000);
+        assert.equal(splitOut[0].packet.readUInt16BE(8), 2);
+        assert.equal(splitOut[0].packet.readUInt16BE(10), 480);
+    }
+
+    const streamServer = new NetherLinkStreamServer({
+        ensureStreamDaemon: async () => null,
+        capturePcWindowFrame: async pid =>
+            pid === 7788
+                ? { jpeg: fakeJpeg, width: 640, height: 360, fullWidth: 1280, fullHeight: 720 }
+                : null,
+        capturePcWindowAudio: async pid => {
+            if (pid !== 7788 || audioPullCount >= 2) {
+                return null;
+            }
+            audioPullCount += 1;
+            return {
+                adpcm: fakeAdpcm,
+                sampleRate: 48000,
+                channels: 2,
+                sampleFrames: 480,
+            };
+        },
+    });
+
+    try {
+        const endpoint = await streamServer.ensureStarted();
+        let gotVideoFrame = false;
+        let gotAudioFrame = false;
+
+        await new Promise<void>((resolve, reject) => {
+            const wsKey = crypto.randomBytes(16).toString('base64');
+            const clientSock = net.createConnection({ host: '127.0.0.1', port: endpoint.port }, () => {
+                clientSock.write(
+                    [
+                        `GET /?token=${endpoint.token}&device=pc:7788&fps=20 HTTP/1.1`,
+                        `Host: 127.0.0.1:${endpoint.port}`,
+                        'Upgrade: websocket',
+                        'Connection: Upgrade',
+                        `Sec-WebSocket-Key: ${wsKey}`,
+                        'Sec-WebSocket-Version: 13',
+                        '\r\n',
+                    ].join('\r\n')
+                );
+            });
+
+            let rawBuf = Buffer.alloc(0);
+            let httpDone = false;
+
+            clientSock.on('data', chunk => {
+                rawBuf = Buffer.concat([rawBuf, chunk]);
+                if (!httpDone) {
+                    const idx = rawBuf.indexOf('\r\n\r\n');
+                    if (idx < 0) return;
+                    rawBuf = rawBuf.subarray(idx + 4);
+                    httpDone = true;
+                }
+                while (rawBuf.length >= 2) {
+                    const opcode = rawBuf[0] & 0x0f;
+                    let len = rawBuf[1] & 0x7f;
+                    let offset = 2;
+                    if (len === 126) {
+                        if (rawBuf.length < 4) break;
+                        len = rawBuf.readUInt16BE(2);
+                        offset = 4;
+                    }
+                    if (rawBuf.length < offset + len) break;
+                    const payload = rawBuf.subarray(offset, offset + len);
+                    rawBuf = rawBuf.subarray(offset + len);
+
+                    if (opcode === 0x02 && payload.length > 24 && payload.subarray(0, 4).toString('ascii') === 'NLSV') {
+                        const cid = payload[4];
+                        if (cid === 3) {
+                            gotVideoFrame = true;
+                        } else if (cid === 4) {
+                            assert.equal(payload.readUInt16BE(6), 48000);
+                            assert.equal(payload.readUInt16BE(8), 2);
+                            assert.equal(payload.readUInt16BE(10), 480);
+                            assert.deepEqual(payload.subarray(24), fakeAdpcm);
+                            gotAudioFrame = true;
+                        }
+                        if (gotVideoFrame && gotAudioFrame) {
+                            clientSock.destroy();
+                            resolve();
+                            return;
+                        }
+                    }
+                }
+            });
+
+            clientSock.on('error', reject);
+            setTimeout(() => {
+                clientSock.destroy();
+                reject(new Error(`Timed out waiting for multiplexed frames (video=${gotVideoFrame}, audio=${gotAudioFrame})`));
+            }, 3000).unref();
+        });
+
+        assert.equal(gotVideoFrame, true);
+        assert.equal(gotAudioFrame, true);
     } finally {
         streamServer.dispose();
     }

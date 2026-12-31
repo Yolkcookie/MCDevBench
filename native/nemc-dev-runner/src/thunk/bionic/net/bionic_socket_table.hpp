@@ -10,12 +10,16 @@
 #include "thunk/bionic/net/bionic_socket_platform.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace nemc::thunk::bionic::detail {
 
@@ -47,17 +51,67 @@ public:
     bool IsLoopbackIpcEnabled() const { std::lock_guard lk(mu_); return safaia_policy_.enable_loopback_ipc; }
 
     ~SocketTable() {
-        std::lock_guard lk(mu_);
-        for (auto& [fd, e] : sockets_) CloseNativeSocket(e.sock);
-        sockets_.clear();
+        RequestShutdown();
+    }
+
+    // Immediately aborts and closes all active sockets so blocked guest worker threads wake cleanly.
+    void RequestShutdown() noexcept {
+        {
+            std::lock_guard slk(shutdown_mu_);
+            shutdown_.store(true, std::memory_order_release);
+        }
+        shutdown_cv_.notify_all();
+        std::unordered_map<int, Entry> to_close;
+        {
+            std::lock_guard lk(mu_);
+            to_close.swap(sockets_);
+        }
+        for (auto& [fd, e] : to_close) {
+            if (e.sock != kInvalidNativeSocket) {
+                int dummy_err = 0;
+                (void)ShutdownNativeSocket(e.sock, 2 /*SHUT_RDWR*/, dummy_err);
+                CloseNativeSocket(e.sock);
+            }
+        }
+    }
+
+    // Bounds tight guest retry loops on fail-closed external rejections without slowing localhost/LAN.
+    void BackoffFailClosedRetry(const IGuestThreadSpawner* sp) noexcept {
+        auto is_stopped = [&]() noexcept {
+            return shutdown_.load(std::memory_order_acquire) || (sp && sp->IsStopRequested());
+        };
+        if (is_stopped()) return;
+        struct ThreadBackoffState {
+            std::uint64_t table_id = 0;
+            std::chrono::steady_clock::time_point last_tp{};
+            std::uint32_t streak = 0;
+        };
+        thread_local ThreadBackoffState st{};
+        const auto now = std::chrono::steady_clock::now();
+        if (st.table_id != table_id_ || st.last_tp == std::chrono::steady_clock::time_point{} ||
+            (now - st.last_tp) > std::chrono::milliseconds(150)) {
+            st.table_id = table_id_;
+            st.streak = 0;
+        }
+        ++st.streak;
+        st.last_tp = now;
+        if (st.streak <= 2U) return;
+        const std::uint32_t wait_ms = (st.streak == 3U) ? 2U :
+                                      (st.streak == 4U) ? 5U :
+                                      (st.streak == 5U) ? 10U : 20U;
+        std::unique_lock slk(shutdown_mu_);
+        (void)shutdown_cv_.wait_for(slk, std::chrono::milliseconds(wait_ms), is_stopped);
+        st.last_tp = std::chrono::steady_clock::now();
     }
 
     int Create(int linux_domain, int linux_type, int protocol, int& out_errno) {
+        if (shutdown_.load(std::memory_order_acquire)) { out_errno = 4; return -1; } // EINTR
         int base_type = 1;
         bool nonblock = false;
         const NativeSocket s = CreateNativeSocketForLinux(linux_domain, linux_type, protocol, base_type, nonblock, out_errno);
         if (s == kInvalidNativeSocket) return -1;
         std::lock_guard lk(mu_);
+        if (shutdown_.load(std::memory_order_acquire)) { CloseNativeSocket(s); out_errno = 4; return -1; }
         const int fd = AllocateFdLocked(Entry{s, linux_domain, base_type, nonblock});
         if (fd >= 0) return fd;
         CloseNativeSocket(s);
@@ -66,12 +120,14 @@ public:
     }
 
     int CreatePair(int linux_domain, int linux_type, int out_fds[2], int& out_errno) {
+        if (shutdown_.load(std::memory_order_acquire)) { out_errno = 4; return -1; }
         const int base_type = linux_type & 0xFF;
         const bool nonblock = (linux_type & 0x800) != 0;
         if ((linux_domain != 1 && linux_domain != 2) || base_type != 1) { out_errno = 97; return -1; }
         NativeSocket s0 = kInvalidNativeSocket, s1 = kInvalidNativeSocket;
         if (!CreateLoopbackNativePair(s0, s1, nonblock, out_errno)) return -1;
         std::lock_guard lk(mu_);
+        if (shutdown_.load(std::memory_order_acquire)) { CloseNativeSocket(s0); CloseNativeSocket(s1); out_errno = 4; return -1; }
         const int fd0 = AllocateFdLocked(Entry{s0, linux_domain, 1, nonblock});
         const int fd1 = (fd0 >= 0) ? AllocateFdLocked(Entry{s1, linux_domain, 1, nonblock}) : -1;
         if (fd0 < 0 || fd1 < 0) {
@@ -89,13 +145,19 @@ public:
         std::lock_guard lk(mu_); return sockets_.contains(fd);
     }
     bool SetNonBlocking(int fd, bool nb) {
+        if (fd < kMinSocketFd || fd > kMaxSocketFd) return false;
         std::lock_guard lk(mu_);
         auto it = sockets_.find(fd);
         if (it == sockets_.end() || !ApplyNativeNonBlocking(it->second.sock, nb)) return false;
         it->second.nonblocking = nb;
         return true;
     }
-    bool IsNonBlocking(int fd) const { std::lock_guard lk(mu_); auto it = sockets_.find(fd); return it != sockets_.end() && it->second.nonblocking; }
+    bool IsNonBlocking(int fd) const {
+        if (fd < kMinSocketFd || fd > kMaxSocketFd) return false;
+        std::lock_guard lk(mu_);
+        auto it = sockets_.find(fd);
+        return it != sockets_.end() && it->second.nonblocking;
+    }
     int BindLoopback(int fd, const std::uint8_t* sa, std::size_t len, int& out_errno,
                      LaunchMode mode = LaunchMode::Proxy) {
         NativeSocket s = LookupSocket(fd);
@@ -125,6 +187,7 @@ public:
     }
 
     int Accept(int fd, std::uint8_t* out_sa, std::size_t* io_len, int linux_flags, int& out_errno) {
+        if (shutdown_.load(std::memory_order_acquire)) { out_errno = 4; return -1; }
         NativeSocket s = kInvalidNativeSocket;
         int domain = 2;
         {
@@ -143,7 +206,15 @@ public:
             return -1;
         }
         int cli_fd = -1;
-        { std::lock_guard lk(mu_); cli_fd = AllocateFdLocked(Entry{cli, domain, 1, nb}); }
+        {
+            std::lock_guard lk(mu_);
+            if (shutdown_.load(std::memory_order_acquire)) {
+                CloseNativeSocket(cli);
+                out_errno = 4; // EINTR
+                return -1;
+            }
+            cli_fd = AllocateFdLocked(Entry{cli, domain, 1, nb});
+        }
         if (cli_fd < 0) { CloseNativeSocket(cli); out_errno = 24; return -1; }
         if (out_sa && io_len) ConvertNativeSockAddrToLinux(peer_ss, out_sa, *io_len);
         return cli_fd;
@@ -151,6 +222,7 @@ public:
 
     int Connect(int fd, LaunchMode mode, const MockProxyConfig& cfg,
                 const std::uint8_t* sa, std::size_t len, int& out_errno) {
+        if (shutdown_.load(std::memory_order_acquire)) { out_errno = 4; return -1; }
         NativeSocket s = kInvalidNativeSocket;
         bool nb = false;
         SafaiaTargetPolicy safaia{};
@@ -287,6 +359,7 @@ public:
     }
 
     bool Close(int fd) {
+        if (fd < kMinSocketFd || fd > kMaxSocketFd) return false;
         NativeSocket s = kInvalidNativeSocket;
         {
             std::lock_guard lk(mu_);
@@ -341,7 +414,16 @@ private:
         return (it != sockets_.end()) ? it->second.sock : kInvalidNativeSocket;
     }
 
+    static std::uint64_t NextTableId() noexcept {
+        static std::atomic<std::uint64_t> counter{1};
+        return counter.fetch_add(1, std::memory_order_relaxed);
+    }
+
     mutable std::mutex mu_;
+    std::mutex shutdown_mu_;
+    std::condition_variable shutdown_cv_;
+    std::uint64_t table_id_ = NextTableId();
+    std::atomic<bool> shutdown_{false};
     int next_fd_ = kMinSocketFd;
     std::unordered_map<int, Entry> sockets_;
     ProxyTunnelMap tunnel_map_;

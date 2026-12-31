@@ -16,7 +16,7 @@
 - `native/netherlink/`：跨端联机与远程 PC 调试桥 `nlk.exe`（C++20）、Win64 ARM64→x64 APK 动态转译器 `nl_apk_host.exe` / `nl_guest_dynarmic.dll` 及手机端连接器 `MCDevBench`（Android / JNI）源码。
 - `native/nemc-dev-runner/`：动态转译器「虚拟内存映射」引擎 `nemc-dev-runner.exe`（C++20）源码（修改该子目录时同步遵守 `native/nemc-dev-runner/AGENTS.md`）。
 - `native/tracy-bridge/`：Tracy 原生性能采样桥接组件源码。
-- `bin/`：随 VSIX 打包分发的编译后产物（`bin/native/windows/x64/mcdk.exe`、`mcdk-api.dll`、`gpu_hook.dll`、`nlk.exe`、`nl_apk_host.exe`、`nl_guest_dynarmic.dll`、`nemc-dev-runner.exe` 及 `bin/android/MCDevBench-1.5.0.apk` 等）。
+- `bin/`：随 VSIX 打包分发的编译后产物（`bin/native/windows/x64/mcdk.exe`、`mcdk-api.dll`、`gpu_hook.dll`、`nlk.exe`、`nl_apk_host.exe`、`nl_guest_dynarmic.dll`、`nemc-dev-runner.exe` 及 `bin/android/MCDevBench-1.6.0.apk` 等）。
 
 ## UI 与术语硬性约束（强制）
 
@@ -56,7 +56,7 @@
 
 每次修改本仓库内的代码、样式或配置后，**必须自动完成编译、测试、打包 VSIX 并覆盖安装到本地 VS Code**（推送 Git 时除外）：
 
-1. 若修改涉及 `native/mcdevtool/` 或 `native/tracy-bridge/`，执行 `npm.cmd run mcdk:test`；若涉及 `native/netherlink/` 或 `native/nemc-dev-runner/`，执行 `npm.cmd run nlk:test`；若涉及 `native/netherlink/android/` 或连接器版本升级，执行 `node scripts/build-netherlink-android.js` 编译正式签名 APK 并同步至 `bin/android/`。
+1. 若修改涉及 `native/mcdevtool/` 或 `native/tracy-bridge/`，执行 `npm.cmd run mcdk:test`；若涉及 `native/netherlink/` 或 `native/nemc-dev-runner/`，执行 `npm.cmd run nlk:test`；若涉及 `native/netherlink/android/`、连接器 JNI / 内嵌脚本或版本升级，必须递增连接器 `versionCode` 并执行 `node scripts/build-netherlink-android.js` 编译正式签名 APK 同步至 `bin/android/`（修改跨端音频、世界引导或重进存档时，必须对照 `docs/development-workflow.md` 第三章第 5 节逐项核查跨架构钩子隔离、模拟器静音、实时态对称回退，并覆盖 `nemc` / `multi` / `single` 三套引擎热重进存档实测）。
 2. 若修改涉及宿主逻辑、测试或版本号变更，执行 `npm.cmd run test:host-bridge` 确保全部单元测试（含全链路 13 处版本号一致性门禁）100% 通过。
 3. **非推送场景**：在工作区根目录执行 `npm.cmd run build:install` 覆盖安装到本地 VS Code，并在回复中明确提醒用户执行 `Developer: Reload Window`（重载窗口）生效。
 4. **推送 Git 时的例外约定**：向 Git 远端推送（或升级版本打包推送）时，**仅执行 `npm.cmd run build:package` 生成最新 `.vsix`（配合最新连接器 `.apk`），跳过覆盖安装到本地 VS Code**，以便本地保留旧版本测试在线检查更新与升级后自动打开更新日志机制；公开独立仓库同步须按 `docs/development-workflow.md` 第五章镜像同步（严禁直接推送父级汇总仓），准备 GitHub Release 说明时严禁使用 PowerShell 双引号 Here-String 拼接含反引号的 Markdown，并在发布后校验远端正文无控制字符乱码。

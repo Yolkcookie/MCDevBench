@@ -49,15 +49,15 @@ function pickActiveDevice(
 }
 
 function sanitizeCodecMode(value?: string): NetherLinkStreamCodecMode {
-  return value === 'h265' || value === 'h264' || value === 'mjpeg' ? value : 'auto';
+  return value === 'mjpeg' || value === 'h264' || value === 'h265' ? value : 'auto';
 }
 
 function sanitizeFpsOption(value?: number): number {
-  return value !== undefined && [0, 60, 45, 30, 15].includes(value) ? value : 0;
+  return value !== undefined && [0, 15, 24, 30, 60].includes(value) ? value : 0;
 }
 
 function sanitizeMaxEdgeOption(value?: number): number {
-  return value !== undefined && [0, 2560, 1920, 1280, 960, 640].includes(value) ? value : 0;
+  return value !== undefined && [0, 640, 960, 1280, 1920, 2560, 3840].includes(value) ? value : 0;
 }
 
 const QrMatrixSvg: React.FC<{ rows: string[] }> = ({ rows }) => {
@@ -246,12 +246,12 @@ const ApkTranslatorCard: React.FC<{
           id="nl-translator-jit-select"
           className="nl-compact-select nl-emu-preset-dropdown"
           value={trans.jitMode}
-          disabled={busy || trans.gameRunning}
+          disabled={busy}
           title={trans.gameRunning ? t.apkTranslatorJitLockedTooltip : undefined}
           options={[
-            { value: 'dual', label: t.apkTranslatorJitDual },
-            { value: 'single', label: t.apkTranslatorJitSingle },
             { value: 'nemc', label: t.apkTranslatorJitNemc },
+            { value: 'multi', label: t.apkTranslatorJitMulti },
+            { value: 'single', label: t.apkTranslatorJitSingle },
           ]}
           onChange={(nextMode) => sendTrans('setJitMode', { jitMode: nextMode })}
         />
@@ -280,13 +280,22 @@ const ApkTranslatorCard: React.FC<{
                 : { bottom: `${jitHelpPos.bottom}px` }),
             }}
           >
-            <div className={`nl-jit-help-item ${trans.jitMode === 'dual' ? 'is-current' : ''}`}>
+            <div className={`nl-jit-help-item ${trans.jitMode === 'nemc' ? 'is-current' : ''}`}>
               <div className="nl-jit-help-head">
-                <strong>{t.apkTranslatorJitDual}</strong>
-                <span className="nl-jit-help-tag tone-balanced">{t.apkTranslatorJitDualTag}</span>
+                <strong>{t.apkTranslatorJitNemc}</strong>
+                <span className="nl-jit-help-tag tone-fast">{t.apkTranslatorJitNemcTag}</span>
               </div>
-              <div className="nl-jit-help-metrics">{t.apkTranslatorJitDualMetrics}</div>
-              <div className="nl-jit-help-desc">{t.apkTranslatorJitDualDesc}</div>
+              <div className="nl-jit-help-metrics">{t.apkTranslatorJitNemcMetrics}</div>
+              <div className="nl-jit-help-desc">{t.apkTranslatorJitNemcDesc}</div>
+            </div>
+
+            <div className={`nl-jit-help-item ${trans.jitMode === 'multi' ? 'is-current' : ''}`}>
+              <div className="nl-jit-help-head">
+                <strong>{t.apkTranslatorJitMulti}</strong>
+                <span className="nl-jit-help-tag tone-balanced">{t.apkTranslatorJitMultiTag}</span>
+              </div>
+              <div className="nl-jit-help-metrics">{t.apkTranslatorJitMultiMetrics}</div>
+              <div className="nl-jit-help-desc">{t.apkTranslatorJitMultiDesc}</div>
             </div>
 
             <div className={`nl-jit-help-item ${trans.jitMode === 'single' ? 'is-current' : ''}`}>
@@ -296,15 +305,6 @@ const ApkTranslatorCard: React.FC<{
               </div>
               <div className="nl-jit-help-metrics">{t.apkTranslatorJitSingleMetrics}</div>
               <div className="nl-jit-help-desc">{t.apkTranslatorJitSingleDesc}</div>
-            </div>
-
-            <div className={`nl-jit-help-item ${trans.jitMode === 'nemc' ? 'is-current' : ''}`}>
-              <div className="nl-jit-help-head">
-                <strong>{t.apkTranslatorJitNemc}</strong>
-                <span className="nl-jit-help-tag tone-fast">{t.apkTranslatorJitNemcTag}</span>
-              </div>
-              <div className="nl-jit-help-metrics">{t.apkTranslatorJitNemcMetrics}</div>
-              <div className="nl-jit-help-desc">{t.apkTranslatorJitNemcDesc}</div>
             </div>
 
             <div className="nl-jit-help-footer">{t.apkTranslatorJitHelpFooter}</div>
@@ -412,6 +412,7 @@ const BuiltinEmulatorCard: React.FC<{
   emu: BuiltinEmulatorSnapshot;
 }> = ({ t, emu }) => {
   const [dismissedError, setDismissedError] = useState<string | null>(null);
+  const [pendingConfirmAction, setPendingConfirmAction] = useState<'start' | 'stop' | null>(null);
 
   useEffect(() => {
     vscode.postMessage({ type: 'emulatorAction', action: 'ensurePreflight' });
@@ -422,6 +423,20 @@ const BuiltinEmulatorCard: React.FC<{
       setDismissedError(null);
     }
   }, [emu.busyAction, emu.lastError]);
+
+  useEffect(() => {
+    setPendingConfirmAction(null);
+  }, [emu.vmState, emu.busyAction]);
+
+  useEffect(() => {
+    if (!pendingConfirmAction) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setPendingConfirmAction(null);
+    }, 3500);
+    return () => window.clearTimeout(timer);
+  }, [pendingConfirmAction]);
 
   const sendEmu = (action: string, extra: Record<string, unknown> = {}) => {
     vscode.postMessage({ type: 'emulatorAction', action, ...extra });
@@ -577,30 +592,56 @@ const BuiltinEmulatorCard: React.FC<{
             {isRunning || emu.vmState === 'stopping' ? (
               <button
                 type="button"
-                className="nl-mini-btn nl-danger-btn nl-emu-launch-btn"
-                disabled={busy}
-                onClick={() => sendEmu('stop')}
+                className={`nl-mini-btn nl-danger-btn nl-emu-launch-btn${
+                  pendingConfirmAction === 'stop' ? ' is-confirming' : ''
+                }`}
+                disabled={busy || emu.vmState === 'stopping'}
+                onClick={() => {
+                  if (pendingConfirmAction !== 'stop') {
+                    setPendingConfirmAction('stop');
+                    return;
+                  }
+                  setPendingConfirmAction(null);
+                  sendEmu('stop');
+                }}
               >
                 {emu.vmState === 'stopping' || emu.busyAction === 'stop' ? (
                   <span className="codicon codicon-loading codicon-modifier-spin" />
                 ) : (
                   <PowerOffIcon size={12} />
                 )}
-                <span>{t.builtinEmuStopBtn}</span>
+                <span>
+                  {pendingConfirmAction === 'stop'
+                    ? t.builtinEmuConfirmActionBtn
+                    : t.builtinEmuStopBtn}
+                </span>
               </button>
             ) : (
               <button
                 type="button"
-                className="nl-mini-btn nl-emu-primary-btn nl-emu-launch-btn"
+                className={`nl-mini-btn nl-emu-primary-btn nl-emu-launch-btn${
+                  pendingConfirmAction === 'start' ? ' is-confirming' : ''
+                }`}
                 disabled={busy || isTransitioning}
-                onClick={() => sendEmu('start')}
+                onClick={() => {
+                  if (pendingConfirmAction !== 'start') {
+                    setPendingConfirmAction('start');
+                    return;
+                  }
+                  setPendingConfirmAction(null);
+                  sendEmu('start');
+                }}
               >
                 <span
                   className={`codicon ${
                     emu.vmState === 'starting' ? 'codicon-loading codicon-modifier-spin' : 'codicon-play'
                   }`}
                 />
-                <span>{t.builtinEmuStartBtn}</span>
+                <span>
+                  {pendingConfirmAction === 'start'
+                    ? t.builtinEmuConfirmActionBtn
+                    : t.builtinEmuStartBtn}
+                </span>
               </button>
             )}
           </div>
@@ -1396,20 +1437,16 @@ export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, revealRequest 
                         ]
                       : [
                           { value: 'auto', label: t.netherlinkCodecAuto },
-                          { value: 'h265', label: 'H.265' },
-                          { value: 'h264', label: 'H.264' },
                           { value: 'mjpeg', label: 'MJPEG' },
+                          { value: 'h264', label: 'H.264' },
+                          { value: 'h265', label: 'H.265' },
                         ];
                   const devFps = sanitizeFpsOption(
                     snapshot?.deviceStreamFps?.[dev.id] ?? 0,
                   );
-                  const rawDevMaxEdge = snapshot?.deviceStreamMaxEdge?.[dev.id];
-                  const devMaxEdge =
-                    rawDevMaxEdge !== undefined
-                      ? sanitizeMaxEdgeOption(rawDevMaxEdge)
-                      : dev.isEmulator
-                        ? 1280
-                        : 0;
+                  const devMaxEdge = sanitizeMaxEdgeOption(
+                    snapshot?.deviceStreamMaxEdge?.[dev.id] ?? 0,
+                  );
                   const activeStreamCodec = snapshot?.streamCodecs?.[dev.id];
                   const usesNativeWindow =
                     dev.usesNativeWindow ??
@@ -1532,10 +1569,10 @@ export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, revealRequest 
                                 value={devFps}
                                 options={[
                                   { value: 0, label: t.netherlinkFpsAuto },
-                                  { value: 60, label: '60 FPS' },
-                                  { value: 45, label: '45 FPS' },
-                                  { value: 30, label: '30 FPS' },
-                                  { value: 15, label: '15 FPS' },
+                                  { value: 15, label: '15FPS' },
+                                  { value: 24, label: '24FPS' },
+                                  { value: 30, label: '30FPS' },
+                                  { value: 60, label: '60FPS' },
                                 ]}
                                 onChange={(nextFps) => {
                                   sendAction('setStreamConfig', {
@@ -1552,11 +1589,12 @@ export const NetherLinkSection: React.FC<Props> = ({ t, snapshot, revealRequest 
                                 value={devMaxEdge}
                                 options={[
                                   { value: 0, label: t.netherlinkResolutionAuto },
-                                  { value: 2560, label: '2K' },
-                                  { value: 1920, label: '1080P' },
-                                  { value: 1280, label: '720P' },
-                                  { value: 960, label: '540P' },
                                   { value: 640, label: '360P' },
+                                  { value: 960, label: '540P' },
+                                  { value: 1280, label: '720P' },
+                                  { value: 1920, label: '1080P' },
+                                  { value: 2560, label: '1440P-2K' },
+                                  { value: 3840, label: '2160P-4K' },
                                 ]}
                                 onChange={(nextMaxEdge) => {
                                   sendAction('setStreamConfig', {

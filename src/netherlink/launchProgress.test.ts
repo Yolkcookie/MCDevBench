@@ -39,8 +39,12 @@ describe('Cross-platform launch progress & offline status helpers', () => {
         assert.equal(engineProg.steps[3].state, 'pending');
 
         assert.equal(
+            formatTranslatorLaunchBadgeName('APK Translator', 'multi', true),
+            'APK Translator · 多路并行'
+        );
+        assert.equal(
             formatTranslatorLaunchBadgeName('APK Translator', 'dual', true),
-            'APK Translator · 双路并行'
+            'APK Translator · 多路并行'
         );
         assert.equal(
             formatTranslatorLaunchBadgeName('APK Translator', 'single', true),
@@ -51,12 +55,12 @@ describe('Cross-platform launch progress & offline status helpers', () => {
             'APK Translator · 虚拟内存映射'
         );
         assert.equal(
-            formatTranslatorLaunchBadgeName('APK Translator · 双路并行', 'dual', true),
-            'APK Translator · 双路并行'
+            formatTranslatorLaunchBadgeName('APK Translator · 多路并行', 'multi', true),
+            'APK Translator · 多路并行'
         );
         assert.equal(
-            formatTranslatorLaunchBadgeName('APK Translator', 'dual', false),
-            'APK Translator · Dual-Lane Parallel'
+            formatTranslatorLaunchBadgeName('APK Translator', 'multi', false),
+            'APK Translator · Multi-Lane Parallel'
         );
     });
 

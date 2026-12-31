@@ -81,7 +81,7 @@ export function diagnoseAndroidBootCrashLog(logText: string): BootCrashDiagnosis
     const hasClasspathIssue = /\bBOOTCLASSPATH\b|derive_classpath/i.test(text);
     const hasAccessAbxIssue = /com\.android\.permission\/access\.abx/i.test(text);
     const hasSettingsOrXmlIssue =
-        /SettingsProvider|SettingsState|ResilientAtomicFile|No fallback file found for:\s*\/data\/|parse settings xml failed|XmlPullParserException/i.test(
+        /SettingsProvider|SettingsState|ResilientAtomicFile[^\r\n]*(?:corrupt|Failed to read|fallback)|No fallback file found for:\s*\/data\/|parse settings xml failed|XmlPullParserException/i.test(
             text
         );
     const hasSelinuxDataDenial =
@@ -148,8 +148,9 @@ export function buildAndroidBootRepairShellCommand(diagnosis: BootCrashDiagnosis
 
     if (diagnosis.hasAccessAbxIssue) {
         lines.push(
-            'rm -f /data/misc/apexdata/com.android.permission/access.abx /data/misc/apexdata/com.android.permission/access.abx.reservecopy',
-            'rm -f /data/misc_de/0/apexdata/com.android.permission/access.abx /data/misc_de/0/apexdata/com.android.permission/access.abx.reservecopy',
+            'rm -f /data/misc/apexdata/com.android.permission/access.abx*',
+            'rm -f /data/misc_de/0/apexdata/com.android.permission/access.abx*',
+            'restorecon -RF /data/misc/apexdata /data/misc_de/0/apexdata >/dev/null 2>&1 || true',
             'repaired=1'
         );
     }
@@ -206,6 +207,20 @@ export function buildAndroidProvisionSettingsCommand(): string {
         'settings put secure user_setup_complete 1',
         'settings put global captive_portal_mode 0',
         'settings put secure show_ime_with_hard_keyboard 0',
+        'settings put global charging_sounds_enabled 0',
+        'settings put secure charging_sounds_enabled 0',
+        'settings put system sound_effects_enabled 0',
+        'settings put system lockscreen_sounds_enabled 0',
+        'settings put system haptic_feedback_enabled 0',
+        'settings put system dtmf_tone_when_dialing 0',
+        'cmd audio set-ringer-mode NORMAL >/dev/null 2>&1 || true',
+        'cmd media_session volume --stream 2 --adj unmute >/dev/null 2>&1 || true',
+        'cmd media_session volume --stream 2 --set 1 >/dev/null 2>&1 || true',
+        'cmd media_session volume --stream 1 --adj unmute >/dev/null 2>&1 || true',
+        'cmd media_session volume --stream 5 --adj unmute >/dev/null 2>&1 || true',
+        'cmd media_session volume --stream 4 --adj mute >/dev/null 2>&1 || true',
+        'cmd media_session volume --stream 3 --adj unmute >/dev/null 2>&1 || true',
+        'cmd media_session volume --stream 3 --set 15 >/dev/null 2>&1 || true',
     ].join('; ');
 }
 
@@ -249,4 +264,115 @@ export function buildPostBootAppRepairShellCommand(): string {
     ];
     const b64 = Buffer.from(lines.join('\n'), 'utf8').toString('base64');
     return `echo ${b64} | base64 -d | sh`;
+}
+
+/**
+ * QEMU 安卓模拟器物理姿态 4 象限（每执行一次 `adb emu rotate` 按 `0 -> 1 -> 2 -> 3 -> 0` 循环递增）：
+ * - `0`: 0° 标准正立竖屏（`acceleration ≈ 0 : +9.81 : 0`）
+ * - `1`: 270° 正立横屏（`acceleration ≈ -9.81 : 0 : 0`）
+ * - `2`: 180° 上下颠倒竖屏（`acceleration ≈ 0 : -9.81 : 0`）
+ * - `3`: 90° 正立横屏（`acceleration ≈ +9.81 : 0 : 0`）
+ */
+export type EmulatorPhysicalQuadrant = 0 | 1 | 2 | 3;
+
+/**
+ * 解析 `adb emu sensor get acceleration` 输出的物理重力分量，返回不受窗口 `SetWindowPos` 干扰的真实姿态象限。
+ */
+export function parseEmulatorAccelerationQuadrant(output: string): EmulatorPhysicalQuadrant | null {
+    if (!output) {
+        return null;
+    }
+    const match = /acceleration\s*=\s*([+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?)\s*:\s*([+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?)/i.exec(
+        output
+    );
+    if (!match) {
+        return null;
+    }
+    const gx = Number(match[1]);
+    const gy = Number(match[2]);
+    if (!Number.isFinite(gx) || !Number.isFinite(gy)) {
+        return null;
+    }
+    const absX = Math.abs(gx);
+    const absY = Math.abs(gy);
+    if (Math.max(absX, absY) < 3.0) {
+        return null;
+    }
+    if (absY >= absX) {
+        return gy >= 0 ? 0 : 2;
+    }
+    return gx < 0 ? 1 : 3;
+}
+
+/**
+ * 根据当前物理象限计算切换到目标方向所需的精确 `adb emu rotate` 次数（0..3）：
+ * - `wantLandscape = true`（进入 `sensorLandscape` 游戏）：已在象限 `1` 或 `3` 时为 `0` 步；处于 `0` 或 `2` 竖屏时仅需 `1` 步直达正立横屏；
+ * - `wantLandscape = false`（桌面 / 退出游戏 / 保存快照前）：始终精确归位至象限 `0`（0° 正立竖屏），若此前处于 `2`（180° 倒立）也会自动转 `2` 步翻正。
+ */
+export function computeEmulatorRotateSteps(
+    current: EmulatorPhysicalQuadrant,
+    wantLandscape: boolean
+): number {
+    if (wantLandscape) {
+        return current === 1 || current === 3 ? 0 : 1;
+    }
+    return (4 - current) % 4;
+}
+
+export interface EmulatorLaunchArgsOptions {
+    readonly avdName: string;
+    readonly port: number;
+    readonly chosenGpu: string;
+    readonly gpuVendor: 'nvidia' | 'amd' | 'intel' | 'unknown';
+    readonly memoryMB: number;
+    readonly cores: number;
+    readonly lcdWidth: number;
+    readonly lcdHeight: number;
+    readonly snapshotName: string;
+    readonly hasValidSnap: boolean;
+    readonly accelReady: boolean;
+}
+
+/**
+ * 组装安卓模拟器 QEMU 启动参数。
+ * 严禁传入 `-change-locale`：官方 emulator 实现会对该参数强制冷启动并在 `sys.boot_completed=1` 之后异步执行
+ * `setprop ctl.restart zygote`，导致快速快照失效并在刚拉起游戏时向 `:game` / `:agent` 发送 SIGKILL 引发启动超时。
+ * 系统语言统一在开机后按需一次性初始化。
+ */
+export function buildEmulatorLaunchArgs(options: EmulatorLaunchArgsOptions): string[] {
+    return [
+        '-avd',
+        options.avdName,
+        '-port',
+        String(options.port),
+        '-no-boot-anim',
+        '-no-metrics',
+        '-crash-report-mode',
+        'disabled',
+        '-gpu',
+        options.chosenGpu,
+        ...(options.chosenGpu === 'host' && options.gpuVendor === 'amd' ? ['-feature', '-Vulkan'] : []),
+        '-memory',
+        String(options.memoryMB),
+        '-cores',
+        String(options.cores),
+        '-skin',
+        `${options.lcdWidth}x${options.lcdHeight}`,
+        '-netdelay',
+        'none',
+        '-netspeed',
+        'full',
+        '-snapshot',
+        options.snapshotName,
+        ...(options.hasValidSnap ? [] : ['-no-snapshot-load']),
+        ...(options.accelReady ? [] : ['-accel', 'off']),
+    ];
+}
+
+/**
+ * 判断安卓模拟器是否尚未应用简体中文区域设置（仅对空值或非 `zh` 开头的全新英文镜像触发一次性语言初始化）。
+ */
+export function needsEmulatorChineseLocaleSetup(rawPersistLocale: string): boolean {
+    const normalized = (rawPersistLocale || '').trim().toLowerCase();
+    return !/^zh(?:[-_]|$)/.test(normalized);
 }

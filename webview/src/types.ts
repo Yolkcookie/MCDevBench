@@ -517,7 +517,7 @@ export interface NetherLinkStateSnapshot {
   launchProgressBySession?: Record<string, NetherLinkLaunchProgress>;
 }
 
-export type ApkTranslatorJitMode = 'dual' | 'single' | 'nemc';
+export type ApkTranslatorJitMode = 'nemc' | 'multi' | 'single';
 export type AngleDiscoverySource = 'configured' | 'vscode' | 'android_runtime' | 'android_sdk' | 'browser' | 'none';
 
 export interface ApkTranslatorSnapshot {

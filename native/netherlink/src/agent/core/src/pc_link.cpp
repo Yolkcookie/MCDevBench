@@ -216,6 +216,9 @@ private:
             {"agent_version", options_.agentVersion},
             {"endpoint", link::toUri(current())}, // PC 据此显示路线（USB / 局域网 / 远程）
         };
+        if (options_.agentVersionCode > 0) {
+            params["agent_version_code"] = options_.agentVersionCode;
+        }
         link_->rpc->call(
             std::string(link::kHelloMethod), std::move(params), options_.helloTimeout,
             [weak = weak_from_this(), generation = generation_, serial](Result<json> result) {

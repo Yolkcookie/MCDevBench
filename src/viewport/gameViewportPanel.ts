@@ -7,6 +7,7 @@ import {
     isNativeViewportDockSupported,
     isRemoteExtensionHost,
     locateNativeViewportFiducial,
+    pollNativeViewportActions,
     queryNativeViewportHostState,
     removeNativeViewportGame,
     setNativeViewportGameMode,
@@ -96,6 +97,7 @@ export class GameViewportPanel implements vscode.Disposable {
     private resizeDragActive = false;
     private dragReleasePollTimer?: NodeJS.Timeout;
     private dragSettlePushTimer?: NodeJS.Timeout;
+    private standaloneActionPollTimer?: NodeJS.Timeout;
     private fiducialRetryTimer?: NodeJS.Timeout;
     private fiducialRetryCount = 0;
     private fiducialEpoch = 0;
@@ -187,16 +189,30 @@ export class GameViewportPanel implements vscode.Disposable {
                 const trackedCross = this.activeNativeCrossPlatformPids.get(session.id);
                 if (trackedCross) {
                     this.activeNativeCrossPlatformPids.delete(session.id);
-                    void removeNativeViewportGame(this.extensionUri.fsPath, trackedCross.pid);
+                    const releasePromise = removeNativeViewportGame(
+                        this.extensionUri.fsPath,
+                        trackedCross.pid
+                    );
                     if (trackedCross.kind === NativeViewportTargetKind.AndroidEmulator) {
-                        void this.netherLinkManager
-                            ?.getBuiltinEmulator()
-                            ?.ensureGameLandscapeWindow(false);
+                        void releasePromise
+                            .catch(() => undefined)
+                            .then(async () => {
+                                const emu = this.netherLinkManager?.getBuiltinEmulator();
+                                if (!emu) {
+                                    return;
+                                }
+                                await emu.setGameAudioMuted(false).catch(() => undefined);
+                                await emu.ensureGameLandscapeWindow(false);
+                            });
                     }
                 } else if (devId && this.netherLinkManager?.isManagedBuiltinEmulatorDevice(devId)) {
-                    void this.netherLinkManager
-                        .getBuiltinEmulator()
-                        ?.ensureGameLandscapeWindow(false);
+                    const emu = this.netherLinkManager.getBuiltinEmulator();
+                    if (emu) {
+                        void emu
+                            .setGameAudioMuted(false)
+                            .catch(() => undefined)
+                            .then(() => emu.ensureGameLandscapeWindow(false));
+                    }
                 }
                 const hasRemainingDocked = this.hasAnyDockedRunningSession();
                 if (!hasRemainingDocked && this.panel) {
@@ -272,6 +288,22 @@ export class GameViewportPanel implements vscode.Disposable {
                                     void this.dockSession(s.id);
                                     break;
                                 }
+                            }
+                        }
+                    }),
+                    builtinEmu.onDidRequestReloadWorld(() => {
+                        if (this.disposed || !this.netherLinkManager) {
+                            return;
+                        }
+                        for (const s of this.processManager.getSessions()) {
+                            const devId = extractNetherLinkDeviceId(s.id);
+                            if (
+                                s.state === 'running' &&
+                                devId &&
+                                this.netherLinkManager.isManagedBuiltinEmulatorDevice(devId)
+                            ) {
+                                void this.netherLinkManager.reloadGame('world', devId).catch(() => undefined);
+                                break;
                             }
                         }
                     })
@@ -777,6 +809,7 @@ export class GameViewportPanel implements vscode.Disposable {
                 }
                 const emu = this.netherLinkManager.getBuiltinEmulator();
                 if (emu) {
+                    void emu.setGameAudioMuted(false).catch(() => undefined);
                     this.syncingEmulatorVisibility = true;
                     try {
                         await emu.setWindowVisible(true, true);
@@ -921,6 +954,7 @@ export class GameViewportPanel implements vscode.Disposable {
             return this.disposePromise;
         }
         this.disposed = true;
+        this.stopStandaloneActionPoller();
         this.stopDragReleaseWatcher();
         this.clearFiducialRetryTimers();
         this.notifyFiducialDoneWaiters();
@@ -1250,6 +1284,16 @@ export class GameViewportPanel implements vscode.Disposable {
                 }
                 break;
             }
+            case 'netherlinkSetAudioMuted': {
+                if (!this.netherLinkManager) {
+                    return;
+                }
+                const deviceId = this.resolveCurrentNlkDeviceId(msg.deviceId, sourceSessionId);
+                if (deviceId && this.netherLinkManager.isManagedBuiltinEmulatorDevice(deviceId)) {
+                    void this.netherLinkManager.getBuiltinEmulator()?.setGameAudioMuted(Boolean(msg.muted));
+                }
+                break;
+            }
             case 'metrics': {
                 if (sourceSessionId) {
                     return;
@@ -1493,7 +1537,7 @@ export class GameViewportPanel implements vscode.Disposable {
         this.captureInFlightDevices.add(target.id);
         try {
             const configuredEdge =
-                snap.deviceStreamMaxEdge[target.id] ?? (target.isEmulator ? 1280 : snap.streamMaxEdge);
+                snap.deviceStreamMaxEdge[target.id] ?? snap.streamMaxEdge;
             const effectiveEdge = configuredEdge > 0 ? configuredEdge : (requestedMaxEdge ?? 1280);
             const frame = await this.netherLinkManager.captureScreen(effectiveEdge, target.id);
             const payload = {
@@ -1600,8 +1644,17 @@ export class GameViewportPanel implements vscode.Disposable {
         }
         const snap = this.netherLinkManager.getSnapshot();
         const dev = snap.devices.find(d => d.id === deviceId);
-        if (dev?.online && dev.game?.phase === 'in_world') {
-            return true;
+        if (dev?.online) {
+            if (dev.game?.phase === 'in_world') {
+                return true;
+            }
+            // 游戏已进入过世界并正在原地重进存档（host.reload world/addons）：保持原生窗口持续嵌入在视口内，不拔出窗口也不回退显示冷启动进度大卡片
+            if (
+                dev.game?.phase === 'loading' &&
+                (dev.game?.boot_stage === 'reloading_world' || (dev.game?.world_epoch ?? 0) >= 1)
+            ) {
+                return true;
+            }
         }
         if (
             this.netherLinkManager.isManagedApkTranslatorDevice(deviceId) &&
@@ -1631,11 +1684,17 @@ export class GameViewportPanel implements vscode.Disposable {
             }
             const dev = snapshot.devices.find(d => d.id === devId);
             const phase = dev?.game?.phase ?? '';
+            const bootStage = dev?.game?.boot_stage ?? '';
+            const worldEpoch = dev?.game?.world_epoch ?? 0;
+            const transPhase =
+                kind === NativeViewportTargetKind.ApkTranslator ? snapshot.apkTranslator?.gamePhase ?? '' : '';
             const extraPid =
                 kind === NativeViewportTargetKind.ApkTranslator
                     ? snapshot.apkTranslator?.pid ?? 0
                     : snapshot.builtinEmulator?.qemuPid ?? 0;
-            parts.push(`${s.id}:${s.docked ? 1 : 0}:${dev?.online ? 1 : 0}:${phase}:${extraPid}`);
+            parts.push(
+                `${s.id}:${s.docked ? 1 : 0}:${dev?.online ? 1 : 0}:${phase}:${bootStage}:${worldEpoch}:${transPhase}:${extraPid}`
+            );
         }
         return parts.join('|');
     }
@@ -2017,7 +2076,18 @@ export class GameViewportPanel implements vscode.Disposable {
                     }
 
                     if (!session.docked || !panelOpen) {
-                        if (prevTracked) {
+                        if (crossKind === NativeViewportTargetKind.ApkTranslator) {
+                            this.activeNativeCrossPlatformPids.set(session.id, {
+                                pid: targetPid,
+                                kind: crossKind,
+                            });
+                            await setNativeViewportTargetMode(
+                                this.extensionUri.fsPath,
+                                targetPid,
+                                NativeViewportDockMode.Standalone,
+                                crossKind
+                            );
+                        } else if (prevTracked) {
                             await setNativeViewportTargetMode(
                                 this.extensionUri.fsPath,
                                 targetPid,
@@ -2050,6 +2120,7 @@ export class GameViewportPanel implements vscode.Disposable {
                     }
                 }
                 if (!this.disposed) {
+                    this.syncStandaloneActionPoller();
                     await this.pushLayoutToNative();
                 }
             } while (this.syncDockQueued && !this.disposed);
@@ -2083,6 +2154,104 @@ export class GameViewportPanel implements vscode.Disposable {
             pcStreamingFallback,
             nativeDockedCrossPlatform: false,
         });
+        this.syncStandaloneActionPoller();
+    }
+
+    private hasAnyStandaloneNativeOverlaySession(): boolean {
+        if (!isNativeViewportDockSupported || this.disposed) {
+            return false;
+        }
+        const panelOpen = Boolean(this.panel);
+        for (const s of this.processManager.getSessions()) {
+            if (s.state !== 'running') {
+                continue;
+            }
+            if (s.docked && panelOpen) {
+                continue;
+            }
+            if (s.mcdkPid > 0) {
+                return true;
+            }
+            const devId = extractNetherLinkDeviceId(s.id);
+            if (
+                devId &&
+                this.resolveNativeCrossPlatformKind(devId) === NativeViewportTargetKind.ApkTranslator
+            ) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private syncStandaloneActionPoller(): void {
+        if (!this.hasAnyStandaloneNativeOverlaySession()) {
+            this.stopStandaloneActionPoller();
+            return;
+        }
+        if (this.standaloneActionPollTimer) {
+            return;
+        }
+        this.standaloneActionPollTimer = setInterval(() => {
+            if (this.disposed || !this.hasAnyStandaloneNativeOverlaySession()) {
+                this.stopStandaloneActionPoller();
+                return;
+            }
+            void pollNativeViewportActions(this.extensionUri.fsPath).then(actions => {
+                if (this.disposed || actions.length === 0) {
+                    return;
+                }
+                const sessions = this.processManager.getSessions();
+                for (const act of actions) {
+                    const matched = sessions.find(s => {
+                        if (s.state !== 'running') {
+                            return false;
+                        }
+                        if (act.kind === NativeViewportTargetKind.LocalPc) {
+                            return s.mcdkPid === act.pid;
+                        }
+                        if (act.kind === NativeViewportTargetKind.ApkTranslator) {
+                            const tracked = this.activeNativeCrossPlatformPids.get(s.id);
+                            if (tracked && tracked.pid === act.pid) {
+                                return true;
+                            }
+                            const devId = extractNetherLinkDeviceId(s.id);
+                            return Boolean(
+                                devId &&
+                                    this.netherLinkManager?.isManagedApkTranslatorDevice(devId)
+                            );
+                        }
+                        return false;
+                    });
+                    if (!matched) {
+                        continue;
+                    }
+                    if (act.action === 'dock') {
+                        void this.dockSession(matched.id);
+                    } else if (act.action === 'reload_world') {
+                        if (matched.mcdkPid > 0) {
+                            void this.hostBridgeManager
+                                ?.triggerHotReload('world', matched.mcdkPid)
+                                .catch(() => undefined);
+                        } else {
+                            const devId = extractNetherLinkDeviceId(matched.id);
+                            if (devId) {
+                                void this.netherLinkManager
+                                    ?.reloadGame('world', devId)
+                                    .catch(() => undefined);
+                            }
+                        }
+                    }
+                }
+            });
+        }, 160);
+        this.standaloneActionPollTimer.unref?.();
+    }
+
+    private stopStandaloneActionPoller(): void {
+        if (this.standaloneActionPollTimer) {
+            clearInterval(this.standaloneActionPollTimer);
+            this.standaloneActionPollTimer = undefined;
+        }
     }
 
     private async postDebugKeybindings(): Promise<void> {

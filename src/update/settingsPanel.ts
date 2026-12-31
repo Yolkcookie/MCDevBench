@@ -12,12 +12,14 @@ import { HIDE_CHANGELOG_ON_UPDATE_SETTING_KEY } from './changelogCore';
 import { EMULATOR_HIDE_INFINITE_WORLD_WARNING_SETTING_KEY } from '../netherlink/protocol';
 import { PC_DEVPACK_HIDE_NOTIFICATION_SETTING_KEY } from './pcDevpackUpdateChecker';
 import { EXTENSION_HIDE_UPDATE_NOTIFICATION_SETTING_KEY } from './updateChecker';
+import { AUTO_STOP_RUNTIMES_ON_EXIT_SETTING_KEY } from '../utils/idleRuntimeShutdownGuard';
 import { getNonce } from '../utils';
 
 let activeSettingsPanel: vscode.WebviewPanel | undefined;
 
 interface VisualSettingsSnapshot {
     readonly embedByDefault: boolean;
+    readonly autoStopRuntimesAfterExit: boolean;
     readonly hideChangelogOnUpdate: boolean;
     readonly hideExtensionUpdateNotification: boolean;
     readonly hidePcUpdateNotification: boolean;
@@ -31,6 +33,10 @@ function collectVisualSettingsSnapshot(): VisualSettingsSnapshot {
     const global = getGlobalSettings();
     return {
         embedByDefault: getMcdevSetting<boolean>('viewport.embedByDefault', true),
+        autoStopRuntimesAfterExit: getMcdevSetting<boolean>(
+            AUTO_STOP_RUNTIMES_ON_EXIT_SETTING_KEY,
+            false
+        ),
         hideChangelogOnUpdate: getMcdevSetting<boolean>(HIDE_CHANGELOG_ON_UPDATE_SETTING_KEY, false),
         hideExtensionUpdateNotification: getMcdevSetting<boolean>(
             EXTENSION_HIDE_UPDATE_NOTIFICATION_SETTING_KEY,
@@ -175,6 +181,9 @@ async function applyFieldChange(key: string, value: unknown): Promise<void> {
     switch (key) {
         case 'embedByDefault':
             await updateMcdevSetting('viewport.embedByDefault', Boolean(value), true);
+            break;
+        case 'autoStopRuntimesAfterExit':
+            await updateMcdevSetting(AUTO_STOP_RUNTIMES_ON_EXIT_SETTING_KEY, Boolean(value), false);
             break;
         case 'hideChangelogOnUpdate':
             await updateMcdevSetting(HIDE_CHANGELOG_ON_UPDATE_SETTING_KEY, Boolean(value), false);
@@ -417,13 +426,20 @@ function buildVisualSettingsHtml(initial: VisualSettingsSnapshot, cspSource: str
     </div>
 
     <div class="section">
-      <h2>窗口偏好</h2>
+      <h2>窗口与后台运行偏好</h2>
       <div class="setting-row">
         <div class="setting-info">
           <div class="setting-title">默认将游戏窗口内嵌到标签页</div>
           <div class="setting-desc">运行游戏时自动嵌入到 VS Code 右侧标签页中；关闭则默认以独立窗口打开</div>
         </div>
         <div class="setting-ctrl"><input type="checkbox" id="chk_embedByDefault" /></div>
+      </div>
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="setting-title">关闭 VS Code 后 2 分钟内未使用则自动停止转译器与安卓模拟器</div>
+          <div class="setting-desc">开启后，当所有 VS Code 窗口关闭且 2 分钟内未重新打开或发起操作时，自动停止运行中的动态转译器与安卓模拟器以释放内存</div>
+        </div>
+        <div class="setting-ctrl"><input type="checkbox" id="chk_autoStopRuntimesAfterExit" /></div>
       </div>
     </div>
 
@@ -588,6 +604,10 @@ function buildVisualSettingsHtml(initial: VisualSettingsSnapshot, cspSource: str
       const embedEl = document.getElementById('chk_embedByDefault');
       embedEl.checked = Boolean(state.embedByDefault);
       embedEl.onchange = () => sendField('embedByDefault', embedEl.checked);
+
+      const autoStopEl = document.getElementById('chk_autoStopRuntimesAfterExit');
+      autoStopEl.checked = Boolean(state.autoStopRuntimesAfterExit);
+      autoStopEl.onchange = () => sendField('autoStopRuntimesAfterExit', autoStopEl.checked);
 
       const hideChangelogEl = document.getElementById('chk_hideChangelogOnUpdate');
       hideChangelogEl.checked = Boolean(state.hideChangelogOnUpdate);

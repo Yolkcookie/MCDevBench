@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Sharded thread-safe bounded LRU cache for inflated APK assets (default 256 MiB, <= 4 MiB/entry).
+// Sharded thread-safe bounded LRU cache for inflated APK assets (4 shards, 192 MiB boot / 24 MiB post-HUD, <= 16 MiB/entry).
 #pragma once
 
 #include <array>
@@ -16,9 +16,9 @@ namespace nemc::byob::detail {
 
 class AssetLruCache {
 public:
-    static constexpr std::size_t kShardCount = 16;
-    static constexpr std::size_t kDefaultMaxBytes = 256ULL * 1024 * 1024;
-    static constexpr std::size_t kDefaultMaxEntryBytes = 4ULL * 1024 * 1024;
+    static constexpr std::size_t kShardCount = 4;
+    static constexpr std::size_t kDefaultMaxBytes = 192ULL * 1024 * 1024;
+    static constexpr std::size_t kDefaultMaxEntryBytes = 16ULL * 1024 * 1024;
 
     explicit AssetLruCache(std::size_t max_bytes = kDefaultMaxBytes,
                            std::size_t max_entry_bytes = kDefaultMaxEntryBytes) noexcept
@@ -42,8 +42,11 @@ public:
     }
 
     void Clear() noexcept {
+        max_bytes_.store(kDefaultMaxBytes, std::memory_order_relaxed);
+        const std::size_t per_shard = kDefaultMaxBytes / kShardCount;
         for (auto& s : shards_) {
             std::lock_guard lk(s.mu);
+            s.max_bytes = per_shard;
             s.map.clear();
             s.lru.clear();
             s.current_bytes = 0;
@@ -131,7 +134,7 @@ private:
     Shard& ShardFor(std::uint64_t key) noexcept {
         // Mix key bits so sequential ZIP local header offsets distribute evenly across shards.
         const std::uint64_t h = (key ^ (key >> 17)) * 0x9E3779B97F4A7C15ULL;
-        return shards_[static_cast<std::size_t>((h >> 56) & (kShardCount - 1U))];
+        return shards_[static_cast<std::size_t>((h >> 62) & (kShardCount - 1U))];
     }
 
     void AdjustBytesLocked(Shard& s, std::size_t sub, std::size_t add) noexcept {

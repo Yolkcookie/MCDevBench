@@ -6,6 +6,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.res.loader.ResourcesLoader;
 import android.content.res.loader.ResourcesProvider;
+import android.media.AudioManager;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.view.KeyEvent;
@@ -44,6 +45,7 @@ public class NlGameActivity extends com.mojang.minecraftpe.MainActivity {
         runtimeLibDir = libDir;
         sessionDir = session;
         Bootstrap.open(session, "game");
+        EngineBridge.installAudioTap();
     }
 
     @Override
@@ -95,6 +97,10 @@ public class NlGameActivity extends com.mojang.minecraftpe.MainActivity {
             // GameActivity 继承 AppCompatActivity，必须在 super.onCreate 之前换成 dev 版声明的 AppCompat 主题
             setTheme(theme);
         }
+        setVolumeControlStream(AudioManager.STREAM_MUSIC);
+        clearEmulatorMuteFlagOnNewGame();
+        ensureEmulatorMusicStreamReady();
+        EngineBridge.installAudioTap();
         try {
             super.onCreate(state);
         } catch (RuntimeException | Error error) {
@@ -228,7 +234,50 @@ public class NlGameActivity extends com.mojang.minecraftpe.MainActivity {
     @Override
     protected void onResume() {
         Bootstrap.record("on_resume");
+        ensureEmulatorMusicStreamReady();
         super.onResume();
+    }
+
+    private void clearEmulatorMuteFlagOnNewGame() {
+        if (!EngineBridge.isEmulatorRuntime()) {
+            return;
+        }
+        try {
+            //noinspection ResultOfMethodCallIgnored
+            new File(getFilesDir(), "emulator-user-muted.flag").delete();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * 在安卓模拟器运行游戏期间强制确保媒体音轨（STREAM_MUSIC）未处于静音或 0 音量状态，且系统不处于全局静音模式。
+     */
+    private void ensureEmulatorMusicStreamReady() {
+        if (!EngineBridge.isEmulatorRuntime()) {
+            return;
+        }
+        try {
+            if (new File(getFilesDir(), "emulator-user-muted.flag").isFile()) {
+                return;
+            }
+            AudioManager am = getSystemService(AudioManager.class);
+            if (am == null || am.isVolumeFixed()) {
+                return;
+            }
+            try {
+                if (am.getRingerMode() != AudioManager.RINGER_MODE_NORMAL) {
+                    am.setRingerMode(AudioManager.RINGER_MODE_NORMAL);
+                }
+            } catch (Throwable ignored) {
+            }
+            am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0);
+            int maxMusic = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+            int curMusic = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+            if (maxMusic > 0 && curMusic <= 0) {
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, maxMusic, 0);
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     @Override

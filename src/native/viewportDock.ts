@@ -61,6 +61,12 @@ export interface NativeFiducialWebviewOffset {
     topMargin: number;
 }
 
+export interface NativeStandaloneOverlayAction {
+    readonly pid: number;
+    readonly kind: NativeViewportTargetKind;
+    readonly action: 'dock' | 'reload_world';
+}
+
 export function isRemoteExtensionHost(): boolean {
     return isRemoteNameActive(tryGetVscodeRemoteName());
 }
@@ -93,6 +99,7 @@ interface ViewportDockLibBindings {
     readonly decodeFiducialBgra: any;
     readonly locateFiducial: any;
     readonly forceResync: any;
+    readonly pollActionsJson: any;
     readonly closeGame: any;
     readonly removeGame: any;
     readonly shutdown: any;
@@ -129,6 +136,7 @@ function getViewportBindings(library: any): ViewportDockLibBindings {
                 'int mcdk_api_viewport_locate_fiducial(const char *marker, int fid_x, int fid_y, int cell_w, int rgb0, int rgb1, int wv_w, int wv_h, _Out_ int *out_xy)'
             ),
             forceResync: library.func('int mcdk_api_viewport_force_resync()'),
+            pollActionsJson: library.func('const char* mcdk_api_viewport_poll_actions_json()'),
             closeGame: library.func('int mcdk_api_viewport_close_game(unsigned int pid)'),
             removeGame: library.func('void mcdk_api_viewport_remove_game(unsigned int pid)'),
             shutdown: library.func('void mcdk_api_viewport_shutdown()'),
@@ -364,6 +372,55 @@ export async function forceResyncNativeViewport(extensionPath: string): Promise<
         const res = await invokeKoffiAsync<number>(forceResync);
         return res === 1;
     });
+}
+
+export async function pollNativeViewportActions(
+    extensionPath: string
+): Promise<NativeStandaloneOverlayAction[]> {
+    if (!isNativeViewportDockSupported) {
+        return [];
+    }
+    const libPath = resolveMcdkApiLibraryPath(extensionPath);
+    if (!fs.existsSync(libPath)) {
+        return [];
+    }
+    try {
+        return await dynamicLibraryManager.run(libPath, (library) => {
+            const { pollActionsJson } = getViewportBindings(library);
+            const raw = pollActionsJson() as string | null;
+            if (!raw || raw === '[]') {
+                return [];
+            }
+            const parsed = JSON.parse(raw);
+            if (!Array.isArray(parsed)) {
+                return [];
+            }
+            const out: NativeStandaloneOverlayAction[] = [];
+            for (const item of parsed) {
+                if (
+                    item &&
+                    typeof item === 'object' &&
+                    typeof item.pid === 'number' &&
+                    item.pid > 0 &&
+                    (item.action === 'dock' || item.action === 'reload_world')
+                ) {
+                    out.push({
+                        pid: item.pid,
+                        kind:
+                            item.kind === NativeViewportTargetKind.ApkTranslator
+                                ? NativeViewportTargetKind.ApkTranslator
+                                : item.kind === NativeViewportTargetKind.AndroidEmulator
+                                  ? NativeViewportTargetKind.AndroidEmulator
+                                  : NativeViewportTargetKind.LocalPc,
+                        action: item.action,
+                    });
+                }
+            }
+            return out;
+        });
+    } catch {
+        return [];
+    }
 }
 
 export async function closeNativeViewportGame(

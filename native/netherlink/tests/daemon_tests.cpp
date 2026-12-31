@@ -453,6 +453,136 @@ void keepAliveControlAndDeviceStreamBridge() {
     streamSock.close();
 }
 
+void managedBuiltinEmulatorDeduplicatesOnLoadAndRePair() {
+    std::error_code ignored;
+    const auto      home = fs::temp_directory_path() / "nlk-daemon-test-emu-dedup";
+    fs::remove_all(home, ignored);
+    fs::create_directories(home, ignored);
+    {
+        // 故意构造对抗用例：
+        // - 新配对记录 ID（emu_a_new_111）字典序小于旧记录（emu_z_old_999）；
+        // - 夹带同 ID 重复项、空 device_id 但时间戳更大的损坏项、paired_at=null 类型异常项；
+        // - 夹带 platform="windows_pc" 但名称含 sdk_gphone 的远程 PC（绝不可被误当模拟器吞并）。
+        std::ofstream out(home / "trusted.json", std::ios::binary | std::ios::trunc);
+        out << json::array({
+            {{"token", "phone-tok-1"}, {"device_id", "phone_real_1"}, {"name", "Xiaomi 25091RP04C"}, {"paired_at", 1700000100}},
+            {{"token", "emu-tok-old"}, {"device_id", "emu_z_old_999"}, {"name", "Google sdk_gphone64_x86_64"}, {"paired_at", nullptr}},
+            {{"token", "apk-tok-1"}, {"device_id", "apk-translator1"}, {"name", "APK Translator"}, {"platform", "win64_apk"}, {"paired_at", 1700000300}},
+            {{"token", "rpc-tok-1"}, {"device_id", "remote_pc_1"}, {"name", "PC sdk_gphone_host"}, {"platform", "windows_pc"}, {"paired_at", 1700000320}},
+            {{"token", "emu-tok-dup-stale"}, {"device_id", "emu_a_new_111"}, {"name", "Google sdk_gphone64_x86_64"}, {"paired_at", 1700000350}},
+            {{"token", "emu-tok-new"}, {"device_id", "emu_a_new_111"}, {"name", "Google sdk_gphone64_x86_64"}, {"paired_at", 1700000400}},
+            {{"token", "emu-tok-corrupt-empty-id"}, {"device_id", ""}, {"name", "Google sdk_gphone64_x86_64"}, {"paired_at", 1900000000}},
+            {{"token", "non-emu-corrupt-null-id"}, {"device_id", nullptr}, {"name", nullptr}, {"paired_at", 1700000450}},
+            {{"token", "phone-tok-2"}, {"device_id", "phone_real_2"}, {"name", "Pixel 8 Pro"}, {"paired_at", 1700000500}},
+        }).dump(2);
+    }
+
+    nl::host::DaemonOptions options;
+    options.home    = home;
+    options.listen  = nl::test::loopbackAnyPort();
+    options.version = "test";
+    auto daemon = nl::host::Daemon::create(options);
+    CHECK(daemon->start().ok());
+    std::thread thread([&] { daemon->run(); });
+
+    const auto info   = daemon->info();
+    const auto status = nl::host::controlCall(info.port, info.token, "daemon.status", json::object(), 5s);
+    const auto ep     = nl::link::parseEndpoint(status.result.value("listen", "")).value();
+
+    // 1. 启动加载 trusted.json 后：两台真实手机、远程 PC 与 APK 转译器均保留，多条 sdk_gphone（含损坏项）仅保留最新有效单条且携带 paired_at
+    const auto initialDevices = nl::host::controlCall(info.port, info.token, "devices", json::object(), 5s);
+    CHECK(initialDevices.ok);
+    int          emuCount      = 0;
+    int          phoneCount    = 0;
+    int          remotePcCount = 0;
+    std::string  keptEmuId;
+    std::int64_t keptPairedAt  = 0;
+    for (const auto& dev : initialDevices.result["devices"]) {
+        const auto name = dev.value("name", "");
+        const auto plat = dev.value("platform", "");
+        if (plat == "windows_pc") {
+            ++remotePcCount;
+        } else if (name == "Google sdk_gphone64_x86_64") {
+            ++emuCount;
+            keptEmuId    = dev.value("id", "");
+            keptPairedAt = dev.value("paired_at", std::int64_t{0});
+        } else if (name == "Xiaomi 25091RP04C" || name == "Pixel 8 Pro") {
+            ++phoneCount;
+        }
+    }
+    CHECK(emuCount == 1);
+    CHECK(keptEmuId == "emu_a_new_111");
+    CHECK(keptPairedAt == 1700000400);
+    CHECK(phoneCount == 2);
+    CHECK(remotePcCount == 1);
+
+    // 验证落盘后的 trusted.json 中同名同 ID 重复项及空 device_id 损坏项也被彻底去重仅留 1 条最新令牌
+    {
+        std::ifstream in(home / "trusted.json", std::ios::binary);
+        const auto    persisted = json::parse(in, nullptr, false);
+        CHECK(persisted.is_array());
+        int         persistedEmuCount = 0;
+        std::string persistedEmuToken;
+        for (const auto& item : persisted) {
+            if (item.is_object() && item.contains("name") && item["name"].is_string()
+                && item["name"].get<std::string>() == "Google sdk_gphone64_x86_64") {
+                ++persistedEmuCount;
+                persistedEmuToken = item.contains("token") && item["token"].is_string()
+                    ? item["token"].get<std::string>()
+                    : std::string{};
+            }
+        }
+        CHECK(persistedEmuCount == 1);
+        CHECK(persistedEmuToken == "emu-tok-new");
+    }
+
+    // 2. 模拟器重装连接器后以全新 device_id 重新配对：旧的 emu_a_new_111 应自动被替换移除，依然保持唯一 1 条且不影响同名远程 PC
+    const auto opened = nl::host::controlCall(info.port, info.token, "pair.open", json::object(), 5s);
+    CHECK(opened.ok);
+    {
+        FakePhone newEmu(ep, "idle", opened.result.value("code", ""), "emu_reinstall_333", "Google sdk_gphone64_x86_64");
+        const auto paired = nl::host::controlCall(
+            info.port, info.token, "pair.wait",
+            {{"pairing_id", opened.result.value("pairing_id", std::uint64_t{0})}, {"timeout_ms", 5000}}, 6s
+        );
+        CHECK(paired.ok);
+    }
+
+    const auto afterRePair = nl::host::controlCall(info.port, info.token, "devices", json::object(), 5s);
+    CHECK(afterRePair.ok);
+    emuCount      = 0;
+    phoneCount    = 0;
+    remotePcCount = 0;
+    keptEmuId.clear();
+    keptPairedAt = 0;
+    for (const auto& dev : afterRePair.result["devices"]) {
+        const auto name = dev.value("name", "");
+        const auto plat = dev.value("platform", "");
+        if (plat == "windows_pc") {
+            ++remotePcCount;
+        } else if (name == "Google sdk_gphone64_x86_64") {
+            ++emuCount;
+            keptEmuId    = dev.value("id", "");
+            keptPairedAt = dev.value("paired_at", std::int64_t{0});
+        } else if (name == "Xiaomi 25091RP04C" || name == "Pixel 8 Pro") {
+            ++phoneCount;
+        }
+    }
+    CHECK(emuCount == 1);
+    CHECK(keptEmuId == "emu_reinstall_333");
+    CHECK(keptPairedAt > 0);
+    CHECK(phoneCount == 2);
+    CHECK(remotePcCount == 1);
+
+    // 3. 验证存在非模拟器 device_id=null 损坏项时，执行 device.remove 绝不抛出 nlohmann::json::type_error 导致 daemon 崩溃
+    const auto removed = nl::host::controlCall(info.port, info.token, "device.remove", {{"device", "phone_real_2"}}, 5s);
+    CHECK(removed.ok);
+
+    CHECK(nl::host::controlCall(info.port, info.token, "daemon.stop", json::object(), 5s).ok);
+    thread.join();
+    fs::remove_all(home, ignored);
+}
+
 } // namespace
 
 int main() {
@@ -465,5 +595,6 @@ int main() {
     pairWaitTracksEachPairingSession();
     reopenPairingPreservesDeviceWaitAndRequireUsbSkipsWindow();
     keepAliveControlAndDeviceStreamBridge();
+    managedBuiltinEmulatorDeduplicatesOnLoadAndRePair();
     return nl::test::finish("daemon_tests");
 }

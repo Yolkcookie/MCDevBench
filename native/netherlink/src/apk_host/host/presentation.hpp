@@ -22,8 +22,10 @@ namespace apk {
             bottom             = (height - drawHeight) / 2;
         }
         // Do not mistake a sub-viewport, texture, or shadow map for a resize.
+        // 允许 2px 内偶数像素对齐容差，确保非 16:9 奇数尺寸视口下引擎采纳新画布后不再滞留黑边。
         void viewport(int x, int y, int w, int h) {
-            if (x || y || !scaled() || w != width || h != height) return;
+            if (x || y || !scaled()) return;
+            if (std::abs(w - width) > 2 || std::abs(h - height) > 2) return;
             canvasWidth  = w;
             canvasHeight = h;
             resize(width, height);

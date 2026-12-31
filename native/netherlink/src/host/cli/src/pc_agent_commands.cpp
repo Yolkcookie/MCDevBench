@@ -351,7 +351,11 @@ CommandHandler pcAgentCommandHandler() {
         if (action == "stop") {
             auto conn = ensurePcAgent(context, false);
             if (!conn) {
-                outcome.data            = readOfflinePcAgentStatus(pcAgentHomeFor(context));
+                // 进程已退出但残留僵死 daemon.json 时顺带清理，防止外部轮询持续误判旧进程仍在运行
+                const fs::path home = pcAgentHomeFor(context);
+                std::error_code ec;
+                fs::remove(home / "daemon.json", ec);
+                outcome.data            = readOfflinePcAgentStatus(home);
                 outcome.data["stopped"] = true;
                 return outcome;
             }

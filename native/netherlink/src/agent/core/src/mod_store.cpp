@@ -381,6 +381,12 @@ public:
             }
             config["seed"] = text;
         }
+        if (const auto userName = params.find("user_name"); userName != params.end() && !userName->is_null()) {
+            if (!userName->is_string() || userName->get<std::string>().empty() || userName->get<std::string>().size() > 64) {
+                return makeError(ErrorCode::invalid_argument, "user_name must be 1-64 characters");
+            }
+            config["user_name"] = *userName;
+        }
         for (const auto& [key, allowed] : kChoiceOptions) {
             if (const auto value = params.find(key); value != params.end() && !value->is_null()) {
                 const auto text = value->is_string() ? value->get<std::string>() : std::string();

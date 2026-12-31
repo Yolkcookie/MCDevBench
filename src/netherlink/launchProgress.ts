@@ -6,10 +6,10 @@ import {
 } from './types';
 
 export type CrossPlatformTargetKind = 'apk_translator' | 'emulator' | 'phone' | 'remote_pc';
-export type TranslatorEngineKind = 'dual' | 'single' | 'nemc';
+export type TranslatorEngineKind = 'multi' | 'single' | 'nemc';
 
 export function formatTranslatorEngineLabel(
-    jitMode: TranslatorEngineKind | undefined,
+    jitMode: TranslatorEngineKind | 'dual' | undefined,
     isZh: boolean
 ): string {
     switch (jitMode) {
@@ -17,15 +17,16 @@ export function formatTranslatorEngineLabel(
             return isZh ? '单路兼容' : 'Single-Lane Compatible';
         case 'nemc':
             return isZh ? '虚拟内存映射' : 'Virtual Memory Mapping';
+        case 'multi':
         case 'dual':
         default:
-            return isZh ? '双路并行' : 'Dual-Lane Parallel';
+            return isZh ? '多路并行' : 'Multi-Lane Parallel';
     }
 }
 
 export function formatTranslatorLaunchBadgeName(
     baseName: string | undefined,
-    jitMode: TranslatorEngineKind | undefined,
+    jitMode: TranslatorEngineKind | 'dual' | undefined,
     isZh: boolean
 ): string {
     const cleanBase = (baseName || '').trim() || 'APK Translator';

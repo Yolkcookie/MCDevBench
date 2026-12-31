@@ -10,6 +10,7 @@ import {
     installDeveloperApkToRuntimeDir,
     normalizeTranslatorJitMode,
     resolveDefaultApkTranslatorHomeDir,
+    shouldSuggestMultiLaneFallbackOnLaunchFailure,
     validateDeveloperApkFile,
 } from './core';
 import {
@@ -76,7 +77,7 @@ export class ApkTranslatorManager implements vscode.Disposable {
     private apkValid = false;
     private apkSizeMB = 0;
     private runtimeDir = '';
-    private jitMode: ApkTranslatorJitMode = 'dual';
+    private jitMode: ApkTranslatorJitMode = 'nemc';
     private legacySettingMigrationPromise?: Promise<void>;
 
     private daemonRunning = false;
@@ -94,6 +95,7 @@ export class ApkTranslatorManager implements vscode.Disposable {
 
     private busyAction: string | null = null;
     private connectInFlightPromise?: Promise<boolean>;
+    private switchJitInFlightPromise?: Promise<void>;
     private lastMessage?: string;
     private lastError?: string;
     private dismissedErrorText: string | null = null;
@@ -223,9 +225,9 @@ export class ApkTranslatorManager implements vscode.Disposable {
         if (!this.shouldPollAgentDaemon()) {
             return;
         }
-        const prevKey = `${this.daemonRunning}|${this.daemonPid}|${this.gamePid}|${this.paired}|${this.online}|${this.gamePhase}|${this.windowVisible}`;
+        const prevKey = `${this.daemonRunning}|${this.daemonPid}|${this.gamePid}|${this.paired}|${this.online}|${this.gamePhase}|${this.windowVisible}|${this.jitMode}`;
         await this.queryAgentDaemonStatus();
-        const nextKey = `${this.daemonRunning}|${this.daemonPid}|${this.gamePid}|${this.paired}|${this.online}|${this.gamePhase}|${this.windowVisible}`;
+        const nextKey = `${this.daemonRunning}|${this.daemonPid}|${this.gamePid}|${this.paired}|${this.online}|${this.gamePhase}|${this.windowVisible}|${this.jitMode}`;
         if (prevKey !== nextKey) {
             this.emitState();
         }
@@ -379,19 +381,209 @@ export class ApkTranslatorManager implements vscode.Disposable {
         });
     }
 
+    private formatJitModeDisplayLabel(mode: ApkTranslatorJitMode): string {
+        if (this.isZh) {
+            return mode === 'nemc' ? '虚拟内存映射' : mode === 'single' ? '单路兼容' : '多路并行';
+        }
+        return mode === 'nemc'
+            ? 'Virtual Memory Mapping'
+            : mode === 'single'
+              ? 'Single-Lane Compatible'
+              : 'Multi-Lane Parallel';
+    }
+
     /**
-     * 切换双路并行 JIT / 单路兼容 JIT 模式。
+     * 若当前存在正在执行中的转译引擎切换操作，等待其完成后再继续启动流程。
+     */
+    public async waitForPendingJitSwitch(): Promise<void> {
+        if (this.switchJitInFlightPromise) {
+            await this.switchJitInFlightPromise.catch(() => undefined);
+        }
+    }
+
+    /**
+     * 切换动态转译器引擎（多路并行 / 单路兼容 / 虚拟内存映射）：
+     * - 若游戏正在运行中：不中断当前游戏，保存并在后台登记新引擎配置，弹出提示告知将在下次启动游戏时使用新转译器；
+     * - 若游戏未在运行：停止残余旧转译宿主，切换为新的转译器引擎并保持在线启用，同时将当前选定设备同步至转译器。
      */
     public async setJitMode(mode: ApkTranslatorJitMode): Promise<void> {
+        while (this.switchJitInFlightPromise) {
+            await this.switchJitInFlightPromise.catch(() => undefined);
+        }
+        const task = this.doSetJitMode(mode);
+        this.switchJitInFlightPromise = task;
+        try {
+            await task;
+        } finally {
+            if (this.switchJitInFlightPromise === task) {
+                this.switchJitInFlightPromise = undefined;
+            }
+        }
+    }
+
+    private async doSetJitMode(mode: ApkTranslatorJitMode): Promise<void> {
         this.beginUserAction();
         const normalized = normalizeTranslatorJitMode(mode);
-        this.jitMode = normalized;
-        await updateMcdevSetting(APK_TRANSLATOR_JIT_MODE_KEY, normalized, 'dual');
-        if (this.daemonRunning) {
-            await this.runApkAgentCli(['configure', '--jit', normalized], 6000);
+        if (!this.localEnvInitialized) {
+            this.refreshLocalEnvironmentSync();
         }
-        await this.queryAgentDaemonStatus();
-        this.emitState();
+        if (this.shouldPollAgentDaemon()) {
+            await this.queryAgentDaemonStatus();
+        }
+
+        const gameCurrentlyRunning = isNlkGamePhaseLive(this.gamePhase);
+        const wasTranslatorActive = Boolean(
+            this.daemonRunning || this.online || this.persistentAgentProcess
+        );
+        if (normalized === this.jitMode) {
+            this.emitState();
+            if (wasTranslatorActive && this.deviceId) {
+                await this.coordinator?.onTranslatorConnected(this.deviceId);
+            } else {
+                await this.coordinator?.onTranslatorStateUpdated();
+            }
+            return;
+        }
+
+        const prevJitMode = this.jitMode;
+        const modeLabel = this.formatJitModeDisplayLabel(normalized);
+
+        // 从 nemc 切往 multi / single 前先校验运行期组件与 ANGLE 是否齐全，避免原地热切下发空参数后报错
+        if (wasTranslatorActive && normalized !== 'nemc') {
+            this.refreshLocalEnvironmentSync();
+            const missingBin = !this.checkHostBinariesExist(normalized);
+            if (missingBin || !this.angleReady) {
+                this.lastError = this.isZh
+                    ? `无法切换为「${modeLabel}」转译器：缺少 ${missingBin ? 'nl_apk_host 运行组件' : 'ANGLE 图形库'}`
+                    : `Cannot switch to "${modeLabel}" translator: missing ${missingBin ? 'nl_apk_host binary' : 'ANGLE graphics libraries'}`;
+                this.emitState();
+                await this.coordinator?.onTranslatorStateUpdated();
+                void vscode.window.showErrorMessage(this.lastError);
+                return;
+            }
+        }
+
+        const rollbackJitMode = async (): Promise<void> => {
+            this.jitMode = prevJitMode;
+            await updateMcdevSetting(APK_TRANSLATOR_JIT_MODE_KEY, prevJitMode, 'nemc');
+        };
+
+        this.jitMode = normalized;
+        await updateMcdevSetting(APK_TRANSLATOR_JIT_MODE_KEY, normalized, 'nemc');
+
+        // 转译器未在运行时切换引擎仅保存首选引擎配置，不自动启动转译器守护进程
+        if (!gameCurrentlyRunning && !wasTranslatorActive) {
+            this.lastMessage = this.isZh
+                ? `已切换为「${modeLabel}」转译器`
+                : `Switched to "${modeLabel}" translator engine`;
+            this.emitState();
+            await this.coordinator?.onTranslatorStateUpdated();
+            return;
+        }
+
+        if (gameCurrentlyRunning) {
+            let configureErr: string | undefined;
+            if (this.daemonRunning) {
+                try {
+                    await this.runApkAgentCli(['configure', '--jit', normalized], 6000);
+                } catch (err) {
+                    configureErr = err instanceof Error ? err.message : String(err);
+                }
+                await this.queryAgentDaemonStatus();
+            }
+            if (configureErr || (this.daemonRunning && this.jitMode !== normalized)) {
+                await rollbackJitMode();
+                this.lastError = this.isZh
+                    ? `切换为「${modeLabel}」转译器失败：${configureErr || '守护进程未应用目标引擎'}`
+                    : `Failed to switch to "${modeLabel}" translator engine: ${configureErr || 'daemon kept previous engine'}`;
+                this.emitState();
+                await this.coordinator?.onTranslatorStateUpdated();
+                void vscode.window.showErrorMessage(this.lastError);
+                return;
+            }
+            const deferMsg = this.isZh
+                ? `游戏正在运行中，已切换为「${modeLabel}」转译器，将在下次启动游戏时生效。`
+                : `Game is currently running. Switched to "${modeLabel}"; the new translator engine will take effect on next game launch.`;
+            this.lastMessage = deferMsg;
+            this.emitState();
+            if (this.deviceId) {
+                await this.coordinator?.onTranslatorConnected(this.deviceId);
+            } else {
+                await this.coordinator?.onTranslatorStateUpdated();
+            }
+            void vscode.window.showInformationMessage(deferMsg);
+            return;
+        }
+
+        // 游戏未在运行：若 apk-agent 已在线，直接停止任何残余旧引擎宿主并原地热切新引擎配置（零掉线窗口期）
+        if (this.daemonRunning && this.online) {
+            let switchErr: string | undefined;
+            await this.runWithBusy('switchJit', async () => {
+                await this.runApkAgentCli(['stop-game'], 6000).catch(() => null);
+                try {
+                    const cfgRes = await this.runApkAgentCli(
+                        ['configure', ...this.buildCliConfigFlags()],
+                        6000
+                    );
+                    if (cfgRes) {
+                        this.applyAgentStatusPayload(cfgRes);
+                    } else {
+                        await this.queryAgentDaemonStatus();
+                    }
+                } catch (err) {
+                    switchErr = err instanceof Error ? err.message : String(err);
+                    await this.queryAgentDaemonStatus();
+                }
+            });
+            if (switchErr || this.jitMode !== normalized) {
+                await rollbackJitMode();
+                this.lastError = this.isZh
+                    ? `切换为「${modeLabel}」转译器失败：${switchErr || '守护进程未应用目标引擎'}`
+                    : `Failed to switch to "${modeLabel}" translator engine: ${switchErr || 'daemon kept previous engine'}`;
+                this.emitState();
+                await this.coordinator?.onTranslatorStateUpdated();
+                void vscode.window.showErrorMessage(this.lastError);
+                return;
+            }
+            if (this.online && this.deviceId) {
+                this.lastMessage = this.isZh
+                    ? `已切换为「${modeLabel}」转译器并就绪`
+                    : `Switched to "${modeLabel}" translator engine and ready`;
+                this.emitState();
+                await this.coordinator?.onTranslatorConnected(this.deviceId);
+                return;
+            }
+        }
+
+        if (wasTranslatorActive) {
+            await this.runWithBusy('switchJit', async () => {
+                await this.runApkAgentCli(['stop'], 10_000).catch(() => null);
+                this.killPersistentAgentProcess();
+                await this.queryAgentDaemonStatus();
+            });
+        }
+
+        if (this.apkValid) {
+            const ok = await this.enableAndConnect(true);
+            if (ok) {
+                this.lastMessage = this.isZh
+                    ? `已停止旧转译器，切换为「${modeLabel}」并启用`
+                    : `Switched to "${modeLabel}" translator engine and enabled`;
+                this.emitState();
+                if (this.deviceId) {
+                    await this.coordinator?.onTranslatorConnected(this.deviceId);
+                } else {
+                    await this.coordinator?.onTranslatorStateUpdated();
+                }
+            }
+        } else {
+            this.emitState();
+            if (this.deviceId) {
+                await this.coordinator?.onTranslatorConnected(this.deviceId);
+            } else {
+                await this.coordinator?.onTranslatorStateUpdated();
+            }
+        }
     }
 
     /**
@@ -429,15 +621,18 @@ export class ApkTranslatorManager implements vscode.Disposable {
         }
         this.refreshLocalEnvironmentSync();
         if (!this.checkHostBinariesExist()) {
-            this.setError(
+            const missingErr =
                 this.jitMode === 'nemc'
                     ? this.isZh
                         ? '未找到内置转译引擎组件 (nemc-dev-runner.exe)'
                         : 'Bundled translator engine binary (nemc-dev-runner.exe) is missing.'
                     : this.isZh
                         ? '未找到内置转译器二进制组件 (nl_apk_host.exe / nl_guest_dynarmic.dll)'
-                        : 'Bundled translator binaries (nl_apk_host.exe / nl_guest_dynarmic.dll) are missing.'
-            );
+                        : 'Bundled translator binaries (nl_apk_host.exe / nl_guest_dynarmic.dll) are missing.';
+            this.setError(missingErr);
+            if (!fromApkSelection) {
+                this.maybePromptSwitchToMultiLaneOnFailure(missingErr);
+            }
             return false;
         }
         if (this.jitMode !== 'nemc' && (!this.angleReady || !this.angleDir)) {
@@ -543,7 +738,38 @@ export class ApkTranslatorManager implements vscode.Disposable {
         } else if (notifyUpdated) {
             await this.coordinator?.onTranslatorStateUpdated();
         }
+        if (!this.online && !fromApkSelection) {
+            this.maybePromptSwitchToMultiLaneOnFailure(this.lastError || '');
+        }
         return this.online;
+    }
+
+    /**
+     * 手动启用第一引擎（虚拟内存映射）失败时，弹出通知建议一键切换至「多路并行」引擎。
+     */
+    private maybePromptSwitchToMultiLaneOnFailure(errorMessage: string): void {
+        if (
+            !shouldSuggestMultiLaneFallbackOnLaunchFailure({
+                isTranslatorTarget: true,
+                jitMode: this.jitMode,
+                errorMessage,
+            })
+        ) {
+            return;
+        }
+        const switchBtn = this.isZh ? '切换为多路并行' : 'Switch to Multi-Lane Parallel';
+        const promptText = this.isZh
+            ? '动态转译器「虚拟内存映射」引擎启动失败，建议切换为「多路并行」引擎重试。'
+            : 'Dynamic translator "Virtual Memory Mapping" engine failed to start. Switch to "Multi-Lane Parallel" and retry?';
+        void vscode.window.showWarningMessage(promptText, switchBtn).then(async picked => {
+            if (picked !== switchBtn || this.disposed) {
+                return;
+            }
+            await this.setJitMode('multi');
+            if (!this.online && this.apkValid) {
+                await this.enableAndConnect(true);
+            }
+        });
     }
 
     /**
@@ -667,7 +893,8 @@ export class ApkTranslatorManager implements vscode.Disposable {
             clearTimeout(this.initEnvTimer);
             this.initEnvTimer = undefined;
         }
-        this.killPersistentAgentProcess();
+        // 不在窗口关闭或重载时强杀全局共享 apk-agent，由多窗口复用或 2 分钟空闲退出守护优雅停止
+        this.persistentAgentProcess = undefined;
         this.windowVisibleEmitter.dispose();
         this.stateEmitter.dispose();
     }
@@ -723,7 +950,7 @@ export class ApkTranslatorManager implements vscode.Disposable {
 
     private reloadSavedSettings(): void {
         this.runtimeDir = (getMcdevSetting<string>(APK_TRANSLATOR_RUNTIME_DIR_KEY, '') || '').trim();
-        this.jitMode = normalizeTranslatorJitMode(getMcdevSetting<string>(APK_TRANSLATOR_JIT_MODE_KEY, 'dual'));
+        this.jitMode = normalizeTranslatorJitMode(getMcdevSetting<string>(APK_TRANSLATOR_JIT_MODE_KEY, 'nemc'));
     }
 
     /**
@@ -792,9 +1019,9 @@ export class ApkTranslatorManager implements vscode.Disposable {
         return path.join(resolveDefaultApkTranslatorHomeDir(), 'runtime');
     }
 
-    private checkHostBinariesExist(): boolean {
+    private checkHostBinariesExist(targetMode: ApkTranslatorJitMode = this.jitMode): boolean {
         const binDir = path.join(this.context.extensionPath, 'bin', 'native', 'windows', 'x64');
-        if (this.jitMode === 'nemc') {
+        if (targetMode === 'nemc') {
             return fs.existsSync(path.join(binDir, 'nemc-dev-runner.exe'));
         }
         return (
@@ -855,6 +1082,7 @@ export class ApkTranslatorManager implements vscode.Disposable {
         try {
             const child = cp.spawn(nlkPath, ['apk-agent', 'run'], {
                 cwd: path.dirname(nlkPath),
+                detached: true,
                 windowsHide: true,
                 stdio: 'ignore',
             });
@@ -936,6 +1164,9 @@ export class ApkTranslatorManager implements vscode.Disposable {
         const linkState = typeof raw.link?.state === 'string' ? raw.link.state : 'stopped';
         this.online = this.daemonRunning && this.paired && linkState === 'online';
         this.gamePhase = typeof raw.game?.phase === 'string' ? raw.game.phase : 'none';
+        if (this.daemonRunning && typeof raw.jit_mode === 'string' && raw.jit_mode.trim()) {
+            this.jitMode = normalizeTranslatorJitMode(raw.jit_mode);
+        }
         if (typeof raw.window_visible === 'boolean') {
             this.windowVisible = raw.window_visible;
         } else if (typeof raw.game?.window_visible === 'boolean') {

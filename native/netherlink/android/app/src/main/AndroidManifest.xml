@@ -161,6 +161,7 @@
             <intent-filter>
                 <action android:name="dev.netherlink.agent.ADB_WAKE" />
                 <action android:name="dev.netherlink.agent.ADB_PAIR" />
+                <action android:name="dev.netherlink.agent.ADB_AUDIO" />
             </intent-filter>
         </receiver>
 

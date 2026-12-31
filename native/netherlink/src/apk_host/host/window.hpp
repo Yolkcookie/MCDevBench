@@ -19,9 +19,17 @@ namespace apk {
         bool       isOffscreen() const;
         void       setParked(bool parked);
         void       resizeParked(int clientWidth, int clientHeight);
-        void       setDualLaneMode(bool dualLane) { dualLaneMode_.store(dualLane, std::memory_order_release); }
+        void       setLaneCount(unsigned lanes) {
+            laneCount_.store(lanes >= 2u ? lanes : 1u, std::memory_order_release);
+            dualLaneMode_.store(lanes >= 2u, std::memory_order_release);
+        }
+        void       setDualLaneMode(bool dualLane) { setLaneCount(dualLane ? 3u : 1u); }
         void       setLoadingStage(const wchar_t* stepBadge, const wchar_t* title, const wchar_t* detail, int stepIdx = 1, int totalSteps = 4);
         void       markInWorld();
+        void       markOutOfWorld();
+        bool       isAltTouchMode() const noexcept { return altTouchMode_.load(std::memory_order_acquire); }
+        bool       isPointerCaptured() const noexcept { return capturedState_.load(std::memory_order_acquire); }
+        void       toggleAltTouchMode();
         InputQueue input;
         void       gameplay(bool active);
         void       textInput(bool enabled);
@@ -38,12 +46,14 @@ namespace apk {
         void                    syncLoadingOverlayGeometry(HWND);
         void                    paintLoadingCard(HWND, HDC);
         void                    toggleFullscreen(HWND);
+        void                    applyAltTouchToggle(HWND);
         void                    releaseMouse(HWND);
         void                    clip(HWND);
         void                    grab(HWND);
         void                    onInput(HWND, UINT, WPARAM, LPARAM);
-        bool                    fullscreen{}, inGame{}, captured{}, eatClick{}, rawMouse{};
-        bool                    touchDragging{};
+        bool                    fullscreen{}, inGame{}, captured{}, rawMouse{}, cursorHidden_{};
+        bool                    touchDragging{}, swallowAltEnterUp_{};
+        unsigned                lastFrames_{}, lastFpsTenths_{};
         POINT                   lastRawAbs{};
         bool                    hasLastRawAbs{};
         WINDOWPLACEMENT         placement{sizeof(WINDOWPLACEMENT)};
@@ -51,8 +61,11 @@ namespace apk {
         std::atomic<bool>       closing{};
         std::atomic<bool>       parkedState{};
         std::atomic<bool>       dualLaneMode_{true};
+        std::atomic<unsigned>   laneCount_{3u};
         std::atomic<bool>       firstFramePresented{};
         std::atomic<bool>       inWorldState{};
+        std::atomic<bool>       altTouchMode_{false};
+        std::atomic<bool>       capturedState_{false};
         ULONGLONG               createdTickMs_{GetTickCount64()};
         std::mutex              loadingMutex_;
         std::wstring            loadingBadge_{L"\x9636\x6bb5 1/4"};

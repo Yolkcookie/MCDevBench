@@ -964,6 +964,8 @@ final class AgentController {
                     NotificationManager.IMPORTANCE_HIGH
             );
             ch.setDescription("接收电脑端 VS Code 推送的新版连接器并拉起系统安装确认");
+            ch.setSound(null, null);
+            ch.enableVibration(false);
             nm.createNotificationChannel(ch);
         }
         PendingIntent pi = PendingIntent.getActivity(

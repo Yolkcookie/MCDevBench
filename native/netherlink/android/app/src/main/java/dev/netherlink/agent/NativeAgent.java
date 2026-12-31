@@ -49,7 +49,18 @@ public final class NativeAgent {
      * 连接（或改连）PC：设备主动拨号 endpoint（nl+tcp://host:port），以 token 完成握手，断线后自动重连。
      * 返回 {"ok":true,"link":{...}} 或 {"ok":false,"error":{...}}。
      */
-    public static native String connectPc(String endpoint, String token, String deviceId, String deviceName, boolean pairing);
+    public static String connectPc(String endpoint, String token, String deviceId, String deviceName, boolean pairing) {
+        return nativeConnectPc(endpoint, token, deviceId, deviceName, pairing, dev.netherlink.BuildConfig.VERSION_CODE);
+    }
+
+    private static native String nativeConnectPc(
+            String endpoint,
+            String token,
+            String deviceId,
+            String deviceName,
+            boolean pairing,
+            int agentVersionCode
+    );
 
     public static native void retryPcIfWaiting();
 

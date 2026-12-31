@@ -20,8 +20,10 @@ namespace apk {
         auto msg = Json::parse(data, nullptr, false);
         if (!msg.is_object()) return;
         if (msg.contains("top_screen") && msg["top_screen"].is_string()) {
-            screen = msg["top_screen"];
-            setGameplay(screen == "hud_screen" || screen == "in_game_play_screen");
+            updateTopScreen(msg["top_screen"].get<string>());
+            if (screen == "hud_screen" || screen == "in_game_play_screen") {
+                setGameplay(true);
+            }
         }
         if (!ready && msg.contains("native_call_rn") && msg["native_call_rn"] == "event:engineIsReady()") {
             ready = true;
@@ -141,7 +143,7 @@ namespace apk {
             setGameplay(true);
             gameTime.startRealtime();
             nl_dyn_realtime(cpu.get());
-            if (dualRequested) enableWorker();
+            if (laneLimit > 1 && !worker) enableWorkers();
             graphics->beginHud();
             stage = Stage::frame;
         } else throw std::runtime_error("unexpected callback stage");

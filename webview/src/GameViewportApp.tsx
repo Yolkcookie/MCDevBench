@@ -207,7 +207,7 @@ function formatElapsedDuration(elapsedMs: number, isZh: boolean): string {
 
 function formatTranslatorBadgeLabel(
   baseName: string | undefined,
-  jitMode: 'dual' | 'single' | 'nemc' | undefined,
+  jitMode: 'multi' | 'dual' | 'single' | 'nemc' | undefined,
   isZh: boolean,
 ): string {
   const cleanBase = (baseName || '').trim() || 'APK Translator';
@@ -221,8 +221,8 @@ function formatTranslatorBadgeLabel(
           ? '虚拟内存映射'
           : 'Virtual Memory Mapping'
         : isZh
-          ? '双路并行'
-          : 'Dual-Lane Parallel';
+          ? '多路并行'
+          : 'Multi-Lane Parallel';
   const suffix = ` · ${engineLabel}`;
   return cleanBase.endsWith(suffix) ? cleanBase : `${cleanBase}${suffix}`;
 }
@@ -503,7 +503,10 @@ function computeAutoMaxEdgeFromViewport(
   if (displayLongEdge <= 2048) {
     return 1920;
   }
-  return 2560;
+  if (displayLongEdge <= 2640) {
+    return 2560;
+  }
+  return 3840;
 }
 
 const PC_STREAM_KEY_MAP: Record<string, string> = {
@@ -652,6 +655,8 @@ export default function GameViewportApp() {
   const [stageDpr, setStageDpr] = useState<number>(() => window.devicePixelRatio || 1);
 
   const [ripples, setRipples] = useState<TouchRipple[]>([]);
+  const [streamMutedByTarget, setStreamMutedByTarget] = useState<Record<string, boolean>>({});
+  const streamMutedRef = useRef<boolean>(false);
 
   const anchorRef = useRef<HTMLDivElement>(null);
   const fiducialCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -721,11 +726,12 @@ export default function GameViewportApp() {
     activeNlkDeviceId === '__booting_emulator__' ||
     activeNlkDeviceId === '__booting_translator__';
 
-  // 本机 Windows 直连下，动态转译器与安卓模拟器采用与本地 PC 相同的 Win32 原生窗口定位内嵌，跳过视频流编解码与重连黑屏
+  // 本机 Windows 直连下，仅受管动态转译器与受管安卓模拟器采用 Win32 原生窗口定位内嵌；第三方非受管模拟器（usesNativeWindow === false）保持实时视频流
   const isNativeDockedCrossTab = Boolean(
     !isStandalonePopout &&
       nativeDockedCrossPlatform &&
       isCrossPlatformTab &&
+      activeNlkDevice?.usesNativeWindow !== false &&
       (isBootPlaceholderDevice ||
         activeSession?.platform === 'apk_translator' ||
         activeSession?.platform === 'emulator' ||
@@ -753,6 +759,8 @@ export default function GameViewportApp() {
   const isPcStreamTab = Boolean(activePcStreamDeviceId);
   const activeStreamTargetId = isNativeDockedCrossTab ? null : (activeNlkDeviceId ?? activePcStreamDeviceId);
   const isLiveStreamSurface = (isCrossPlatformTab && !isNativeDockedCrossTab) || isPcStreamTab;
+  const streamMuted = Boolean(activeStreamTargetId && streamMutedByTarget[activeStreamTargetId]);
+  streamMutedRef.current = streamMuted;
 
   const activeFrame = activeStreamTargetId ? framesByDevice[activeStreamTargetId] ?? null : null;
   const activeStreamMetrics = activeStreamTargetId ? streamMetricsByDevice[activeStreamTargetId] ?? null : null;
@@ -874,17 +882,16 @@ export default function GameViewportApp() {
     ? (nlkSnapshot?.deviceStreamFps?.[activeNlkDeviceId] ?? 0)
     : nlkSnapshot?.streamFps;
   const selectedFpsOption =
-    rawSelectedFps !== undefined && [0, 60, 45, 30, 15].includes(rawSelectedFps) ? rawSelectedFps : 0;
+    rawSelectedFps !== undefined && [0, 15, 24, 30, 60].includes(rawSelectedFps) ? rawSelectedFps : 0;
 
   const rawSelectedMaxEdge = activeNlkDeviceId
     ? nlkSnapshot?.deviceStreamMaxEdge?.[activeNlkDeviceId]
     : nlkSnapshot?.streamMaxEdge;
-  const defaultMaxEdgeOption = activeNlkDevice?.isEmulator ? 1280 : 0;
   const selectedMaxEdgeOption =
     rawSelectedMaxEdge !== undefined &&
-    [0, 2560, 1920, 1280, 960, 640].includes(rawSelectedMaxEdge)
+    [0, 640, 960, 1280, 1920, 2560, 3840].includes(rawSelectedMaxEdge)
       ? rawSelectedMaxEdge
-      : defaultMaxEdgeOption;
+      : 0;
 
   const sourceFullW = activeStreamMetrics?.fullWidth || activeFrame?.fullWidth || 0;
   const sourceFullH = activeStreamMetrics?.fullHeight || activeFrame?.fullHeight || 0;
@@ -957,18 +964,23 @@ export default function GameViewportApp() {
   const isTranslatorDevice = Boolean(isCrossPlatformTab && activeNlkDevice?.isApkTranslator);
 
   const desiredStreamMaxEdge = useMemo(() => {
-    if (selectedMaxEdgeOption > 0 && !isPcStreamTab) {
-      return selectedMaxEdgeOption;
-    }
-    if (isTranslatorDevice) {
-      return 2560;
-    }
-    return autoViewportMaxEdge;
+    const rawTarget =
+      selectedMaxEdgeOption > 0 && !isPcStreamTab
+        ? selectedMaxEdgeOption
+        : isTranslatorDevice
+          ? 2560
+          : autoViewportMaxEdge;
+    // 若所选分辨率高于设备原生最高分辨率，默认以设备最高分辨率为准（只缩不放）
+    const sourceLongEdge =
+      sourceFullW > 0 && sourceFullH > 0 ? Math.max(sourceFullW, sourceFullH) : 0;
+    return sourceLongEdge > 0 ? Math.min(rawTarget, sourceLongEdge) : rawTarget;
   }, [
     isPcStreamTab,
     selectedMaxEdgeOption,
     isTranslatorDevice,
     autoViewportMaxEdge,
+    sourceFullW,
+    sourceFullH,
   ]);
   const desiredStreamMaxEdgeRef = useRef(desiredStreamMaxEdge);
   desiredStreamMaxEdgeRef.current = desiredStreamMaxEdge;
@@ -978,6 +990,9 @@ export default function GameViewportApp() {
       return 92;
     }
     const targetEdge = isTranslatorDevice && selectedMaxEdgeOption === 0 ? 2560 : desiredStreamMaxEdge;
+    if (targetEdge >= 3840) {
+      return 94;
+    }
     if (targetEdge >= 2560) {
       return isTranslatorDevice ? 94 : 92;
     }
@@ -1304,6 +1319,7 @@ export default function GameViewportApp() {
       },
     });
 
+    player.setMuted(streamMutedRef.current);
     streamPlayerRef.current = player;
     if (isCrossPlatformTab) {
       vscode.postMessage({
@@ -1345,6 +1361,18 @@ export default function GameViewportApp() {
     streamEndpoint,
     isLegacyStreamFallback,
   ]);
+
+  useEffect(() => {
+    streamPlayerRef.current?.setMuted(streamMuted);
+    // 仅在存在流式静音开关的实时流标签页同步设备音频静音态，避免原生内嵌安卓模拟器标签被其他标签的静音状态误静音
+    if (isLiveStreamSurface && !isNativeDockedCrossTab && isCrossPlatformTab && activeNlkDeviceId) {
+      vscode.postMessage({
+        type: 'netherlinkSetAudioMuted',
+        deviceId: activeNlkDeviceId,
+        muted: streamMuted,
+      });
+    }
+  }, [streamMuted, isLiveStreamSurface, isNativeDockedCrossTab, isCrossPlatformTab, activeNlkDeviceId]);
 
   useEffect(() => {
     streamPlayerRef.current?.updateTargetFps(desiredStreamFps);
@@ -1714,6 +1742,27 @@ export default function GameViewportApp() {
             });
           }
         }
+        return;
+      }
+
+      // 当动态转译器原生窗口内嵌在标签页、但键盘焦点尚在外层视口 Webview 时，按下裸 Alt 同样转发切换键鼠/触控模式
+      if (
+        isNativeDockedCrossTab &&
+        inWorld &&
+        !e.repeat &&
+        !hasCtrl &&
+        !e.shiftKey &&
+        (e.code === 'AltLeft' || e.code === 'AltRight') &&
+        (activeSession?.platform === 'apk_translator' || activeNlkDevice?.isApkTranslator)
+      ) {
+        e.preventDefault();
+        vscode.postMessage({
+          type: 'netherlinkKeyControl',
+          deviceId: activeNlkDeviceId,
+          kind: 'key',
+          keyName: e.code === 'AltRight' ? 'ralt' : 'lalt',
+          durationMs: 40,
+        });
         return;
       }
 
@@ -2357,6 +2406,74 @@ export default function GameViewportApp() {
             </span>
           ) : (
             <span className="gv-hint">{isZh ? '游戏内按 Esc 可释放鼠标光标' : 'Press Esc in-game to release cursor'}</span>
+          )}
+          {isLiveStreamSurface && !isLegacyStreamFallback && (
+            <button
+              type="button"
+              className={`gv-audio-toggle${streamMuted ? ' is-muted' : ''}`}
+              title={
+                streamMuted
+                  ? isZh
+                    ? '取消静音（开启游戏声音串流）'
+                    : 'Unmute streamed game audio'
+                  : isZh
+                    ? '静音串流游戏声音'
+                    : 'Mute streamed game audio'
+              }
+              onClick={() => {
+                if (!activeStreamTargetId) {
+                  return;
+                }
+                setStreamMutedByTarget((prev) => ({
+                  ...prev,
+                  [activeStreamTargetId]: !prev[activeStreamTargetId],
+                }));
+              }}
+            >
+              <span className={`codicon ${streamMuted ? 'codicon-mute' : 'codicon-unmute'}`} />
+            </button>
+          )}
+          {isStandalonePopout && (
+            <div className="gv-popout-actions">
+              <button
+                type="button"
+                className="gv-popout-btn is-reload"
+                disabled={isCrossPlatformTab && !inWorld}
+                title={isZh ? '重新进入当前测试存档' : 'Reload current test world'}
+                onClick={() => {
+                  if (isCrossPlatformTab) {
+                    vscode.postMessage({
+                      type: 'netherlinkHotReloadShortcut',
+                      deviceId: activeNlkDeviceId,
+                      kind: 'world',
+                    });
+                  } else if (activeSession) {
+                    vscode.postMessage({
+                      type: 'pcHotReloadShortcut',
+                      sessionId: activeSession.id,
+                      kind: 'world',
+                    });
+                  }
+                }}
+              >
+                <span className="codicon codicon-refresh" />
+                <span>{isZh ? '重进存档' : 'Reload World'}</span>
+              </button>
+              <button
+                type="button"
+                className="gv-popout-btn is-dock"
+                title={isZh ? '收回并内嵌到 VS Code 右侧游戏标签页' : 'Dock back into VS Code viewport tab'}
+                onClick={() => {
+                  vscode.postMessage({
+                    type: 'dockSelfToTab',
+                    sessionId: standaloneSessionId,
+                  });
+                }}
+              >
+                <span className="codicon codicon-layout-panel-right" />
+                <span>{isZh ? '内嵌回标签页' : 'Dock to Tab'}</span>
+              </button>
+            </div>
           )}
         </div>
       </div>

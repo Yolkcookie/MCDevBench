@@ -102,6 +102,7 @@ test('default 12 builtin log filter rules suppress all engine startup and exit n
         '[MinecraftPE] [-----NativeJSCall-----] Python Error Return !!!! -1',
         "[Minecraft] NO LOG FILE! - Opening level '/sdcard/files/minecraftWorlds/netherlink_test/db'",
         '[Minecraft] MinecraftGame::init && MinecraftGame::setSize!',
+        '[MCPE] *** setCachedDeviceId(2eae941c-f436-40b2-976a-6dce3111f3be)',
     ];
 
     for (const line of noisyEngineLines) {

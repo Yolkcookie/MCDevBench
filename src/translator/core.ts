@@ -450,13 +450,43 @@ export function validateDeveloperApkFile(apkPath: string): ApkValidationResult {
 }
 
 export function normalizeTranslatorJitMode(raw: unknown): ApkTranslatorJitMode {
+    if (raw === 'multi' || raw === 'dual') {
+        return 'multi';
+    }
     if (raw === 'single') {
         return 'single';
     }
-    if (raw === 'nemc' || raw === 'nemc-dev-runner' || raw === 'nemc_runner') {
-        return 'nemc';
+    return 'nemc';
+}
+
+export interface TranslatorFallbackCheckOptions {
+    readonly isTranslatorTarget: boolean;
+    readonly jitMode: ApkTranslatorJitMode;
+    readonly aborted?: boolean;
+    readonly errorMessage?: string;
+}
+
+/**
+ * 判断动态转译器启动失败时是否应弹出“建议切换为多路并行”通知：
+ * 仅当目标为动态转译器、当前处于第一引擎「虚拟内存映射 (nemc)」且非用户中止或缺失 APK / 工作区配置时触发。
+ */
+export function shouldSuggestMultiLaneFallbackOnLaunchFailure(
+    options: TranslatorFallbackCheckOptions
+): boolean {
+    if (!options.isTranslatorTarget || options.jitMode !== 'nemc' || options.aborted) {
+        return false;
     }
-    return 'dual';
+    const msg = (options.errorMessage || '').toLowerCase();
+    if (
+        msg.includes('未打开工作区') ||
+        msg.includes('no workspace') ||
+        msg.includes('请先选择包含 arm64-v8a') ||
+        msg.includes('developer apk path is not configured') ||
+        msg.includes('select a netease developer apk')
+    ) {
+        return false;
+    }
+    return true;
 }
 
 export function resolveDefaultApkTranslatorHomeDir(localAppData?: string): string {
@@ -652,11 +682,17 @@ export async function installDeveloperApkToRuntimeDir(
             await fs.promises.rm(stagingPath, { force: true }).catch(() => undefined);
         }
 
-        // 覆盖更换 APK 后自动清理旧版 JIT 缓存块
+        // 覆盖更换 APK 后自动清理旧版 JIT 与着色器缓存块（同时覆盖 Dynarmic 与默认 nemc 引擎）
         if (hadExistingApk) {
             const jitCacheDir = path.join(runtimeDir, 'jit-cache');
             await fs.promises.rm(jitCacheDir, { recursive: true, force: true }).catch(() => undefined);
             await fs.promises.mkdir(jitCacheDir, { recursive: true }).catch(() => undefined);
+            await fs.promises
+                .rm(path.join(runtimeDir, 'nemc-cache', 'jit_cache'), { recursive: true, force: true })
+                .catch(() => undefined);
+            await fs.promises
+                .rm(path.join(runtimeDir, 'nemc-cache', 'shader_cache'), { recursive: true, force: true })
+                .catch(() => undefined);
         }
     }
 

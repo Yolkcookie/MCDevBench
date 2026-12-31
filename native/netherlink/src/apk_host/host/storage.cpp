@@ -5,7 +5,7 @@ namespace apk {
         storage = std::move(volume);
     }
     Addr Host::error(int nr, Addr value) {
-        put<int>(thread().error, nr);
+        put<int>(thread().queries.error, nr);
         return value;
     }
 
@@ -101,8 +101,26 @@ namespace apk {
             return i == items.size() ? 0 : cstring(items[i++]);
         }
         if (n == "AAsset_getLength" || n == "AAsset_getLength64") return streams.at(a).file->data.size();
+        if (n == "AAsset_getRemainingLength" || n == "AAsset_getRemainingLength64") {
+            const auto& st = streams.at(a);
+            const auto  sz = st.file->data.size();
+            return st.offset < sz ? (sz - st.offset) : 0;
+        }
+        if (n == "AAsset_getBuffer") {
+            auto& st = streams.at(a);
+            if (!st.assetBuf) {
+                st.assetBuf = allocate(std::max<size_t>(1, st.file->data.size()));
+                if (!st.file->data.empty()) write(st.assetBuf, st.file->data.data(), st.file->data.size());
+            }
+            return st.assetBuf;
+        }
+        if (n == "AAsset_openFileDescriptor" || n == "AAsset_openFileDescriptor64") return Addr(-1);
+        if (n == "AAsset_isAllocated") return 1;
         if (n == "AAsset_close") {
-            streams.erase(a);
+            if (auto it = streams.find(a); it != streams.end()) {
+                if (it->second.assetBuf) release(it->second.assetBuf);
+                streams.erase(it);
+            }
             return 0;
         }
         if (n == "AAsset_read") return ioCall("read");
@@ -222,7 +240,7 @@ namespace apk {
                 f->data.clear();
                 f->asset.clear();
                 f->loaded = true;
-                f->dirty  = true;
+                f->markFullRewrite();
             } else if (!f->asset.empty() && f->data.empty()) {
                 f->data   = source.read(f->asset, 128 << 20);
                 f->loaded = true;
@@ -232,6 +250,14 @@ namespace apk {
             }
             auto ref     = stdio ? alloc(160) : nextFd++;
             streams[ref] = {f, 0, append};
+            return ref;
+        }
+        if (n == "fdopen") {
+            auto it = streams.find(a);
+            if (it == streams.end()) return error(9, 0);
+            auto ref     = alloc(160);
+            streams[ref] = std::move(it->second);
+            streams.erase(it);
             return ref;
         }
         if (n == "closedir") {
@@ -333,8 +359,8 @@ namespace apk {
         if (n == "ftruncate") {
             if (b > 128 << 20) return error(27);
             stream.file->asset.clear();
-            stream.file->dirty = true;
             data.resize(b);
+            stream.file->markFullRewrite();
             return 0;
         }
         if (n == "fgets") {
@@ -352,9 +378,9 @@ namespace apk {
             if (stream.append) pos = data.size();
             if (pos > (128ull << 20) - str.size()) return error(28);
             stream.file->asset.clear();
-            stream.file->dirty = true;
             if (pos + str.size() > data.size()) data.resize(pos + str.size());
             std::copy(str.begin(), str.end(), data.begin() + pos);
+            stream.file->markDirtyRange(size_t(pos), str.size());
             pos += str.size();
             return n == "fputs" ? 0 : uint8_t(a);
         }
@@ -417,9 +443,13 @@ namespace apk {
             if (stream.append) pos = data.size();
             if (pos > (128ull << 20) - size) return error(28, stdio ? 0 : UINT64_MAX);
             stream.file->asset.clear();
-            stream.file->dirty = true;
             if (pos + size > data.size()) data.resize(pos + size);
-            if (size) read(ptr, data.data() + pos, size);
+            if (size) {
+                read(ptr, data.data() + pos, size);
+                stream.file->markDirtyRange(size_t(pos), size_t(size));
+            } else {
+                stream.file->dirty = true;
+            }
             pos += size;
             return stdio ? c : size;
         }

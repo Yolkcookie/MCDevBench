@@ -9,12 +9,17 @@
 #include "nemc/runtime/lobby_mock_bridge.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -107,9 +112,53 @@ inline bool ParseHttpUrl(std::string_view raw_url, ParsedHttpUrl& out) {
     return !out.host.empty();
 }
 
+struct HttpCancelState {
+    std::atomic<bool> cancelled{false};
+    std::mutex mu;
+    std::uint64_t next_id = 1;
+    std::unordered_map<std::uint64_t, std::function<void()>> aborters;
+
+    [[nodiscard]] bool IsCancelled() const noexcept {
+        return cancelled.load(std::memory_order_seq_cst);
+    }
+
+    std::uint64_t RegisterAborter(std::function<void()> fn) {
+        std::lock_guard lk(mu);
+        if (cancelled.load(std::memory_order_seq_cst)) {
+            if (fn) fn();
+            return 0;
+        }
+        const std::uint64_t id = next_id++;
+        aborters.emplace(id, std::move(fn));
+        return id;
+    }
+
+    void UnregisterAborter(std::uint64_t id) noexcept {
+        if (id == 0) return;
+        std::lock_guard lk(mu);
+        aborters.erase(id);
+    }
+
+    void CancelAll() noexcept {
+        cancelled.store(true, std::memory_order_seq_cst);
+        std::unordered_map<std::uint64_t, std::function<void()>> local;
+        {
+            std::lock_guard lk(mu);
+            local.swap(aborters);
+        }
+        for (auto& [id, fn] : local) {
+            if (fn) fn();
+        }
+    }
+};
+
 inline Result<jni::HttpResponseData> ExecuteProxiedHttpRequest(const MockProxyConfig& proxy,
                                                                const jni::HttpRequestSpec& spec,
-                                                               std::uint32_t timeout_ms = 15000) {
+                                                               std::uint32_t timeout_ms = 15000,
+                                                               std::shared_ptr<HttpCancelState> cancel = {}) {
+    if (cancel && cancel->IsCancelled()) {
+        return Result<jni::HttpResponseData>::Err("HTTP request cancelled by runtime shutdown");
+    }
     if (auto valid = GuardMockEndpoint(proxy); !valid) {
         return Result<jni::HttpResponseData>::Err(valid.error());
     }
@@ -132,15 +181,91 @@ inline Result<jni::HttpResponseData> ExecuteProxiedHttpRequest(const MockProxyCo
 #ifdef _WIN32
     using SockFd = SOCKET;
     constexpr SockFd kInvalidSock = INVALID_SOCKET;
-    auto close_sock = [](SockFd s) { if (s != INVALID_SOCKET) ::closesocket(s); };
+    auto shutdown_sock_raw = [](SockFd s) noexcept {
+        if (s != INVALID_SOCKET) (void)::shutdown(s, SD_BOTH);
+    };
+    auto close_sock_raw = [](SockFd s) noexcept {
+        if (s != INVALID_SOCKET) {
+            (void)::shutdown(s, SD_BOTH);
+            ::closesocket(s);
+        }
+    };
 #else
     using SockFd = int;
     constexpr SockFd kInvalidSock = -1;
-    auto close_sock = [](SockFd s) { if (s >= 0) ::close(s); };
+    auto shutdown_sock_raw = [](SockFd s) noexcept {
+        if (s >= 0) (void)::shutdown(s, SHUT_RDWR);
+    };
+    auto close_sock_raw = [](SockFd s) noexcept {
+        if (s >= 0) {
+            (void)::shutdown(s, SHUT_RDWR);
+            ::close(s);
+        }
+    };
 #endif
+
+    // Cancel aborter only invokes shutdown(SD_BOTH/SHUT_RDWR) under mu (never closesocket) so blocking
+    // I/O unblocks safely without closing/reusing the descriptor out from under the owning thread.
+    struct SockAbortState {
+        static constexpr SockFd Invalid() noexcept {
+#ifdef _WIN32
+            return INVALID_SOCKET;
+#else
+            return -1;
+#endif
+        }
+        std::mutex mu;
+        SockFd sock = Invalid();
+        bool aborted = false;
+        void (*shutdown_fn)(SockFd) noexcept = nullptr;
+        void (*close_fn)(SockFd) noexcept = nullptr;
+
+        void SetActive(SockFd s) noexcept {
+            std::lock_guard lk(mu);
+            sock = s;
+            if (aborted && sock != Invalid() && shutdown_fn) shutdown_fn(sock);
+        }
+        void AbortOnly() noexcept {
+            std::lock_guard lk(mu);
+            aborted = true;
+            if (sock != Invalid() && shutdown_fn) shutdown_fn(sock);
+        }
+        void CloseOwned() noexcept {
+            SockFd to_close = Invalid();
+            {
+                std::lock_guard lk(mu);
+                to_close = sock;
+                sock = Invalid();
+            }
+            if (to_close != Invalid() && close_fn) close_fn(to_close);
+        }
+    };
+
+    auto sock_state = std::make_shared<SockAbortState>();
+    sock_state->shutdown_fn = shutdown_sock_raw;
+    sock_state->close_fn = close_sock_raw;
+    auto close_active = [&]() noexcept { sock_state->CloseOwned(); };
+    const std::uint64_t abort_id = cancel
+        ? cancel->RegisterAborter([sock_state]() noexcept { sock_state->AbortOnly(); })
+        : 0ULL;
+    struct AbortGuard {
+        std::shared_ptr<HttpCancelState> c;
+        std::uint64_t id = 0;
+        std::shared_ptr<SockAbortState> state;
+        ~AbortGuard() {
+            if (c && id != 0) c->UnregisterAborter(id);
+            if (state) state->CloseOwned();
+        }
+    } abort_guard{cancel, abort_id, sock_state};
+
+    if (cancel && cancel->IsCancelled()) {
+        ::freeaddrinfo(addrs);
+        return Result<jni::HttpResponseData>::Err("HTTP request cancelled by runtime shutdown");
+    }
 
     SockFd sock = kInvalidSock;
     for (addrinfo* p = addrs; p != nullptr; p = p->ai_next) {
+        if (cancel && cancel->IsCancelled()) break;
         sock = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
         if (sock == kInvalidSock) continue;
 #ifdef _WIN32
@@ -154,12 +279,15 @@ inline Result<jni::HttpResponseData> ExecuteProxiedHttpRequest(const MockProxyCo
         ::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         ::setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 #endif
+        sock_state->SetActive(sock);
+        if (cancel && cancel->IsCancelled()) { close_active(); sock = kInvalidSock; break; }
         if (::connect(sock, p->ai_addr, static_cast<int>(p->ai_addrlen)) == 0) break;
-        close_sock(sock);
+        close_active();
         sock = kInvalidSock;
     }
     ::freeaddrinfo(addrs);
-    if (sock == kInvalidSock) {
+    if (sock == kInvalidSock || (cancel && cancel->IsCancelled())) {
+        close_active();
         return Result<jni::HttpResponseData>::Err("Unable to connect to local mock proxy at " + proxy.BaseUrl());
     }
 
@@ -202,9 +330,13 @@ inline Result<jni::HttpResponseData> ExecuteProxiedHttpRequest(const MockProxyCo
 
     std::size_t total_sent = 0;
     while (total_sent < req.size()) {
+        if (cancel && cancel->IsCancelled()) {
+            close_active();
+            return Result<jni::HttpResponseData>::Err("HTTP request cancelled by runtime shutdown");
+        }
         const int n = ::send(sock, req.data() + total_sent, static_cast<int>(req.size() - total_sent), 0);
         if (n <= 0) {
-            close_sock(sock);
+            close_active();
             return Result<jni::HttpResponseData>::Err("Failed sending HTTP request to " + proxy.BaseUrl());
         }
         total_sent += static_cast<std::size_t>(n);
@@ -214,11 +346,15 @@ inline Result<jni::HttpResponseData> ExecuteProxiedHttpRequest(const MockProxyCo
     char buf[4096];
     constexpr std::size_t kMaxRespBytes = 64U * 1024U * 1024U;
     while (raw_resp.size() < kMaxRespBytes) {
+        if (cancel && cancel->IsCancelled()) break;
         const int n = ::recv(sock, buf, sizeof(buf), 0);
         if (n <= 0) break;
         raw_resp.append(buf, static_cast<std::size_t>(n));
     }
-    close_sock(sock);
+    close_active();
+    if (cancel && cancel->IsCancelled()) {
+        return Result<jni::HttpResponseData>::Err("HTTP request cancelled by runtime shutdown");
+    }
 
     const auto hdr_end = raw_resp.find("\r\n\r\n");
     if (hdr_end == std::string::npos) {
@@ -269,7 +405,8 @@ inline Result<LocalHttpResponse> SendProxiedHttpRequest(const MockProxyConfig& p
                                                         std::string_view target_path,
                                                         std::string_view body = {},
                                                         std::string_view content_type = "application/json",
-                                                        std::uint32_t timeout_ms = 15000) {
+                                                        std::uint32_t timeout_ms = 15000,
+                                                        std::shared_ptr<HttpCancelState> cancel = {}) {
     jni::HttpRequestSpec spec{};
     spec.method = std::string(method);
     spec.url = "http://" + std::string(target_host);
@@ -279,7 +416,7 @@ inline Result<LocalHttpResponse> SendProxiedHttpRequest(const MockProxyConfig& p
     spec.headers.emplace_back("Accept", "application/json");
     spec.body.assign(reinterpret_cast<const std::uint8_t*>(body.data()),
                      reinterpret_cast<const std::uint8_t*>(body.data() + body.size()));
-    auto res = ExecuteProxiedHttpRequest(proxy, spec, timeout_ms);
+    auto res = ExecuteProxiedHttpRequest(proxy, spec, timeout_ms, std::move(cancel));
     if (!res) return Result<LocalHttpResponse>::Err(res.error());
     return Result<LocalHttpResponse>::Ok(LocalHttpResponse{
         .status_code = res.value().status_code,

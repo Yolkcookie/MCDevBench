@@ -2,7 +2,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 project(NEMC-Dev-Runner
-    VERSION 0.1.0
+    VERSION 0.3.1
     DESCRIPTION "Open-source BYOB cross-platform runtime for NetEase Minecraft Dev-Edition Android ARM64 libminecraftpe.so"
     LANGUAGES C CXX
 )
@@ -47,6 +47,7 @@ add_library(nemc_runtime STATIC
     src/thunk/bionic/sys/bionic_math_zlib.cpp
     src/thunk/android_ndk_shim.cpp
     src/thunk/android/asset_manager_shim.cpp
+    src/thunk/android/audio/aaudio_shim.cpp
     src/thunk/graphics/headless/headless_graphics_backend.cpp
     src/thunk/graphics/font/win32_dwrite_font_rasterizer.cpp
     src/thunk/graphics/font/win32_font_rasterizer.cpp
@@ -142,6 +143,8 @@ if(NEMC_ENABLE_DYNARMIC)
     option(A2E_DYNARMIC_SHARDED_MONITOR "Use sharded exclusive monitor in Dynarmic" ON)
     set(A2E_DYNARMIC_PAGE_RANGE_INDEX ON CACHE BOOL "" FORCE)
     set(A2E_DYNARMIC_LINEAR_IDENTITIES ON CACHE BOOL "" FORCE)
+    set(DYNARMIC_NEMC_SHARED_CACHE ${NEMC_DYNARMIC_SHARED_CACHE} CACHE BOOL "" FORCE)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/apply_dynarmic_patches.cmake)
 
     if(NEMC_DYNARMIC_SOURCE_DIR AND EXISTS "${NEMC_DYNARMIC_SOURCE_DIR}/CMakeLists.txt")
         set(CMAKE_POLICY_DEFAULT_CMP0167 OLD)
@@ -149,8 +152,7 @@ if(NEMC_ENABLE_DYNARMIC)
         set(Boost_NO_BOOST_CMAKE ON)
         set(ZYDIS_FEATURE_ENCODER OFF CACHE BOOL "" FORCE)
         set(ZYDIS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-        include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/dynarmic_m12_overlay.cmake)
-        nemc_apply_dynarmic_overlay("${NEMC_DYNARMIC_SOURCE_DIR}")
+        nemc_apply_dynarmic_patches("${NEMC_DYNARMIC_SOURCE_DIR}")
         add_subdirectory("${NEMC_DYNARMIC_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/dyn" EXCLUDE_FROM_ALL)
     else()
         include(FetchContent)
@@ -174,15 +176,22 @@ if(NEMC_ENABLE_DYNARMIC)
             endif()
         endif()
 
+        if(DEFINED FETCHCONTENT_SOURCE_DIR_DYNARMIC AND EXISTS "${FETCHCONTENT_SOURCE_DIR_DYNARMIC}")
+            nemc_apply_dynarmic_patches("${FETCHCONTENT_SOURCE_DIR_DYNARMIC}")
+        elseif(EXISTS "${CMAKE_BINARY_DIR}/_deps/dynarmic-src")
+            nemc_apply_dynarmic_patches("${CMAKE_BINARY_DIR}/_deps/dynarmic-src")
+        endif()
         FetchContent_Declare(
             dynarmic
             GIT_REPOSITORY https://github.com/h-sumiya/dynarmic.git
             GIT_TAG        91b91175be4ea35733da9e40329fad3adef7dfcc
+            PATCH_COMMAND  "${CMAKE_COMMAND}"
+                           "-DDYNARMIC_SRC_DIR=<SOURCE_DIR>"
+                           -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/apply_dynarmic_patches.cmake"
             ${_nemc_fc_system}
         )
         FetchContent_MakeAvailable(dynarmic)
-        include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/dynarmic_m12_overlay.cmake)
-        nemc_apply_dynarmic_overlay("${dynarmic_SOURCE_DIR}")
+        nemc_apply_dynarmic_patches("${dynarmic_SOURCE_DIR}")
     endif()
     if(TARGET dynarmic::dynarmic)
         target_link_libraries(nemc_runtime PUBLIC dynarmic::dynarmic)

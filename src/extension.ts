@@ -8,6 +8,10 @@ import {
     clearMcdkTempCacheAndLogs,
     formatFreedBytes
 } from './utils/tempCacheCleaner';
+import {
+    handleExtensionDeactivateIdleGuard,
+    registerActiveVscodeWindowSession,
+} from './utils/idleRuntimeShutdownGuard';
 import { prepareWorldGameRulesForLaunch } from './world/levelDatGameRules';
 import { McDevToolsSidebarProvider } from './sidebar';
 import { dynamicLibraryManager } from './native/dynamicLibraryManager';
@@ -62,6 +66,7 @@ let activeSidebarProvider: McDevToolsSidebarProvider | undefined;
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
     console.log('MCDevBench 扩展已激活');
     extensionContext = context;
+    registerActiveVscodeWindowSession();
     configureGameDiscoveryExtensionPath(context.extensionPath);
 
     // 1. 首屏零 await 极速完成所有管理器构造、侧边栏视图、命令与调试器注册，绝不阻塞 VS Code 启动界面首帧渲染
@@ -503,9 +508,26 @@ export async function deactivate(): Promise<void> {
     const viewport = gameViewportPanel;
     const nlManager = netherLinkManager;
     const emuManager = builtinEmulatorManager;
+    const transManager = apkTranslatorManager;
     const procManager = mcdkProcessManager;
     const bridgeManager = hostBridgeManager;
     const configStore = mcdevConfigStore;
+
+    try {
+        const emuSnap = emuManager?.getSnapshot();
+        const transSnap = transManager?.getSnapshot();
+        const emuActive = emuSnap?.vmState === 'running' || emuSnap?.vmState === 'starting';
+        const emuSerialMatch = emuActive ? /^emulator-(\d+)$/.exec(emuSnap?.serial || '') : null;
+        handleExtensionDeactivateIdleGuard({
+            extensionPath: extensionContext?.extensionPath || '',
+            translatorRuntimeDir: transSnap?.runtimeDir,
+            emulatorRuntimeDir: emuSnap?.runtimeDir,
+            emulatorPort: emuSerialMatch ? Number(emuSerialMatch[1]) : undefined,
+        });
+    } catch (err) {
+        console.warn('Failed to arm idle runtime shutdown guard', err);
+    }
+
     ptvsd.setViewportLaunchPreparer(undefined);
     extensionUpdateManager = undefined;
     pcDevpackUpdateManager = undefined;
@@ -514,6 +536,7 @@ export async function deactivate(): Promise<void> {
     gameViewportPanel = undefined;
     netherLinkManager = undefined;
     builtinEmulatorManager = undefined;
+    apkTranslatorManager = undefined;
     mcdkProcessManager = undefined;
     hostBridgeManager = undefined;
     mcdevConfigStore = undefined;

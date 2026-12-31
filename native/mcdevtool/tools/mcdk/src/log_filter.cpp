@@ -65,6 +65,7 @@ namespace mcdk {
             {.isRegex = false, .pattern = "[Minecraft] NO LOG FILE! - "},
             {.isRegex = false, .pattern = "[Minecraft] MinecraftGame::init && MinecraftGame::setSize!"},
             {.isRegex = false, .pattern = "record_offline_login No JSON object could be decoded Error!"},
+            {.isRegex = false, .pattern = "[MCPE] *** setCachedDeviceId("},
         };
     }
 

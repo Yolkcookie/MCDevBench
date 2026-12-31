@@ -49,11 +49,13 @@ constexpr const char* kLevelQuery =
     "__import__('clientlevel').get_level_id() not in (None, -1, '-1', ''))[1]";
 constexpr const char* kHudQuery =
     "[__import__('clientlevel').get_level_id(), "
-    "__import__('mod.client.extraClientApi',fromlist=['GetTopUI']).GetTopUI()]";
+    "__import__('mod.client.extraClientApi',fromlist=['GetTopUI']).GetTopUI(), "
+    "any((s == 'hud_screen' or s.endswith('.hud_screen') or s == 'in_game_play_screen' or s.endswith('.in_game_play_screen')) "
+    "for s in (__import__('_gui').get_all_screen_fullnames() or []))]";
 
 enum class ServeBootStage {
     QuitWorld, WaitLeftWorld, RefreshAddons, PlainPyHook, BootstrapBridge,
-    StartWorld, WaitLevel, HideLauncher, WaitHud, InWorld,
+    StartWorld, CheckPlayWorld, WaitLevel, HideLauncher, WaitHud, InWorld,
 };
 
 void StageLfScriptToDisk(const std::filesystem::path& dst, std::string_view raw) {
@@ -98,6 +100,7 @@ int RuntimeEngine::RunMcdevServe(const McdevServeOptions& serve_opts) {
     run_opts.start_window_parked = serve_opts.start_parked;
     run_opts.max_frames = 0;
     run_opts.timeout_ms = 0;
+    run_opts.jit_cfg.enable_cycle_counting = run_opts.enable_cycle_counting_in_run;
     run_opts.jit_cfg.max_ticks_per_call = 100'000'000ULL;
     run_opts.jit_cfg.worker_max_ticks = 1'000'000'000'000ULL;
     run_opts.jit_cfg.worker_timeout_ms = 0;
@@ -116,6 +119,14 @@ int RuntimeEngine::RunMcdevServe(const McdevServeOptions& serve_opts) {
     const std::uint64_t boot_ticks_before = summary.boot.total_ticks;
     const std::uint64_t boot_thunks_before = summary.boot.total_thunk_calls;
     const auto run_wall_start = std::chrono::steady_clock::now();
+    const auto run_fs_start = std::filesystem::file_time_type::clock::now();
+    const auto finalize_serve_telemetry = [&]() {
+        CancelAndJoinHudCleanupThread();
+        detail::FinalizeRunTelemetry(
+            summary, graphics_.get(), cpu_.get(), thunks_.get(), asset_store_.get(), jvm_.get(),
+            lobby_bridge_.get(), 0, boot_ticks_before, boot_thunks_before, run_wall_start,
+            runtime_paths_.cache_root, run_fs_start);
+    };
 
     if (cpu_) cpu_->SetLoadingPhase(true);
     if (graphics_) {
@@ -125,17 +136,14 @@ int RuntimeEngine::RunMcdevServe(const McdevServeOptions& serve_opts) {
             L"\x6b63\x5728\x521d\x59cb\x5316 Minecraft \x6e38\x620f\x5f15\x64ce\x4e0e\x6e32\x67d3\x7ba1\x7ebf...",
             L"NEMC-Dev-Runner ARM64\x2192x64 \x6838\x5fc3\x5df2\x5c31\x7eea\uff0c\x6b63\x5728\x542f\x52a8 GameActivity...",
             2, 4);
-        graphics_->SetCaptureStreamIntervalMs(14);
-        graphics_->SetCaptureEnabled(true);
-        graphics_->SetLobbySwapPacing(true, 250);
+        graphics_->SetCaptureEnabled(false);
+        graphics_->SetLobbySwapPacing(true, 240);
         server.AttachGraphics(graphics_.get());
     }
 
     if (!summary.boot.live_jit_enabled || !summary.boot.first_stop_reason.empty()) {
         server.PushLog("E", "[NEMC-Dev-Runner] " + summary.boot.first_stop_reason);
-        detail::FinalizeRunTelemetry(summary, graphics_.get(), cpu_.get(), thunks_.get(),
-                                     asset_store_.get(), jvm_.get(), 0, boot_ticks_before,
-                                     boot_thunks_before, run_wall_start);
+        finalize_serve_telemetry();
         server.Shutdown();
         return 1;
     }
@@ -156,9 +164,7 @@ int RuntimeEngine::RunMcdevServe(const McdevServeOptions& serve_opts) {
         session.obb_dir_str, session.external_dir_str, session.asset_manager_obj, 0ULL, session.config_obj);
     if (!init_res || init_res.value() == 0) {
         server.PushLog("E", "[NEMC-Dev-Runner] GameActivity.initializeNativeCode failed");
-        detail::FinalizeRunTelemetry(summary, graphics_.get(), cpu_.get(), thunks_.get(),
-                                     asset_store_.get(), jvm_.get(), 0, boot_ticks_before,
-                                     boot_thunks_before, run_wall_start);
+        finalize_serve_telemetry();
         server.Shutdown();
         return 1;
     }
@@ -200,27 +206,35 @@ int RuntimeEngine::RunMcdevServe(const McdevServeOptions& serve_opts) {
     EditKeyMask consumed_edit_keys{};
     auto engine_ready_tp = std::chrono::steady_clock::now();
     auto last_title_tp = engine_ready_tp;
+    auto last_prewarm_tp = engine_ready_tp;
     std::uint64_t last_title_swaps = 0;
+    std::string_view last_title_badge{};
 
     ServeBootStage boot_stage = ServeBootStage::PlainPyHook;
     bool reload_refresh_addons = false;
     std::uint64_t boot_cb = 0;
     std::uint64_t idle_world_cb = 0;
     int left_world_polls = 0;
+    int play_world_retries = 0;
     auto next_boot_tp = engine_ready_tp;
     auto next_idle_world_tp = engine_ready_tp;
     std::shared_ptr<PendingRpcCmd> active_cmd;
 
     auto set_boot_ui = [&](const char* key, const wchar_t* badge, const wchar_t* title,
                            const wchar_t* detail_txt, int idx) {
-        server.UpdateTelemetry("loading", key, summary.frames_pumped, summary.top_screen,
+        const bool is_reloading = (server.world_epoch() > 0);
+        server.UpdateTelemetry("loading", is_reloading ? "reloading_world" : key,
+                               summary.frames_pumped, summary.top_screen,
                                graphics_ ? graphics_->Stats().egl_swap_buffers_calls : 0,
                                summary.engine_version, summary.game_sem_ver);
-        if (graphics_) graphics_->SetLoadingOverlayStage(badge, title, detail_txt, idx, 4);
+        if (!is_reloading && graphics_) {
+            graphics_->SetLoadingOverlayStage(badge, title, detail_txt, idx, 4);
+        }
     };
 
     while (ok && !close_requested && !server.IsStopRequested() && !cpu_->IsStopRequested()) {
         const auto now = std::chrono::steady_clock::now();
+        const std::uint64_t prev_dispatched = summary.input_events_dispatched;
         input_ctx.SyncRuntimeContext(summary.is_in_game, jvm_->IsCursorLockRequested(),
                                      detail::SteadyNowNs(), summary.top_screen, jvm_->IsCocosIngameOverlayActive());
         if (graphics_) {
@@ -233,6 +247,7 @@ int RuntimeEngine::RunMcdevServe(const McdevServeOptions& serve_opts) {
             if (close_requested) break;
             detail::SyncBridgeInputModes(inp);
             server.SetTextInputActive(jvm_->IsTextEditingActive());
+            server.SetInputModeStatus(input_ctx.alt_simulate_touch_active(), input_ctx.ShouldCapturePointer());
         }
         detail::DrainPendingCocosMainThreadCallbacks(*jvm_, *cpu_, stack_top, tls);
         ++summary.frames_pumped;
@@ -254,6 +269,12 @@ int RuntimeEngine::RunMcdevServe(const McdevServeOptions& serve_opts) {
         }
 
         if (summary.engine_ready) {
+            if (thunks_ && (summary.frames_pumped % 15ULL) == 0ULL) {
+                const auto astats = thunk::GetAudioStats(*thunks_);
+                server.UpdateAudioTelemetry(astats.streams_started, astats.callbacks_invoked,
+                                            astats.non_zero_callbacks, astats.frames_rendered,
+                                            astats.wasapi_streams_started, astats.peak_amplitude);
+            }
             if (const std::string cur_scr = jvm_->LastTopScreen(); !cur_scr.empty()) summary.top_screen = cur_scr;
             if (plan.native_is_in_game != 0 && (summary.frames_pumped % 20ULL) == 0ULL) {
                 if (auto r = cpu_->CallGuestFunction(plan.native_is_in_game, stack_top, tls, env, session.activity_obj); r) {
@@ -285,20 +306,35 @@ int RuntimeEngine::RunMcdevServe(const McdevServeOptions& serve_opts) {
                         const auto outer = Json::parse(cb.payload, nullptr, false);
                         const Json ret = (outer.is_object() && outer.contains("ret")) ? outer["ret"] : Json();
                         if (boot_stage == ServeBootStage::QuitWorld) {
-                            boot_stage = ServeBootStage::WaitLeftWorld; next_boot_tp = now + std::chrono::milliseconds(400);
+                            left_world_polls = 0;
+                            boot_stage = ServeBootStage::WaitLeftWorld; next_boot_tp = now + std::chrono::milliseconds(1500);
                         } else if (boot_stage == ServeBootStage::WaitLeftWorld) {
-                            if (ret.is_boolean() && ret.get<bool>()) {
+                            const bool lvl_clr = ret.is_array() && !ret.empty() && ret[0].is_boolean() && ret[0].get<bool>();
+                            const bool ui_clr = ret.is_array() && ret.size() >= 2 && ret[1].is_boolean() && ret[1].get<bool>();
+                            if (lvl_clr && (ui_clr || ++left_world_polls >= 8)) {
+                                left_world_polls = 0; play_world_retries = 0;
                                 boot_stage = reload_refresh_addons ? ServeBootStage::RefreshAddons : ServeBootStage::PlainPyHook;
                                 next_boot_tp = now + std::chrono::milliseconds(600);
-                            } else { next_boot_tp = now + std::chrono::milliseconds(400); }
+                            } else { next_boot_tp = now + std::chrono::milliseconds(300); }
                         } else if (boot_stage == ServeBootStage::RefreshAddons) {
                             reload_refresh_addons = false; boot_stage = ServeBootStage::PlainPyHook;
                         } else if (boot_stage == ServeBootStage::PlainPyHook) {
                             boot_stage = ServeBootStage::BootstrapBridge;
                         } else if (boot_stage == ServeBootStage::BootstrapBridge) {
-                            boot_stage = ServeBootStage::StartWorld;
+                            play_world_retries = 0; boot_stage = ServeBootStage::StartWorld;
                         } else if (boot_stage == ServeBootStage::StartWorld) {
-                            boot_stage = ServeBootStage::WaitLevel;
+                            boot_stage = ServeBootStage::CheckPlayWorld;
+                        } else if (boot_stage == ServeBootStage::CheckPlayWorld) {
+                            if (ret.is_boolean() && ret.get<bool>()) {
+                                play_world_retries = 0; boot_stage = ServeBootStage::WaitLevel;
+                            } else {
+                                if (++play_world_retries > 40) {
+                                    server.PushLog("E", "[NEMC-Dev-Runner] world.play_world returned False after 40 retries");
+                                    play_world_retries = 0;
+                                }
+                                boot_stage = ServeBootStage::StartWorld;
+                                next_boot_tp = now + std::chrono::milliseconds(600);
+                            }
                         } else if (boot_stage == ServeBootStage::WaitLevel) {
                             if (ret.is_boolean() && ret.get<bool>()) boot_stage = ServeBootStage::HideLauncher;
                             else next_boot_tp = now + std::chrono::milliseconds(350);
@@ -306,29 +342,48 @@ int RuntimeEngine::RunMcdevServe(const McdevServeOptions& serve_opts) {
                             boot_stage = ServeBootStage::WaitHud;
                         } else if (boot_stage == ServeBootStage::WaitHud) {
                             std::string leaf;
-                            if (ret.is_array() && ret.size() == 2 && ret[1].is_string()) {
-                                const std::string tui = ret[1].get<std::string>();
-                                const auto dot = tui.rfind('.');
-                                leaf = (dot == std::string::npos) ? tui : tui.substr(dot + 1U);
-                                summary.top_screen = leaf;
+                            bool valid_lvl = false, has_hud = false;
+                            if (ret.is_array() && ret.size() >= 2) {
+                                const auto& lvl = ret[0];
+                                valid_lvl = !lvl.is_null() &&
+                                    !(lvl.is_number_integer() && lvl.get<int64_t>() == -1) &&
+                                    !(lvl.is_string() && (lvl.get<std::string>().empty() || lvl.get<std::string>() == "-1"));
+                                if (ret[1].is_string()) {
+                                    const std::string tui = ret[1].get<std::string>();
+                                    const auto dot = tui.rfind('.');
+                                    leaf = (dot == std::string::npos) ? tui : tui.substr(dot + 1U);
+                                    summary.top_screen = leaf;
+                                }
+                                has_hud = (ret.size() >= 3 && ret[2].is_boolean() && ret[2].get<bool>());
                             }
-                            if (leaf == "hud_screen" || leaf == "in_game_play_screen") {
+                            const bool hud_ready = valid_lvl && (
+                                leaf == "hud_screen" || leaf == "in_game_play_screen" ||
+                                (has_hud && leaf.find("progress_screen") == std::string::npos && leaf.find("saving") == std::string::npos));
+                            if (hud_ready) {
+                                if (leaf != "hud_screen" && leaf != "in_game_play_screen") summary.top_screen = "hud_screen";
                                 boot_stage = ServeBootStage::InWorld;
                                 summary.reached_hud_screen = true;
+                                summary.is_in_game = true;
                                 if (cpu_) cpu_->NotifyHudScreenReached();
-                                if (asset_store_) asset_store_->TrimAfterHud();
-                                thunk::ClearAstcRgbaLruCache();
                                 if (graphics_) {
                                     graphics_->MarkLoadingOverlayInWorld();
                                     graphics_->SetLobbySwapPacing(false, 0);
                                 }
+                                last_prewarm_tp = now;
+                                LaunchCleanupTask(
+                                    std::chrono::milliseconds(0),
+                                    [gfx = graphics_.get(), store = asset_store_.get(), th = thunks_.get()]() noexcept {
+                                        if (gfx) gfx->NotifyHudScreenReached();
+                                        if (store) store->TrimAfterHud();
+                                        if (th) thunk::TrimBionicHeapAfterHud(*th);
+                                    });
                                 if (!StageRuntimeHookScript(runtime_paths_, false).empty()) {
                                     if (thunks_) thunk::ClearBionicEnoentCache(*thunks_);
                                     (void)EnqueueMcdevJsCall(*jvm_, plan.native_js_call, env, session.activity_obj, "__builtin__", "execfile", Json::array({std::string(kGuestHookPy), Json::object()}));
                                 }
                                 server.MarkEnteredWorld();
                                 left_world_polls = 0;
-                                next_idle_world_tp = now + std::chrono::milliseconds(500);
+                                next_idle_world_tp = now + std::chrono::milliseconds(1200);
                                 server.PushLog("I", "[NEMC-Dev-Runner] World ready (" + server.world_id() + ")");
                             } else {
                                 next_boot_tp = now + std::chrono::milliseconds(350);
@@ -341,7 +396,7 @@ int RuntimeEngine::RunMcdevServe(const McdevServeOptions& serve_opts) {
                     set_boot_ui("starting_world", L"\x9636\x6bb5 3/4", L"\x6b63\x5728\x9000\x51fa\x5f53\x524d\x5b58\x6863\x4ee5\x91cd\x65b0\x52a0\x8f7d...", L"\x6b63\x5728\x4fdd\x5b58\x5e76\x91ca\x653e\x5f53\x524c\x4e16\x754c\x4f1a\x8bdd...", 3);
                     boot_cb = EnqueueMcdevJsCall(*jvm_, plan.native_js_call, env, session.activity_obj, "__builtin__", "eval", Json::array({"__import__('clientlevel').quit_local_game()"}));
                 } else if (boot_stage == ServeBootStage::WaitLeftWorld) {
-                    boot_cb = EnqueueMcdevJsCall(*jvm_, plan.native_js_call, env, session.activity_obj, "__builtin__", "eval", Json::array({"__import__('clientlevel').get_level_id() in (None, -1, '-1', '')"}));
+                    boot_cb = EnqueueMcdevJsCall(*jvm_, plan.native_js_call, env, session.activity_obj, "__builtin__", "eval", Json::array({"[__import__('clientlevel').get_level_id() in (None, -1, '-1', ''), not any(('saving' in s or s == 'hud_screen' or s.endswith('.hud_screen') or s == 'in_game_play_screen' or s.endswith('.in_game_play_screen') or 'pause_screen' in s) for s in (__import__('_gui').get_all_screen_fullnames() or []))]"}));
                 } else if (boot_stage == ServeBootStage::RefreshAddons) {
                     if (thunks_) thunk::ClearBionicEnoentCache(*thunks_);
                     boot_cb = EnqueueMcdevJsCall(*jvm_, plan.native_js_call, env, session.activity_obj, "__builtin__", "eval", Json::array({"getattr(__import__('clientlevel'), 'refresh_addons', lambda: None)()"}));
@@ -372,9 +427,13 @@ int RuntimeEngine::RunMcdevServe(const McdevServeOptions& serve_opts) {
                         {"DATA_ROOTS", {runtime_paths_.guest_sharing_dir, std::string(kGuestInternalDir)}},
                         {"SESSION_DIR", std::string(kGuestSessionDir)},
                         {"WORLDS_DIR", std::string(kGuestWorldsDir)},
+                        {"ALLOW_PLAY_RETRY", true},
+                        {"IS_PLAY_RETRY_ATTEMPT", play_world_retries > 0},
                         {"NL_CONFIG", {{"world_id", server.world_id()}, {"world_name", server.world_name()}, {"behavior_packs", Json::array()}, {"resource_packs", Json::array()}}},
                     };
                     boot_cb = EnqueueMcdevJsCall(*jvm_, plan.native_js_call, env, session.activity_obj, "__builtin__", "execfile", Json::array({std::string(kGuestWorldPy), globals_arg}));
+                } else if (boot_stage == ServeBootStage::CheckPlayWorld) {
+                    boot_cb = EnqueueMcdevJsCall(*jvm_, plan.native_js_call, env, session.activity_obj, "__builtin__", "eval", Json::array({"bool(getattr(__import__('sys'), '_nl_last_play_world_ok', False))"}));
                 } else if (boot_stage == ServeBootStage::WaitLevel) {
                     set_boot_ui("loading_world", L"\x9636\x6bb5 3/4", L"\x6b63\x5728\x52a0\x8f7d\x6d4b\x8bd5\x5b58\x6863\x4e0e\x6a21\x7ec4\x811a\x672c...", L"\x6b63\x5728\x52a0\x8f7d\x4e16\x754c\x5730\x5f62\u3001\x884c\x4e3a\x5305\x4e0e\x8d44\x6e90\x5305\uff0c\x8bf7\x7a0d\x5019...", 3);
                     boot_cb = EnqueueMcdevJsCall(*jvm_, plan.native_js_call, env, session.activity_obj, "__builtin__", "eval", Json::array({kLevelQuery}));
@@ -390,6 +449,10 @@ int RuntimeEngine::RunMcdevServe(const McdevServeOptions& serve_opts) {
         }
 
         if (boot_stage == ServeBootStage::InWorld) {
+            if (cpu_ && (now - last_prewarm_tp) >= std::chrono::milliseconds(50)) {
+                cpu_->TickIdlePrewarm(500ULL);
+                last_prewarm_tp = now;
+            }
             server.UpdateTelemetry("in_world", "in_world", summary.frames_pumped, summary.top_screen,
                                    graphics_ ? graphics_->Stats().egl_swap_buffers_calls : 0,
                                    summary.engine_version, summary.game_sem_ver);
@@ -399,14 +462,28 @@ int RuntimeEngine::RunMcdevServe(const McdevServeOptions& serve_opts) {
                 if (idle_world_cb != 0) { jvm_->ReleaseJsCallback(idle_world_cb); idle_world_cb = 0; }
                 left_world_polls = 0;
                 reload_refresh_addons = want_refresh_addons;
+                CancelAndJoinHudCleanupThread();
+                if (cpu_) cpu_->NotifyWorldLoadingStarted();
+                if (thunks_) thunk::RestoreBionicHeapForWorld(*thunks_);
+                if (graphics_) graphics_->SetLobbySwapPacing(true, 240);
                 boot_stage = ServeBootStage::QuitWorld;
             } else if (!active_cmd && plan.native_js_call != 0) {
-                if (idle_world_cb != 0) {
+                const bool native_still_in_game = (plan.native_is_in_game != 0 && summary.is_in_game);
+                if (native_still_in_game) {
+                    left_world_polls = 0;
+                    if (idle_world_cb != 0) {
+                        const auto icb = jvm_->ReadJsCallbackResult(idle_world_cb);
+                        if (icb.invoked) {
+                            jvm_->ReleaseJsCallback(idle_world_cb);
+                            idle_world_cb = 0;
+                        }
+                    }
+                } else if (idle_world_cb != 0) {
                     const auto icb = jvm_->ReadJsCallbackResult(idle_world_cb);
                     if (icb.invoked) {
                         jvm_->ReleaseJsCallback(idle_world_cb);
                         idle_world_cb = 0;
-                        next_idle_world_tp = now + std::chrono::milliseconds(400);
+                        next_idle_world_tp = now + std::chrono::milliseconds(plan.native_is_in_game != 0 ? 350 : 1200);
                         if (!icb.rejected && icb.code == 0) {
                             const auto iouter = Json::parse(icb.payload, nullptr, false);
                             const Json iret = (iouter.is_object() && iouter.contains("ret")) ? iouter["ret"] : Json();
@@ -434,9 +511,14 @@ int RuntimeEngine::RunMcdevServe(const McdevServeOptions& serve_opts) {
         }
 
         if (graphics_ && !graphics_->IsWindowParked() && boot_stage == ServeBootStage::InWorld) {
-            detail::MaybeUpdateLiveWindowTitle(*graphics_, summary.engine_ready, last_title_tp, last_title_swaps);
+            const std::string_view badge = input_ctx.TitleModeBadge();
+            const bool badge_changed = (badge != last_title_badge);
+            detail::MaybeUpdateLiveWindowTitle(
+                *graphics_, summary.engine_ready, last_title_tp, last_title_swaps, badge, badge_changed);
+            if (badge_changed) last_title_badge = badge;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        const int sleep_ms = (summary.input_events_dispatched > prev_dispatched) ? 1 : 2;
+        std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
     }
 
     if (active_cmd) {
@@ -454,11 +536,39 @@ int RuntimeEngine::RunMcdevServe(const McdevServeOptions& serve_opts) {
         }
     }
     if (ok && !cpu_->IsStopRequested()) {
+        std::mutex td_mu;
+        std::condition_variable td_cv;
+        bool td_done = false;
+        struct TeardownGuardScope {
+            std::mutex& mu;
+            std::condition_variable& cv;
+            bool& done;
+            std::thread worker;
+            ~TeardownGuardScope() {
+                {
+                    std::lock_guard lk(mu);
+                    done = true;
+                }
+                cv.notify_all();
+                if (worker.joinable()) worker.join();
+            }
+        } td_scope{td_mu, td_cv, td_done, std::thread([&]() {
+            try {
+                std::unique_lock lk(td_mu);
+                if (!td_cv.wait_for(lk, std::chrono::milliseconds(2000), [&]() { return td_done; })) {
+                    if (lobby_bridge_) lobby_bridge_->RequestShutdown();
+                    if (cpu_) cpu_->RequestStopAllThreads();
+                    if (thunks_) {
+                        thunk::StopAllAndroidAudio(*thunks_);
+                        thunk::WakeAllAndroidLoopers(*thunks_);
+                        thunk::WakeAllBionicSync(*thunks_);
+                    }
+                }
+            } catch (...) {}
+        })};
         detail::TeardownGameActivityLifecycle(plan, session, *cpu_, stack_top, tls, env, cocos_state);
     }
-    detail::FinalizeRunTelemetry(summary, graphics_.get(), cpu_.get(), thunks_.get(),
-                                 asset_store_.get(), jvm_.get(), 0, boot_ticks_before,
-                                 boot_thunks_before, run_wall_start);
+    finalize_serve_telemetry();
     server.Shutdown();
     return 0;
 }

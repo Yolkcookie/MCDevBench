@@ -106,6 +106,7 @@ const InlineLogPanelComponent: React.FC<Props> = ({
 
   const boxRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
+  const tabsRef = useRef<HTMLDivElement>(null);
   const lastSignalRef = useRef(0);
   const resizeCleanupRef = useRef<(() => void) | null>(null);
 
@@ -248,7 +249,15 @@ const InlineLogPanelComponent: React.FC<Props> = ({
     recomputeAutoFillHeight();
     const rafId = window.requestAnimationFrame(recomputeAutoFillHeight);
     window.addEventListener('resize', recomputeAutoFillHeight);
+    let ro: ResizeObserver | undefined;
+    if (typeof ResizeObserver === 'function' && tabsRef.current) {
+      ro = new ResizeObserver(() => {
+        recomputeAutoFillHeight();
+      });
+      ro.observe(tabsRef.current);
+    }
     return () => {
+      ro?.disconnect();
       window.cancelAnimationFrame(rafId);
       window.removeEventListener('resize', recomputeAutoFillHeight);
     };
@@ -424,7 +433,7 @@ const InlineLogPanelComponent: React.FC<Props> = ({
 
       <div className="collapsible-content">
         {sessions.length > 0 && (
-          <div className="inline-log-session-tabs" role="tablist">
+          <div ref={tabsRef} className="inline-log-session-tabs" role="tablist">
             {sessions.map((s) => {
               const sPlatform = resolveSessionPlatform(s);
               return (

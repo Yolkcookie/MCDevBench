@@ -4,10 +4,13 @@
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <commctrl.h>
 #include <dwmapi.h>
 #include <objidl.h>
 #include <shobjidl.h>
 #include <tlhelp32.h>
+
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -16,6 +19,8 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -74,6 +79,982 @@ namespace {
         RECT       originalRect{0, 0, 0, 0};
         RECT       lastAppliedTarget{0, 0, 0, 0};
     };
+
+    bool isWindowParkedOffscreen(HWND hwnd);
+
+    namespace caption_overlay {
+
+        constexpr UINT     WM_CAPTION_OV_SYNC     = WM_APP + 21;
+        constexpr UINT     WM_CAPTION_OV_SHUTDOWN = WM_APP + 22;
+        constexpr UINT_PTR CAPTION_OV_TIMER_ID    = 1;
+        constexpr wchar_t  CAPTION_OV_CTRL_CLASS[]= L"McdkStandaloneCapCtrlWnd";
+        constexpr wchar_t  CAPTION_OV_SLOT_CLASS[]= L"McdkStandaloneCapSlotWnd";
+
+        struct StandaloneTargetSpec {
+            DWORD      inputPid = 0;
+            TargetKind kind     = TargetKind::LocalPc;
+            HWND       gameHwnd = nullptr;
+        };
+
+        bool isChineseUiLocale() {
+            return PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_CHINESE;
+        }
+
+        double queryHwndDpiScale(HWND hwnd) {
+            UINT dpi = 96;
+            if (hwnd != nullptr && IsWindow(hwnd)) {
+                const UINT d = GetDpiForWindow(hwnd);
+                if (d >= 72) {
+                    dpi = d;
+                }
+            }
+            return static_cast<double>(dpi) / 96.0;
+        }
+
+        bool queryVisibleWindowFrame(HWND hwnd, RECT& outRect) {
+            if (hwnd == nullptr || !IsWindow(hwnd)) {
+                return false;
+            }
+            RECT ext{};
+            if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &ext, sizeof(ext)))
+                && ext.right > ext.left && ext.bottom > ext.top) {
+                outRect = ext;
+                return true;
+            }
+            return GetWindowRect(hwnd, &outRect) != FALSE;
+        }
+
+        float sdfRoundedBox(float px, float py, float x0, float y0, float x1, float y1, float r) {
+            const float cx      = (x0 + x1) * 0.5f;
+            const float cy      = (y0 + y1) * 0.5f;
+            const float hx      = std::max(0.0f, (x1 - x0) * 0.5f - r);
+            const float hy      = std::max(0.0f, (y1 - y0) * 0.5f - r);
+            const float dx      = std::fabs(px - cx) - hx;
+            const float dy      = std::fabs(py - cy) - hy;
+            const float ox      = std::max(dx, 0.0f);
+            const float oy      = std::max(dy, 0.0f);
+            const float outside = std::sqrt(ox * ox + oy * oy);
+            const float inside  = std::min(std::max(dx, dy), 0.0f);
+            return outside + inside - r;
+        }
+
+        float sdfSegment(float px, float py, float ax, float ay, float bx, float by) {
+            const float vx    = bx - ax;
+            const float vy    = by - ay;
+            const float wx    = px - ax;
+            const float wy    = py - ay;
+            const float lenSq = vx * vx + vy * vy;
+            const float t     = lenSq > 1e-6f ? std::clamp((wx * vx + wy * vy) / lenSq, 0.0f, 1.0f) : 0.0f;
+            return std::hypot(px - (ax + t * vx), py - (ay + t * vy));
+        }
+
+        /**
+         * 内嵌回标签页 SDF 图标：圆角窗口外框 + 右侧标签面板竖栏 + 向右推入箭头。
+         */
+        float sdfDockToTabIcon(float px, float py, float cx, float cy, float halfStroke, float scale) {
+            const float hw      = 6.1f * scale;
+            const float hh      = 4.65f * scale;
+            const float r       = 1.45f * scale;
+            const float boxSdf  = std::fabs(sdfRoundedBox(px, py, cx - hw, cy - hh, cx + hw, cy + hh, r)) - halfStroke * 0.92f;
+            const float splitX  = cx + 1.9f * scale;
+            const float splitSdf= sdfSegment(px, py, splitX, cy - hh + 0.6f * scale, splitX, cy + hh - 0.6f * scale) - halfStroke * 0.85f;
+
+            const float arrL    = cx - 3.6f * scale;
+            const float arrR    = cx + 0.35f * scale;
+            const float wing    = 1.85f * scale;
+            const float stemSdf = sdfSegment(px, py, arrL, cy, arrR, cy) - halfStroke * 0.92f;
+            const float w1Sdf   = sdfSegment(px, py, arrR - wing, cy - wing, arrR, cy) - halfStroke * 0.92f;
+            const float w2Sdf   = sdfSegment(px, py, arrR - wing, cy + wing, arrR, cy) - halfStroke * 0.92f;
+            return std::min({boxSdf, splitSdf, stemSdf, w1Sdf, w2Sdf});
+        }
+
+        /**
+         * 重进存档 SDF 图标：顺时针圆弧 + 右上角双翼刷新箭头。
+         */
+        float sdfReloadWorldIcon(float px, float py, float cx, float cy, float radius, float halfStroke, float scale) {
+            const float dx = px - cx;
+            const float dy = py - cy;
+
+            constexpr float kGapCenter = 0.73f;
+            constexpr float kGapHalf   = 0.66f;
+            const float ang            = std::atan2(dx, -dy);
+            float diff                 = ang - kGapCenter;
+            while (diff > 3.14159265f) diff -= 6.2831853f;
+            while (diff < -3.14159265f) diff += 6.2831853f;
+
+            float distArcCenter = 0.0f;
+            if (std::fabs(diff) >= kGapHalf) {
+                distArcCenter = std::fabs(std::hypot(dx, dy) - radius);
+            } else {
+                const float a1 = kGapCenter - kGapHalf;
+                const float a2 = kGapCenter + kGapHalf;
+                const float d1 = std::hypot(dx - radius * std::sin(a1), dy + radius * std::cos(a1));
+                const float d2 = std::hypot(dx - radius * std::sin(a2), dy + radius * std::cos(a2));
+                distArcCenter  = std::min(d1, d2);
+            }
+            const float distArc = distArcCenter - halfStroke;
+
+            const float tipAng = kGapCenter - kGapHalf + 0.12f;
+            const float tipX   = radius * std::sin(tipAng);
+            const float tipY   = -radius * std::cos(tipAng);
+            const float tanX   = std::cos(tipAng);
+            const float tanY   = std::sin(tipAng);
+            const float nrmX   = -tanY;
+            const float nrmY   = tanX;
+            const float wingL  = 3.05f * scale;
+            const float wingW  = 2.25f * scale;
+
+            const float w1x = tipX - tanX * wingL + nrmX * wingW;
+            const float w1y = tipY - tanY * wingL + nrmY * wingW;
+            const float w2x = tipX - tanX * wingL - nrmX * wingW;
+            const float w2y = tipY - tanY * wingL - nrmY * wingW;
+
+            const float distW1 = sdfSegment(dx, dy, tipX, tipY, w1x, w1y) - halfStroke;
+            const float distW2 = sdfSegment(dx, dy, tipX, tipY, w2x, w2y) - halfStroke;
+            return std::min({distArc, distW1, distW2});
+        }
+
+        void blendPremulArgb(uint32_t& dst, uint8_t sr, uint8_t sg, uint8_t sb, float alpha01) {
+            const float a = std::clamp(alpha01, 0.0f, 1.0f);
+            if (a <= 0.001f) {
+                return;
+            }
+            const float inv  = 1.0f - a;
+            const float da   = static_cast<float>((dst >> 24) & 0xFFu) / 255.0f;
+            const float dr   = static_cast<float>((dst >> 16) & 0xFFu);
+            const float dg   = static_cast<float>((dst >> 8) & 0xFFu);
+            const float db   = static_cast<float>(dst & 0xFFu);
+            const float outA = a + da * inv;
+            const float outR = static_cast<float>(sr) * a + dr * inv;
+            const float outG = static_cast<float>(sg) * a + dg * inv;
+            const float outB = static_cast<float>(sb) * a + db * inv;
+
+            const auto bA = static_cast<uint8_t>(std::clamp(std::lround(outA * 255.0f), 0L, 255L));
+            const auto bR = static_cast<uint8_t>(std::clamp(std::lround(outR), 0L, 255L));
+            const auto bG = static_cast<uint8_t>(std::clamp(std::lround(outG), 0L, 255L));
+            const auto bB = static_cast<uint8_t>(std::clamp(std::lround(outB), 0L, 255L));
+            dst = (static_cast<uint32_t>(bA) << 24)
+                | (static_cast<uint32_t>(bR) << 16)
+                | (static_cast<uint32_t>(bG) << 8)
+                | static_cast<uint32_t>(bB);
+        }
+
+        class StandaloneCaptionOverlayManager {
+        public:
+            static StandaloneCaptionOverlayManager& instance() {
+                static StandaloneCaptionOverlayManager inst;
+                return inst;
+            }
+
+            void syncTargets(std::vector<StandaloneTargetSpec> targets) {
+                bool needStartThread = false;
+                HWND ctrlHwnd        = nullptr;
+                {
+                    std::lock_guard lock(stateMutex_);
+                    if (shuttingDown_) {
+                        return;
+                    }
+                    bool same = (targets.size() == desiredTargets_.size());
+                    if (same) {
+                        for (std::size_t i = 0; i < targets.size(); ++i) {
+                            if (targets[i].inputPid != desiredTargets_[i].inputPid
+                                || targets[i].kind != desiredTargets_[i].kind
+                                || targets[i].gameHwnd != desiredTargets_[i].gameHwnd) {
+                                same = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (same) {
+                        return;
+                    }
+                    desiredTargets_ = std::move(targets);
+                    if (!desiredTargets_.empty() && !threadRunning_) {
+                        threadRunning_  = true;
+                        needStartThread = true;
+                    } else {
+                        ctrlHwnd = ctrlHwnd_;
+                    }
+                }
+
+                if (needStartThread) {
+                    std::unique_lock tLock(threadMutex_);
+                    if (worker_.joinable()) {
+                        worker_.join();
+                    }
+                    worker_ = std::thread(&StandaloneCaptionOverlayManager::uiThreadMain, this);
+                    readyCv_.wait_for(tLock, std::chrono::milliseconds(1500), [this]() {
+                        std::lock_guard sLock(stateMutex_);
+                        return ctrlHwnd_ != nullptr || !threadRunning_;
+                    });
+                    std::lock_guard sLock(stateMutex_);
+                    ctrlHwnd = ctrlHwnd_;
+                }
+
+                if (ctrlHwnd != nullptr && IsWindow(ctrlHwnd)) {
+                    PostMessageW(ctrlHwnd, WM_CAPTION_OV_SYNC, 0, 0);
+                }
+            }
+
+            std::string pollActionsJson() {
+                std::deque<nlohmann::json> drained;
+                {
+                    std::lock_guard lock(actionMutex_);
+                    if (actions_.empty()) {
+                        return "[]";
+                    }
+                    drained.swap(actions_);
+                }
+                nlohmann::json arr = nlohmann::json::array();
+                for (auto& item : drained) {
+                    arr.push_back(std::move(item));
+                }
+                return arr.dump();
+            }
+
+            void shutdown() {
+                HWND ctrlToClose = nullptr;
+                {
+                    std::lock_guard lock(stateMutex_);
+                    shuttingDown_ = true;
+                    desiredTargets_.clear();
+                    ctrlToClose = ctrlHwnd_;
+                }
+                if (ctrlToClose != nullptr && IsWindow(ctrlToClose)) {
+                    PostMessageW(ctrlToClose, WM_CAPTION_OV_SHUTDOWN, 0, 0);
+                }
+                std::lock_guard tLock(threadMutex_);
+                if (worker_.joinable()) {
+                    worker_.join();
+                }
+                {
+                    std::lock_guard lock(stateMutex_);
+                    shuttingDown_ = false;
+                }
+                {
+                    std::lock_guard aLock(actionMutex_);
+                    actions_.clear();
+                }
+            }
+
+        private:
+            enum class CapButton : int {
+                None        = 0,
+                DockToTab   = 1,
+                ReloadWorld = 2,
+            };
+
+            struct OverlaySlot {
+                DWORD      inputPid      = 0;
+                TargetKind kind          = TargetKind::LocalPc;
+                HWND       gameHwnd      = nullptr;
+                HWND       ovHwnd        = nullptr;
+                HWND       tooltipHwnd   = nullptr;
+                HWND       currentOwner  = nullptr;
+                int        curW          = 0;
+                int        curH          = 0;
+                int        singleBtnW    = 0;
+                int        btnGap        = 0;
+                double     curScale      = 1.0;
+                bool       hasDrawnOnce  = false;
+                bool       dockClicked   = false;
+                bool       trackingLeave = false;
+                CapButton  hoveredBtn    = CapButton::None;
+                CapButton  pressedBtn    = CapButton::None;
+            };
+
+            StandaloneCaptionOverlayManager() = default;
+
+            void pushAction(DWORD inputPid, TargetKind kind, const char* action) {
+                std::lock_guard lock(actionMutex_);
+                if (actions_.size() >= 64) {
+                    actions_.pop_front();
+                }
+                actions_.push_back({
+                    {"pid", static_cast<unsigned int>(inputPid)},
+                    {"kind", static_cast<int>(kind)},
+                    {"action", action},
+                });
+            }
+
+            static CapButton hitTestSlot(const OverlaySlot& slot, int x, int y) {
+                if (x < 0 || y < 0 || x >= slot.curW || y >= slot.curH || slot.singleBtnW <= 0) {
+                    return CapButton::None;
+                }
+                if (x < slot.singleBtnW) {
+                    return CapButton::DockToTab;
+                }
+                const int reloadLeft = slot.singleBtnW + slot.btnGap;
+                if (x >= reloadLeft && x < slot.curW) {
+                    return CapButton::ReloadWorld;
+                }
+                return CapButton::None;
+            }
+
+            static void initSlotTooltip(OverlaySlot& slot, HINSTANCE hInst) {
+                INITCOMMONCONTROLSEX icc{};
+                icc.dwSize = sizeof(icc);
+                icc.dwICC  = ICC_WIN95_CLASSES;
+                InitCommonControlsEx(&icc);
+
+                HWND tt = CreateWindowExW(
+                    WS_EX_TOPMOST,
+                    TOOLTIPS_CLASSW,
+                    nullptr,
+                    WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
+                    CW_USEDEFAULT,
+                    CW_USEDEFAULT,
+                    CW_USEDEFAULT,
+                    CW_USEDEFAULT,
+                    slot.ovHwnd,
+                    nullptr,
+                    hInst,
+                    nullptr
+                );
+                if (tt == nullptr) {
+                    return;
+                }
+                SetWindowPos(tt, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+
+                const bool     isZh       = isChineseUiLocale();
+                const wchar_t* dockText   = isZh ? L"内嵌回标签页" : L"Dock to Tab";
+                const wchar_t* reloadText = isZh ? L"重进存档" : L"Reload World";
+
+                TTTOOLINFOW tiDock{};
+                tiDock.cbSize   = sizeof(tiDock);
+                tiDock.uFlags   = TTF_SUBCLASS;
+                tiDock.hwnd     = slot.ovHwnd;
+                tiDock.hinst    = hInst;
+                tiDock.uId      = 1;
+                tiDock.lpszText = const_cast<LPWSTR>(dockText);
+                tiDock.rect     = RECT{0, 0, 34, 24};
+                SendMessageW(tt, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tiDock));
+
+                TTTOOLINFOW tiReload{};
+                tiReload.cbSize   = sizeof(tiReload);
+                tiReload.uFlags   = TTF_SUBCLASS;
+                tiReload.hwnd     = slot.ovHwnd;
+                tiReload.hinst    = hInst;
+                tiReload.uId      = 2;
+                tiReload.lpszText = const_cast<LPWSTR>(reloadText);
+                tiReload.rect     = RECT{38, 0, 72, 24};
+                SendMessageW(tt, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tiReload));
+
+                SendMessageW(tt, TTM_SETDELAYTIME, TTDT_INITIAL, 280);
+                slot.tooltipHwnd = tt;
+            }
+
+            static void updateSlotTooltipRect(const OverlaySlot& slot) {
+                if (slot.tooltipHwnd == nullptr || !IsWindow(slot.tooltipHwnd)) {
+                    return;
+                }
+                TTTOOLINFOW tiDock{};
+                tiDock.cbSize = sizeof(tiDock);
+                tiDock.hwnd   = slot.ovHwnd;
+                tiDock.uId    = 1;
+                tiDock.rect   = RECT{0, 0, slot.singleBtnW, slot.curH};
+                SendMessageW(slot.tooltipHwnd, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&tiDock));
+
+                const int reloadLeft = slot.singleBtnW + slot.btnGap;
+                TTTOOLINFOW tiReload{};
+                tiReload.cbSize = sizeof(tiReload);
+                tiReload.hwnd   = slot.ovHwnd;
+                tiReload.uId    = 2;
+                tiReload.rect   = RECT{reloadLeft, 0, slot.curW, slot.curH};
+                SendMessageW(slot.tooltipHwnd, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&tiReload));
+            }
+
+            static void redrawSlotLayered(OverlaySlot& slot, int explicitX = INT_MIN, int explicitY = INT_MIN) {
+                if (slot.ovHwnd == nullptr || !IsWindow(slot.ovHwnd) || slot.curW <= 4 || slot.curH <= 4) {
+                    return;
+                }
+                const int    w      = slot.curW;
+                const int    h      = slot.curH;
+                const double scale  = slot.curScale > 0.25 ? slot.curScale : 1.0;
+                const auto   fScale = static_cast<float>(scale);
+
+                BITMAPINFO bmi{};
+                bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+                bmi.bmiHeader.biWidth       = w;
+                bmi.bmiHeader.biHeight      = -h;
+                bmi.bmiHeader.biPlanes      = 1;
+                bmi.bmiHeader.biBitCount    = 32;
+                bmi.bmiHeader.biCompression = BI_RGB;
+
+                HDC   screenDc     = GetDC(nullptr);
+                HDC   layerDc      = CreateCompatibleDC(screenDc);
+                void* layerBitsRaw = nullptr;
+                HBITMAP layerBmp   = CreateDIBSection(screenDc, &bmi, DIB_RGB_COLORS, &layerBitsRaw, nullptr, 0);
+                if (layerBmp == nullptr || layerBitsRaw == nullptr) {
+                    if (layerBmp) DeleteObject(layerBmp);
+                    if (layerDc) DeleteDC(layerDc);
+                    if (screenDc) ReleaseDC(nullptr, screenDc);
+                    return;
+                }
+                HGDIOBJ oldBmp  = SelectObject(layerDc, layerBmp);
+                auto* dstPixels = static_cast<uint32_t*>(layerBitsRaw);
+
+                const bool dockDown  = (slot.pressedBtn == CapButton::DockToTab && slot.hoveredBtn == CapButton::DockToTab);
+                const bool dockHover = (!dockDown && slot.pressedBtn == CapButton::None && slot.hoveredBtn == CapButton::DockToTab);
+                uint8_t dockBgR = 66, dockBgG = 72, dockBgB = 84;
+                float   dockBgA = 0.92f;
+                if (dockDown) {
+                    dockBgR = 50; dockBgG = 55; dockBgB = 65; dockBgA = 0.98f;
+                } else if (dockHover) {
+                    dockBgR = 86; dockBgG = 94; dockBgB = 110; dockBgA = 0.97f;
+                }
+
+                const bool relDown  = (slot.pressedBtn == CapButton::ReloadWorld && slot.hoveredBtn == CapButton::ReloadWorld);
+                const bool relHover = (!relDown && slot.pressedBtn == CapButton::None && slot.hoveredBtn == CapButton::ReloadWorld);
+                uint8_t relBgR = 31, relBgG = 111, relBgB = 235;
+                float   relBgA = 0.94f;
+                if (relDown) {
+                    relBgR = 25; relBgG = 88; relBgB = 183; relBgA = 1.0f;
+                } else if (relHover) {
+                    relBgR = 56; relBgG = 139; relBgB = 253; relBgA = 0.99f;
+                }
+
+                const float cornerR     = static_cast<float>(4.5 * scale);
+                const float singleW     = static_cast<float>(slot.singleBtnW);
+                const float reloadLeftF = singleW + static_cast<float>(slot.btnGap);
+                const float dockCx      = singleW * 0.5f;
+                const float dockCy      = static_cast<float>(h) * 0.5f;
+                const float relCx       = (reloadLeftF + static_cast<float>(w)) * 0.5f;
+                const float relCy       = static_cast<float>(h) * 0.5f;
+                const float iconRadius  = std::min(static_cast<float>(h) * 0.26f, 5.8f * fScale);
+                const float halfStroke  = std::max(0.72f, 0.82f * fScale);
+
+                for (int y = 0; y < h; ++y) {
+                    for (int x = 0; x < w; ++x) {
+                        const float px  = static_cast<float>(x) + 0.5f;
+                        const float py  = static_cast<float>(y) + 0.5f;
+                        uint32_t    out = 0;
+
+                        const float dockBox = sdfRoundedBox(px, py, 0.5f, 0.5f, singleW - 0.5f, static_cast<float>(h) - 0.5f, cornerR);
+                        const float dockCov = std::clamp(0.5f - dockBox, 0.0f, 1.0f);
+                        if (dockCov > 0.001f) {
+                            blendPremulArgb(out, dockBgR, dockBgG, dockBgB, dockCov * dockBgA);
+                            const float icDist = sdfDockToTabIcon(px, py, dockCx, dockCy, halfStroke, fScale);
+                            const float icCov  = std::clamp(0.5f - icDist, 0.0f, 1.0f);
+                            if (icCov > 0.001f) {
+                                blendPremulArgb(out, 255, 255, 255, icCov);
+                            }
+                        }
+
+                        const float relBox = sdfRoundedBox(
+                            px, py, reloadLeftF + 0.5f, 0.5f, static_cast<float>(w) - 0.5f, static_cast<float>(h) - 0.5f, cornerR
+                        );
+                        const float relCov = std::clamp(0.5f - relBox, 0.0f, 1.0f);
+                        if (relCov > 0.001f) {
+                            blendPremulArgb(out, relBgR, relBgG, relBgB, relCov * relBgA);
+                            const float rDist = sdfReloadWorldIcon(px, py, relCx, relCy, iconRadius, halfStroke, fScale);
+                            const float rCov  = std::clamp(0.5f - rDist, 0.0f, 1.0f);
+                            if (rCov > 0.001f) {
+                                blendPremulArgb(out, 255, 255, 255, rCov);
+                            }
+                        }
+
+                        dstPixels[y * w + x] = out;
+                    }
+                }
+
+                RECT curRc{};
+                GetWindowRect(slot.ovHwnd, &curRc);
+                POINT dstPt{
+                    explicitX != INT_MIN ? explicitX : curRc.left,
+                    explicitY != INT_MIN ? explicitY : curRc.top,
+                };
+                SIZE  wndSize{w, h};
+                POINT srcPt{0, 0};
+                BLENDFUNCTION bf{};
+                bf.BlendOp             = AC_SRC_OVER;
+                bf.BlendFlags          = 0;
+                bf.SourceConstantAlpha = 255;
+                bf.AlphaFormat         = AC_SRC_ALPHA;
+
+                UpdateLayeredWindow(slot.ovHwnd, screenDc, &dstPt, &wndSize, layerDc, &srcPt, 0, &bf, ULW_ALPHA);
+                slot.hasDrawnOnce = true;
+
+                SelectObject(layerDc, oldBmp);
+                DeleteObject(layerBmp);
+                DeleteDC(layerDc);
+                ReleaseDC(nullptr, screenDc);
+            }
+
+            static LRESULT CALLBACK slotWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+                if (msg == WM_NCCREATE) {
+                    const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+                }
+                auto* slot = reinterpret_cast<OverlaySlot*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+                if (slot == nullptr) {
+                    return DefWindowProcW(hwnd, msg, wParam, lParam);
+                }
+
+                switch (msg) {
+                    case WM_MOUSEACTIVATE:
+                        return MA_NOACTIVATE;
+                    case WM_SETCURSOR: {
+                        const bool hand = (slot->hoveredBtn != CapButton::None || slot->pressedBtn != CapButton::None);
+                        SetCursor(LoadCursorA(nullptr, hand ? IDC_HAND : IDC_ARROW));
+                        return TRUE;
+                    }
+                    case WM_MOUSEMOVE: {
+                        if (!slot->trackingLeave) {
+                            TRACKMOUSEEVENT tme{};
+                            tme.cbSize    = sizeof(tme);
+                            tme.dwFlags   = TME_LEAVE;
+                            tme.hwndTrack = hwnd;
+                            if (TrackMouseEvent(&tme)) {
+                                slot->trackingLeave = true;
+                            }
+                        }
+                        const int mx = static_cast<short>(LOWORD(lParam));
+                        const int my = static_cast<short>(HIWORD(lParam));
+                        const CapButton next = hitTestSlot(*slot, mx, my);
+                        if (next != slot->hoveredBtn) {
+                            slot->hoveredBtn = next;
+                            redrawSlotLayered(*slot);
+                        }
+                        return 0;
+                    }
+                    case WM_MOUSELEAVE: {
+                        slot->trackingLeave = false;
+                        if (slot->hoveredBtn != CapButton::None || slot->pressedBtn != CapButton::None) {
+                            slot->hoveredBtn = CapButton::None;
+                            slot->pressedBtn = CapButton::None;
+                            redrawSlotLayered(*slot);
+                        }
+                        return 0;
+                    }
+                    case WM_LBUTTONDOWN: {
+                        const int mx = static_cast<short>(LOWORD(lParam));
+                        const int my = static_cast<short>(HIWORD(lParam));
+                        const CapButton hit = hitTestSlot(*slot, mx, my);
+                        if (hit != CapButton::None) {
+                            slot->hoveredBtn = hit;
+                            slot->pressedBtn = hit;
+                            SetCapture(hwnd);
+                            redrawSlotLayered(*slot);
+                        }
+                        return 0;
+                    }
+                    case WM_LBUTTONUP: {
+                        const CapButton wasPressed = slot->pressedBtn;
+                        slot->pressedBtn           = CapButton::None;
+                        if (GetCapture() == hwnd) {
+                            ReleaseCapture();
+                        }
+                        const int mx            = static_cast<short>(LOWORD(lParam));
+                        const int my            = static_cast<short>(HIWORD(lParam));
+                        const CapButton relHit  = hitTestSlot(*slot, mx, my);
+                        slot->hoveredBtn        = relHit;
+                        if (wasPressed != CapButton::None && relHit == wasPressed) {
+                            auto& mgr = instance();
+                            if (wasPressed == CapButton::DockToTab) {
+                                slot->dockClicked = true;
+                                slot->hoveredBtn  = CapButton::None;
+                                if (IsWindowVisible(hwnd)) {
+                                    ShowWindow(hwnd, SW_HIDE);
+                                }
+                                mgr.pushAction(slot->inputPid, slot->kind, "dock");
+                                return 0;
+                            }
+                            if (wasPressed == CapButton::ReloadWorld) {
+                                mgr.pushAction(slot->inputPid, slot->kind, "reload_world");
+                                redrawSlotLayered(*slot);
+                                return 0;
+                            }
+                        }
+                        redrawSlotLayered(*slot);
+                        return 0;
+                    }
+                    default:
+                        return DefWindowProcW(hwnd, msg, wParam, lParam);
+                }
+            }
+
+            static void CALLBACK winEventProc(
+                HWINEVENTHOOK /*hook*/,
+                DWORD event,
+                HWND  hwnd,
+                LONG  idObject,
+                LONG  idChild,
+                DWORD /*idEventThread*/,
+                DWORD /*dwmsEventTime*/
+            ) {
+                if (idObject != OBJID_WINDOW || idChild != CHILDID_SELF || hwnd == nullptr) {
+                    return;
+                }
+                auto& self = instance();
+                if (event == EVENT_OBJECT_LOCATIONCHANGE
+                    || event == EVENT_OBJECT_HIDE
+                    || event == EVENT_OBJECT_SHOW
+                    || event == EVENT_OBJECT_DESTROY
+                    || event == EVENT_SYSTEM_MINIMIZESTART
+                    || event == EVENT_SYSTEM_MINIMIZEEND
+                    || event == EVENT_SYSTEM_MOVESIZEEND) {
+                    for (const auto& [_, slotPtr] : self.slots_) {
+                        if (slotPtr && slotPtr->gameHwnd == hwnd) {
+                            self.syncSingleSlotGeometry(*slotPtr);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            static LRESULT CALLBACK ctrlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+                auto& self = instance();
+                switch (msg) {
+                    case WM_CAPTION_OV_SYNC:
+                        self.syncAllSlotsOnUiThread();
+                        return 0;
+                    case WM_TIMER:
+                        if (wParam == CAPTION_OV_TIMER_ID) {
+                            self.syncAllSlotsOnUiThread();
+                        }
+                        return 0;
+                    case WM_CAPTION_OV_SHUTDOWN:
+                        DestroyWindow(hwnd);
+                        return 0;
+                    case WM_DESTROY:
+                        KillTimer(hwnd, CAPTION_OV_TIMER_ID);
+                        self.destroyAllSlotsOnUiThread();
+                        self.unhookEventsOnUiThread();
+                        PostQuitMessage(0);
+                        return 0;
+                    default:
+                        return DefWindowProcW(hwnd, msg, wParam, lParam);
+                }
+            }
+
+            void ensureHooksOnUiThread(bool active) {
+                if (!active) {
+                    unhookEventsOnUiThread();
+                    return;
+                }
+                if (locHook_ == nullptr) {
+                    locHook_ = SetWinEventHook(
+                        EVENT_OBJECT_DESTROY,
+                        EVENT_OBJECT_LOCATIONCHANGE,
+                        nullptr,
+                        &StandaloneCaptionOverlayManager::winEventProc,
+                        0,
+                        0,
+                        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+                    );
+                }
+                if (sysHook_ == nullptr) {
+                    sysHook_ = SetWinEventHook(
+                        EVENT_SYSTEM_MOVESIZESTART,
+                        EVENT_SYSTEM_MINIMIZEEND,
+                        nullptr,
+                        &StandaloneCaptionOverlayManager::winEventProc,
+                        0,
+                        0,
+                        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+                    );
+                }
+            }
+
+            void unhookEventsOnUiThread() {
+                if (locHook_ != nullptr) {
+                    UnhookWinEvent(locHook_);
+                    locHook_ = nullptr;
+                }
+                if (sysHook_ != nullptr) {
+                    UnhookWinEvent(sysHook_);
+                    sysHook_ = nullptr;
+                }
+            }
+
+            void destroySlotOnUiThread(OverlaySlot& slot) {
+                if (slot.tooltipHwnd != nullptr && IsWindow(slot.tooltipHwnd)) {
+                    DestroyWindow(slot.tooltipHwnd);
+                }
+                slot.tooltipHwnd = nullptr;
+                if (slot.ovHwnd != nullptr && IsWindow(slot.ovHwnd)) {
+                    SetWindowLongPtrW(slot.ovHwnd, GWLP_USERDATA, 0);
+                    DestroyWindow(slot.ovHwnd);
+                }
+                slot.ovHwnd = nullptr;
+            }
+
+            void destroyAllSlotsOnUiThread() {
+                for (auto& [_, ptr] : slots_) {
+                    if (ptr) {
+                        destroySlotOnUiThread(*ptr);
+                    }
+                }
+                slots_.clear();
+            }
+
+            void hideSlotOverlay(OverlaySlot& slot) {
+                if (slot.ovHwnd != nullptr && IsWindowVisible(slot.ovHwnd)) {
+                    ShowWindow(slot.ovHwnd, SW_HIDE);
+                }
+                slot.currentOwner = nullptr;
+            }
+
+            void syncSingleSlotGeometry(OverlaySlot& slot) {
+                if (slot.ovHwnd == nullptr || !IsWindow(slot.ovHwnd)) {
+                    return;
+                }
+                HWND gameHwnd = slot.gameHwnd;
+                if (slot.dockClicked
+                    || gameHwnd == nullptr
+                    || !IsWindow(gameHwnd)
+                    || !IsWindowVisible(gameHwnd)
+                    || IsIconic(gameHwnd)
+                    || isWindowParkedOffscreen(gameHwnd)) {
+                    hideSlotOverlay(slot);
+                    return;
+                }
+
+                const DWORD style = static_cast<DWORD>(GetWindowLongPtrW(gameHwnd, GWL_STYLE));
+                if ((style & WS_CAPTION) == 0 || (style & WS_POPUP) != 0) {
+                    // 全屏无边框或内嵌过渡态：严禁显示任何覆盖物，确保 0 遮挡游戏画面
+                    hideSlotOverlay(slot);
+                    return;
+                }
+
+                RECT frameRect{};
+                RECT winRect{};
+                POINT clientOrigin{0, 0};
+                if (!queryVisibleWindowFrame(gameHwnd, frameRect)
+                    || !GetWindowRect(gameHwnd, &winRect)
+                    || !ClientToScreen(gameHwnd, &clientOrigin)) {
+                    hideSlotOverlay(slot);
+                    return;
+                }
+
+                const double scale      = queryHwndDpiScale(gameHwnd);
+                const int    rawTitleH  = static_cast<int>(clientOrigin.y - frameRect.top);
+                const int    minCaption = static_cast<int>(std::lround(16.0 * scale));
+                const int    maxCaption = static_cast<int>(std::lround(64.0 * scale));
+                if (rawTitleH < minCaption || rawTitleH > maxCaption) {
+                    hideSlotOverlay(slot);
+                    return;
+                }
+
+                const int singleBtnW = static_cast<int>(std::lround(34.0 * scale));
+                const int btnGap     = static_cast<int>(std::lround(4.0 * scale));
+                const int barW       = singleBtnW * 2 + btnGap;
+                const int topBorder  = std::max(1, static_cast<int>(std::lround(1.0 * scale)));
+                const int usableH    = std::max(minCaption, rawTitleH - topBorder);
+                const int vMargin    = static_cast<int>(std::lround(3.0 * scale));
+                const int barH       = std::clamp(
+                    usableH - vMargin * 2,
+                    static_cast<int>(std::lround(18.0 * scale)),
+                    static_cast<int>(std::lround(26.0 * scale))
+                );
+
+                // 精确读取系统最小化/最大化/关闭按钮组左边界，将按钮条置于最小化按钮左侧 8px 空白区
+                RECT capBtns{};
+                int  sysCapLeft = 0;
+                if (SUCCEEDED(DwmGetWindowAttribute(gameHwnd, DWMWA_CAPTION_BUTTON_BOUNDS, &capBtns, sizeof(capBtns)))
+                    && capBtns.right > capBtns.left) {
+                    sysCapLeft = winRect.left + capBtns.left;
+                } else {
+                    sysCapLeft = frameRect.right - static_cast<int>(std::lround(142.0 * scale));
+                }
+
+                const int targetX = sysCapLeft - static_cast<int>(std::lround(8.0 * scale)) - barW;
+                const int targetY = frameRect.top + topBorder + (usableH - barH) / 2;
+                if (targetX < frameRect.left + static_cast<int>(std::lround(36.0 * scale))) {
+                    hideSlotOverlay(slot);
+                    return;
+                }
+
+                if (slot.currentOwner != gameHwnd) {
+                    SetWindowLongPtrW(slot.ovHwnd, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(gameHwnd));
+                    slot.currentOwner = gameHwnd;
+                }
+
+                const bool sizeChanged = (barW != slot.curW
+                                          || barH != slot.curH
+                                          || singleBtnW != slot.singleBtnW
+                                          || btnGap != slot.btnGap);
+                const bool needRedraw  = (sizeChanged
+                                          || std::fabs(scale - slot.curScale) > 0.01
+                                          || !slot.hasDrawnOnce);
+                slot.curW       = barW;
+                slot.curH       = barH;
+                slot.singleBtnW = singleBtnW;
+                slot.btnGap     = btnGap;
+                slot.curScale   = scale;
+
+                if (sizeChanged) {
+                    updateSlotTooltipRect(slot);
+                }
+                if (needRedraw) {
+                    redrawSlotLayered(slot, targetX, targetY);
+                } else {
+                    SetWindowPos(
+                        slot.ovHwnd,
+                        nullptr,
+                        targetX,
+                        targetY,
+                        barW,
+                        barH,
+                        SWP_NOZORDER | SWP_NOACTIVATE | (IsWindowVisible(slot.ovHwnd) ? 0u : SWP_SHOWWINDOW)
+                    );
+                }
+                if (!IsWindowVisible(slot.ovHwnd)) {
+                    ShowWindow(slot.ovHwnd, SW_SHOWNOACTIVATE);
+                }
+            }
+
+            void syncAllSlotsOnUiThread() {
+                std::vector<StandaloneTargetSpec> desired;
+                {
+                    std::lock_guard lock(stateMutex_);
+                    desired = desiredTargets_;
+                }
+
+                for (auto it = slots_.begin(); it != slots_.end();) {
+                    const DWORD pid = it->first;
+                    const bool stillWanted = std::any_of(
+                        desired.begin(),
+                        desired.end(),
+                        [pid](const StandaloneTargetSpec& s) { return s.inputPid == pid; }
+                    );
+                    if (!stillWanted) {
+                        if (it->second) {
+                            destroySlotOnUiThread(*it->second);
+                        }
+                        it = slots_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+
+                HINSTANCE hInst = GetModuleHandleW(nullptr);
+                for (const auto& spec : desired) {
+                    auto& slotPtr = slots_[spec.inputPid];
+                    if (!slotPtr) {
+                        auto created      = std::make_unique<OverlaySlot>();
+                        created->inputPid = spec.inputPid;
+                        created->kind     = spec.kind;
+                        created->gameHwnd = spec.gameHwnd;
+                        created->ovHwnd   = CreateWindowExW(
+                            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                            CAPTION_OV_SLOT_CLASS,
+                            L"",
+                            WS_POPUP,
+                            0,
+                            0,
+                            72,
+                            24,
+                            nullptr,
+                            nullptr,
+                            hInst,
+                            created.get()
+                        );
+                        if (created->ovHwnd != nullptr) {
+                            initSlotTooltip(*created, hInst);
+                        }
+                        slotPtr = std::move(created);
+                    } else {
+                        if (slotPtr->gameHwnd != spec.gameHwnd) {
+                            slotPtr->gameHwnd    = spec.gameHwnd;
+                            slotPtr->dockClicked = false;
+                        }
+                        slotPtr->kind = spec.kind;
+                    }
+                    if (slotPtr) {
+                        syncSingleSlotGeometry(*slotPtr);
+                    }
+                }
+
+                ensureHooksOnUiThread(!slots_.empty());
+            }
+
+            void uiThreadMain() {
+                SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+                HINSTANCE hInst = GetModuleHandleW(nullptr);
+
+                WNDCLASSEXW cwc{};
+                cwc.cbSize        = sizeof(cwc);
+                cwc.lpfnWndProc   = &StandaloneCaptionOverlayManager::ctrlWndProc;
+                cwc.hInstance     = hInst;
+                cwc.lpszClassName = CAPTION_OV_CTRL_CLASS;
+                RegisterClassExW(&cwc);
+
+                WNDCLASSEXW swc{};
+                swc.cbSize        = sizeof(swc);
+                swc.lpfnWndProc   = &StandaloneCaptionOverlayManager::slotWndProc;
+                swc.hInstance     = hInst;
+                swc.hCursor       = LoadCursorA(nullptr, IDC_HAND);
+                swc.lpszClassName = CAPTION_OV_SLOT_CLASS;
+                RegisterClassExW(&swc);
+
+                HWND ctrl = CreateWindowExW(
+                    0,
+                    CAPTION_OV_CTRL_CLASS,
+                    L"",
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    nullptr,
+                    hInst,
+                    nullptr
+                );
+
+                {
+                    std::lock_guard lock(stateMutex_);
+                    ctrlHwnd_ = ctrl;
+                    if (ctrl == nullptr) {
+                        threadRunning_ = false;
+                    }
+                }
+                readyCv_.notify_all();
+
+                if (ctrl == nullptr) {
+                    return;
+                }
+
+                SetTimer(ctrl, CAPTION_OV_TIMER_ID, 75, nullptr);
+                syncAllSlotsOnUiThread();
+
+                MSG msg{};
+                while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+
+                destroyAllSlotsOnUiThread();
+                unhookEventsOnUiThread();
+                {
+                    std::lock_guard lock(stateMutex_);
+                    ctrlHwnd_      = nullptr;
+                    threadRunning_ = false;
+                }
+                readyCv_.notify_all();
+            }
+
+            std::mutex                                               stateMutex_;
+            std::mutex                                               threadMutex_;
+            std::condition_variable                                  readyCv_;
+            std::thread                                              worker_;
+            bool                                                     threadRunning_ = false;
+            bool                                                     shuttingDown_  = false;
+            HWND                                                     ctrlHwnd_      = nullptr;
+            std::vector<StandaloneTargetSpec>                        desiredTargets_;
+
+            std::mutex                                               actionMutex_;
+            std::deque<nlohmann::json>                               actions_;
+
+            // 仅在 UI 线程访问
+            std::unordered_map<DWORD, std::unique_ptr<OverlaySlot>>  slots_;
+            HWINEVENTHOOK                                            locHook_       = nullptr;
+            HWINEVENTHOOK                                            sysHook_       = nullptr;
+        };
+
+    } // namespace caption_overlay
 
     bool isWindowParkedOffscreen(HWND hwnd) {
         if (hwnd == nullptr || !IsWindow(hwnd)) {
@@ -1133,6 +2114,7 @@ namespace {
             {
                 std::lock_guard lock(mMutex);
                 if (!mWorkerRunning) {
+                    caption_overlay::StandaloneCaptionOverlayManager::instance().shutdown();
                     return;
                 }
                 mStopping = true;
@@ -1143,6 +2125,7 @@ namespace {
             if (workerToJoin.joinable()) {
                 workerToJoin.join();
             }
+            caption_overlay::StandaloneCaptionOverlayManager::instance().shutdown();
         }
 
     private:
@@ -1219,11 +2202,30 @@ namespace {
             int                      cascadeIndex
         ) const {
             if (game.hasValidStandaloneRect) {
-                const int w = game.originalRect.right - game.originalRect.left;
-                const int h = game.originalRect.bottom - game.originalRect.top;
+                int w = game.originalRect.right - game.originalRect.left;
+                int h = game.originalRect.bottom - game.originalRect.top;
                 const int minW = game.kind == TargetKind::AndroidEmulator ? 240 : 480;
                 const int minH = game.kind == TargetKind::AndroidEmulator ? 240 : 320;
                 if (w >= minW && h >= minH) {
+                    if (game.kind == TargetKind::AndroidEmulator && h > w) {
+                        // 游戏运行期间弹出模拟器独立窗口时，模拟器处于横屏游戏态，若备份的是桌面竖屏矩形则自动翻转为横屏宽高居中展示
+                        std::swap(w, h);
+                        HWND refHwnd = (mHostHwnd != nullptr && IsWindow(mHostHwnd)) ? mHostHwnd : game.hwnd;
+                        HMONITOR monitor = MonitorFromWindow(refHwnd, MONITOR_DEFAULTTONEAREST);
+                        MONITORINFO mi{};
+                        mi.cbSize = sizeof(mi);
+                        RECT workArea{100, 100, 1920, 1040};
+                        if (monitor != nullptr && GetMonitorInfoW(monitor, &mi)) {
+                            workArea = mi.rcWork;
+                        }
+                        const int workW = std::max<int>(640, workArea.right - workArea.left);
+                        const int workH = std::max<int>(480, workArea.bottom - workArea.top);
+                        w = std::min<int>(w, workW);
+                        h = std::min<int>(h, workH);
+                        const int left = workArea.left + (workW - w) / 2;
+                        const int top  = workArea.top + (workH - h) / 2;
+                        return RECT{left, top, left + w, top + h};
+                    }
                     return game.originalRect;
                 }
             }
@@ -1349,19 +2351,12 @@ namespace {
             game.lastAppliedTarget        = RECT{0, 0, 0, 0};
         }
 
-        RECT fitEmulatorAspectInsideAnchor(const RECT& anchor, HWND emuHwnd) const {
+        RECT fitEmulatorAspectInsideAnchor(const RECT& anchor, HWND /*emuHwnd*/) const {
             const int availW = std::max<int>(64, anchor.right - anchor.left);
             const int availH = std::max<int>(64, anchor.bottom - anchor.top);
-            // 默认游戏横屏 16:9；若模拟器窗口此刻仍为竖屏高度大于宽度则按 9:16 居中贴合
-            double aspect = 16.0 / 9.0;
-            RECT curRc{};
-            if (emuHwnd != nullptr && GetWindowRect(emuHwnd, &curRc)) {
-                const int cw = curRc.right - curRc.left;
-                const int ch = curRc.bottom - curRc.top;
-                if (cw >= 160 && ch > cw + 24) {
-                    aspect = 9.0 / 16.0;
-                }
-            }
+            // 安卓模拟器仅在 Minecraft 进入世界（DockedActive）时内嵌进游戏标签页，固定采用 16:9 横屏比例居中贴合，
+            // 绝不读取异步旋转过渡期尚未更新的旧竖屏 GetWindowRect 以免将模拟器窗口反向锁死为 9:16 竖框
+            constexpr double aspect = 16.0 / 9.0;
             int fitW = availW;
             int fitH = static_cast<int>(std::lround(static_cast<double>(fitW) / aspect));
             if (fitH > availH) {
@@ -1542,6 +2537,7 @@ namespace {
                 }
 
                 int standaloneRestoreIdx = 0;
+                std::vector<caption_overlay::StandaloneTargetSpec> standaloneCaptionTargets;
                 for (auto it = mGames.begin(); it != mGames.end();) {
                     auto& game = it->second;
 
@@ -1580,6 +2576,9 @@ namespace {
                     if (game.desiredMode == DockMode::Standalone) {
                         if (game.currentlyDocked) {
                             restoreStandaloneWindow(taskbar, game, standaloneRestoreIdx++);
+                        }
+                        if (game.kind != TargetKind::AndroidEmulator && game.hwnd != nullptr && IsWindow(game.hwnd)) {
+                            standaloneCaptionTargets.push_back({game.inputPid, game.kind, game.hwnd});
                         }
                         ++it;
                         continue;
@@ -1814,7 +2813,12 @@ namespace {
 
                     ++it;
                 }
+                caption_overlay::StandaloneCaptionOverlayManager::instance().syncTargets(
+                    std::move(standaloneCaptionTargets)
+                );
             }
+
+            caption_overlay::StandaloneCaptionOverlayManager::instance().syncTargets({});
 
             if (taskbar != nullptr) {
                 taskbar->Release();
@@ -1964,6 +2968,16 @@ extern "C" int mcdk_api_viewport_force_resync(void) noexcept {
     }
 }
 
+extern "C" const char* mcdk_api_viewport_poll_actions_json(void) noexcept {
+    thread_local std::string tlsActionsJson;
+    try {
+        tlsActionsJson = caption_overlay::StandaloneCaptionOverlayManager::instance().pollActionsJson();
+    } catch (...) {
+        tlsActionsJson = "[]";
+    }
+    return tlsActionsJson.c_str();
+}
+
 extern "C" int mcdk_api_viewport_close_game(unsigned int game_or_mcdk_pid) noexcept {
     try {
         return ViewportDockManager::instance().closeGame(static_cast<DWORD>(game_or_mcdk_pid));
@@ -2001,6 +3015,7 @@ extern "C" int  mcdk_api_viewport_query_host_state(const char*, int*) noexcept {
 extern "C" int  mcdk_api_viewport_decode_fiducial_bgra(const unsigned char*, int, int, int, int, int, int*) noexcept { return 0; }
 extern "C" int  mcdk_api_viewport_locate_fiducial(const char*, int, int, int, int, int, int, int, int*) noexcept { return 0; }
 extern "C" int  mcdk_api_viewport_force_resync(void) noexcept { return 0; }
+extern "C" const char* mcdk_api_viewport_poll_actions_json(void) noexcept { return "[]"; }
 extern "C" int  mcdk_api_viewport_close_game(unsigned int) noexcept { return 0; }
 extern "C" void mcdk_api_viewport_remove_game(unsigned int) noexcept {}
 extern "C" void mcdk_api_viewport_shutdown(void) noexcept {}

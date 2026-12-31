@@ -709,11 +709,12 @@ struct DeviceRecord {
     std::string  id;
     std::string  name;
     std::string  platform;
-    bool         online = false;
-    bool         paired = false;
-    json         link   = json::object(); // DeviceHub 中的连接描述
-    json         state  = json::object(); // 手机推送的 agent.state：{game, runtime, readiness}
-    std::int64_t stateAt = 0;
+    bool         online   = false;
+    bool         paired   = false;
+    std::int64_t pairedAt = 0;
+    json         link     = json::object(); // DeviceHub 中的连接描述
+    json         state    = json::object(); // 手机推送的 agent.state：{game, runtime, readiness}
+    std::int64_t stateAt  = 0;
 };
 
 struct Waiter {
@@ -768,7 +769,7 @@ public:
         hubOptions.pcId          = pcId();
         hubOptions.pcName        = computerName();
         for (const auto& item : trusted_) {
-            hubOptions.trustedTokens.push_back(item.value("token", ""));
+            hubOptions.trustedTokens.push_back(safeStringField(item, "token"));
         }
         hub_ = DeviceHub::create(io_, registry_, std::move(hubOptions));
         hub_->setOnDeviceOnline([this](const json& device) { onDeviceOnline(device); });
@@ -894,22 +895,106 @@ private:
         return id;
     }
 
+    static std::string safeStringField(const json& object, const char* key) {
+        if (!object.is_object()) {
+            return {};
+        }
+        const auto found = object.find(key);
+        return found != object.end() && found->is_string() ? found->get<std::string>() : std::string{};
+    }
+
+    static std::int64_t safeInt64Field(const json& object, const char* key) {
+        if (!object.is_object()) {
+            return 0;
+        }
+        const auto found = object.find(key);
+        return found != object.end() && found->is_number_integer() ? found->get<std::int64_t>() : std::int64_t{0};
+    }
+
+    static bool isManagedBuiltinEmulatorRecord(const std::string_view name, const std::string_view platform) {
+        if (platform == "win64_apk" || platform == "windows_pc" || platform == "win32_pc") {
+            return false;
+        }
+        std::string_view trimmed = name;
+        while (!trimmed.empty() && std::isspace(static_cast<unsigned char>(trimmed.front()))) {
+            trimmed.remove_prefix(1);
+        }
+        while (!trimmed.empty() && std::isspace(static_cast<unsigned char>(trimmed.back()))) {
+            trimmed.remove_suffix(1);
+        }
+        std::string lower;
+        lower.reserve(trimmed.size());
+        for (const unsigned char ch : trimmed) {
+            lower.push_back(static_cast<char>(std::tolower(ch)));
+        }
+        for (std::size_t pos = lower.find("sdk_gphone"); pos != std::string::npos; pos = lower.find("sdk_gphone", pos + 1)) {
+            const bool wordStart = (pos == 0)
+                || !(std::isalnum(static_cast<unsigned char>(lower[pos - 1])) || lower[pos - 1] == '_');
+            if (wordStart) {
+                return true;
+            }
+        }
+        if (lower.rfind("mcdk_android_", 0) == 0 && lower.size() > 13) {
+            return std::all_of(lower.begin() + 13, lower.end(), [](const unsigned char c) { return std::isdigit(c) != 0; });
+        }
+        return false;
+    }
+
     void loadTrusted() {
         trusted_.clear();
         const auto value = readJsonFile(trustedPath());
         if (value.is_array()) {
             for (const auto& item : value) {
-                if (item.is_object() && !item.value("token", "").empty()) {
+                if (item.is_object() && !safeStringField(item, "token").empty()) {
                     trusted_.push_back(item);
                 }
             }
         }
+
+        // 本机受管安卓模拟器（sdk_gphone）固定只有唯一实例；若历史重装连接器或命令行重配对残留了多条记录，仅保留最新有效配对的 1 条
+        std::optional<std::size_t> keepEmuIdx;
+        std::int64_t               bestPairedAt = std::numeric_limits<std::int64_t>::min();
+        std::size_t                emuCount     = 0;
+        bool                       hasCorruptEmuWithoutId = false;
+        for (std::size_t i = 0; i < trusted_.size(); ++i) {
+            const auto& item = trusted_[i];
+            if (!isManagedBuiltinEmulatorRecord(safeStringField(item, "name"), safeStringField(item, "platform"))) {
+                continue;
+            }
+            ++emuCount;
+            if (safeStringField(item, "device_id").empty()) {
+                hasCorruptEmuWithoutId = true;
+                continue;
+            }
+            const auto pairedAt = safeInt64Field(item, "paired_at");
+            if (!keepEmuIdx.has_value() || pairedAt >= bestPairedAt) {
+                keepEmuIdx   = i;
+                bestPairedAt = pairedAt;
+            }
+        }
+        if (emuCount > 1 || hasCorruptEmuWithoutId) {
+            std::vector<json> deduped;
+            deduped.reserve(trusted_.size());
+            for (std::size_t i = 0; i < trusted_.size(); ++i) {
+                const auto& item = trusted_[i];
+                if (isManagedBuiltinEmulatorRecord(safeStringField(item, "name"), safeStringField(item, "platform"))
+                    && (!keepEmuIdx.has_value() || i != *keepEmuIdx)) {
+                    continue;
+                }
+                deduped.push_back(item);
+            }
+            trusted_ = std::move(deduped);
+            writeJsonFile(trustedPath(), trusted_);
+        }
+
         for (const auto& item : trusted_) {
-            auto& record    = records_[item.value("device_id", "")];
-            record.id       = item.value("device_id", "");
-            record.name     = item.value("name", "");
-            record.platform = item.value("platform", "");
-            record.paired   = true;
+            const auto devId = safeStringField(item, "device_id");
+            auto& record     = records_[devId];
+            record.id        = devId;
+            record.name      = safeStringField(item, "name");
+            record.platform  = safeStringField(item, "platform");
+            record.paired    = true;
+            record.pairedAt  = safeInt64Field(item, "paired_at");
         }
         records_.erase("");
     }
@@ -958,28 +1043,68 @@ private:
     }
 
     void onPaired(const json& device, const std::string& token) {
-        const auto id = device.value("id", "");
-        const auto plat = device.value("platform", "");
+        const auto id   = safeStringField(device, "id");
+        const auto name = safeStringField(device, "name");
+        const auto plat = safeStringField(device, "platform");
+        if (id.empty()) {
+            log("ignored pairing with empty device_id");
+            return;
+        }
         if (!plat.empty()) {
             records_[id].platform = plat;
         }
-        std::erase_if(trusted_, [&id](const json& item) { return item.value("device_id", "") == id; });
-        json entry{{"token", token}, {"device_id", id}, {"name", device.value("name", "")}, {"paired_at", unixMillis() / 1000}};
-        if (!records_[id].platform.empty()) {
-            entry["platform"] = records_[id].platform;
+        const std::string effectivePlat = records_[id].platform;
+
+        // 若新配对的是本机受管安卓模拟器（sdk_gphone），同步吊销并清理旧的受管安卓模拟器残留记录，防止重装连接器后堆积多条模拟器设备
+        if (isManagedBuiltinEmulatorRecord(name, effectivePlat)) {
+            std::vector<std::pair<std::string, std::string>> staleEmus;
+            for (const auto& item : trusted_) {
+                const auto oldId   = safeStringField(item, "device_id");
+                const auto oldName = safeStringField(item, "name");
+                const auto oldPlat = safeStringField(item, "platform");
+                if (!oldId.empty() && oldId != id && isManagedBuiltinEmulatorRecord(oldName, oldPlat)) {
+                    staleEmus.emplace_back(oldId, safeStringField(item, "token"));
+                }
+            }
+            for (const auto& [recId, rec] : records_) {
+                if (!recId.empty() && recId != id && isManagedBuiltinEmulatorRecord(rec.name, rec.platform)) {
+                    if (std::none_of(staleEmus.begin(), staleEmus.end(), [&](const auto& p) { return p.first == recId; })) {
+                        staleEmus.emplace_back(recId, std::string{});
+                    }
+                }
+            }
+            for (const auto& [staleId, staleTok] : staleEmus) {
+                std::erase_if(trusted_, [&staleId](const json& item) { return safeStringField(item, "device_id") == staleId; });
+                if (hub_) {
+                    hub_->forgetDevice(staleId, staleTok);
+                }
+                records_.erase(staleId);
+                log("replaced stale emulator record: " + staleId);
+            }
+        }
+
+        std::erase_if(trusted_, [&id](const json& item) { return safeStringField(item, "device_id") == id; });
+        const std::int64_t pairedAt = unixMillis() / 1000;
+        json entry{{"token", token}, {"device_id", id}, {"name", name}, {"paired_at", pairedAt}};
+        if (!effectivePlat.empty()) {
+            entry["platform"] = effectivePlat;
         }
         trusted_.push_back(std::move(entry));
         writeJsonFile(trustedPath(), trusted_);
-        records_[id].paired = true;
-        log("paired: " + device.value("name", id));
+        records_[id].paired   = true;
+        records_[id].pairedAt = pairedAt;
+        log("paired: " + (name.empty() ? id : name));
         if (options_.onPairingUpdated) {
-            options_.onPairingUpdated("paired", device.value("name", ""));
+            options_.onPairingUpdated("paired", name);
         }
         beginPairedConfirm(pairingGeneration_, id, device);
     }
 
     bool isTrustedDevice(const std::string& id) const {
-        return std::any_of(trusted_.begin(), trusted_.end(), [&id](const json& item) { return item.value("device_id", "") == id; });
+        return std::any_of(
+            trusted_.begin(), trusted_.end(),
+            [&id](const json& item) { return safeStringField(item, "device_id") == id; }
+        );
     }
 
     // ---- 设备选择 --------------------------------------------------------------
@@ -1123,6 +1248,13 @@ private:
             if (!record.platform.empty()) {
                 item["platform"] = record.platform;
             }
+            if (record.pairedAt > 0) {
+                item["paired_at"] = record.pairedAt;
+            }
+            const int versionCode = record.link.value("agent_version_code", 0);
+            if (versionCode > 0) {
+                item["agent_version_code"] = versionCode;
+            }
             list.push_back(std::move(item));
         }
         return list;
@@ -1149,9 +1281,11 @@ private:
         }
         if (targetId.empty()) {
             for (const auto& item : trusted_) {
-                if (item.value("device_id", "") == selector || item.value("name", "") == selector) {
-                    targetId   = item.value("device_id", "");
-                    targetName = item.value("name", "");
+                const auto itemId   = safeStringField(item, "device_id");
+                const auto itemName = safeStringField(item, "name");
+                if ((!itemId.empty() && itemId == selector) || (!itemName.empty() && itemName == selector)) {
+                    targetId   = itemId;
+                    targetName = itemName;
                     break;
                 }
             }
@@ -1163,14 +1297,14 @@ private:
 
         std::vector<std::string> removedTokens;
         for (const auto& item : trusted_) {
-            if (item.value("device_id", "") == targetId) {
-                const auto tok = item.value("token", "");
+            if (safeStringField(item, "device_id") == targetId) {
+                const auto tok = safeStringField(item, "token");
                 if (!tok.empty()) {
                     removedTokens.push_back(tok);
                 }
             }
         }
-        std::erase_if(trusted_, [&targetId](const json& item) { return item.value("device_id", "") == targetId; });
+        std::erase_if(trusted_, [&targetId](const json& item) { return safeStringField(item, "device_id") == targetId; });
         writeJsonFile(trustedPath(), trusted_);
 
         if (removedTokens.empty()) {

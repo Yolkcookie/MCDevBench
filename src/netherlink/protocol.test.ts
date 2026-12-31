@@ -4,15 +4,22 @@ import {
     BUNDLED_NETHERLINK_APK_NAME,
     BUNDLED_NETHERLINK_MIN_AGENT_VERSION,
     BUNDLED_NETHERLINK_VERSION_CODE,
+    LEGACY_MCDK_ANDROID_PACKAGE,
     NETHERLINK_ANDROID_PACKAGE,
     NETHERLINK_DEFAULT_PORT,
     NETHERLINK_PAIR_URI_PREFIX,
+    VALID_STREAM_CODEC_MODES,
+    VALID_STREAM_FPS_VALUES,
+    VALID_STREAM_MAX_EDGE_VALUES,
     applyDeviceOrder,
+    assignDeviceAdbSerial,
     buildShareablePairingUri,
     clampRelativeCoord,
+    clampStreamMaxEdgeToDevice,
     classifyNlkDeviceRoute,
     classifyPairingAddresses,
     convertNlkLogRecord,
+    deduplicateManagedBuiltinEmulatorDevices,
     decryptPairingUri,
     encryptPairingUri,
     extractPairingOffer,
@@ -20,6 +27,8 @@ import {
     isApkSignatureConflictError,
     isApkTranslatorDevice,
     isConnectorAgentOutdated,
+    isManagedBuiltinSdkEmulatorName,
+    isNlkDaemonOutdated,
     isNlkGamePhaseLive,
     isPeAndroidDevice,
     isRemoteWindowsPcDevice,
@@ -31,8 +40,11 @@ import {
     pickLaunchTargetDevice,
     pickSyncTargetDevices,
     pickTargetDevice,
+    pruneStaleDeviceAdbSerials,
+    reconcileDeviceAdbSerialMapOnInit,
     resolveConnectedPeConnectorTarget,
     resolvePairingCompletion,
+    resolveUninstallConnectorPackage,
     summarizeSyncResult,
 } from './protocol';
 
@@ -170,9 +182,9 @@ describe('NetherLink protocol helpers', () => {
         assert.equal(NETHERLINK_ANDROID_PACKAGE, 'dev.mcdevbench.app');
         assert.equal(NETHERLINK_DEFAULT_PORT, 47120);
         assert.equal(NETHERLINK_PAIR_URI_PREFIX, 'mcdevbench://pair?v=1');
-        assert.equal(BUNDLED_NETHERLINK_APK_NAME, 'MCDevBench-1.5.0.apk');
-        assert.equal(BUNDLED_NETHERLINK_VERSION_CODE, 35);
-        assert.equal(BUNDLED_NETHERLINK_MIN_AGENT_VERSION, '1.5.0');
+        assert.equal(BUNDLED_NETHERLINK_APK_NAME, 'MCDevBench-1.6.0.apk');
+        assert.equal(BUNDLED_NETHERLINK_VERSION_CODE, 44);
+        assert.equal(BUNDLED_NETHERLINK_MIN_AGENT_VERSION, '1.6.0');
         assert.equal(isConnectorAgentOutdated('0.2.4'), true);
         assert.equal(isConnectorAgentOutdated('v0.1.2'), true);
         assert.equal(isConnectorAgentOutdated('0.3.0'), true);
@@ -185,9 +197,24 @@ describe('NetherLink protocol helpers', () => {
         assert.equal(isConnectorAgentOutdated('1.3.1'), true);
         assert.equal(isConnectorAgentOutdated('1.4.0'), true);
         assert.equal(isConnectorAgentOutdated('1.4.1'), true);
-        assert.equal(isConnectorAgentOutdated('1.5.0'), false);
-        assert.equal(isConnectorAgentOutdated('1.5.1'), false);
+        assert.equal(isConnectorAgentOutdated('1.5.0'), true);
+        assert.equal(isConnectorAgentOutdated('1.5.1'), true);
+        assert.equal(isConnectorAgentOutdated('1.6.0'), false);
+        assert.equal(isConnectorAgentOutdated('1.6.0', BUNDLED_NETHERLINK_MIN_AGENT_VERSION, 41, 42), true);
+        assert.equal(isConnectorAgentOutdated('1.6.0', BUNDLED_NETHERLINK_MIN_AGENT_VERSION, 42, 42), false);
+        assert.equal(isConnectorAgentOutdated('1.6.0', BUNDLED_NETHERLINK_MIN_AGENT_VERSION, 43, 42), false);
+        assert.equal(isConnectorAgentOutdated('1.6.1'), false);
         assert.equal(isConnectorAgentOutdated(''), false);
+
+        // 验证真机设备列表编码、帧率、分辨率选项顺序及超过设备分辨率时按设备最高分辨率钳制
+        assert.deepEqual([...VALID_STREAM_CODEC_MODES], ['auto', 'mjpeg', 'h264', 'h265']);
+        assert.deepEqual([...VALID_STREAM_FPS_VALUES], [0, 15, 24, 30, 60]);
+        assert.deepEqual([...VALID_STREAM_MAX_EDGE_VALUES], [0, 640, 960, 1280, 1920, 2560, 3840]);
+        assert.equal(clampStreamMaxEdgeToDevice(3840, 1920, 1080), 1920);
+        assert.equal(clampStreamMaxEdgeToDevice(2560, 2400, 1080), 2400);
+        assert.equal(clampStreamMaxEdgeToDevice(1280, 2400, 1080), 1280);
+        assert.equal(clampStreamMaxEdgeToDevice(3840, 3840, 2160), 3840);
+        assert.equal(clampStreamMaxEdgeToDevice(3840), 3840);
     });
 
     it('resolves connected PE target for connector quick update and classifies legacy wireless push errors', () => {
@@ -628,7 +655,22 @@ describe('NetherLink protocol helpers', () => {
             );
         }
 
-        // 5. 正在停止中或仍在 in_world：不触发
+        // 5. 动态转译器原地重进存档期间 boot_stage 上报为 reloading_world：即使 busyOperation 已释放也绝不误判为玩家退档杀进程
+        assert.equal(
+            hasCrossPlatformGameLeftWorld({
+                deviceOnline: true,
+                gamePhase: 'loading',
+                bootStage: 'reloading_world',
+                worldEpoch: 1,
+                enteredWorldObserved: true,
+                pendingLaunch: false,
+                busyOperation: null,
+                stopping: false,
+            }),
+            false
+        );
+
+        // 6. 正在停止中或仍在 in_world：不触发
         assert.equal(
             hasCrossPlatformGameLeftWorld({
                 deviceOnline: true,
@@ -703,5 +745,176 @@ describe('NetherLink protocol helpers', () => {
             }),
             true
         );
+    });
+
+    it('detects outdated nlk daemon and pc-agent by version mismatch even when binary mtime is older than daemon start', () => {
+        // 跨版本升级（1.5.0 -> 1.6.0）：即使新版 nlk.exe 打包时间早于旧 daemon 启动时间，也必须判定为过期触发热替换
+        assert.equal(
+            isNlkDaemonOutdated({
+                runningVersion: '1.5.0',
+                expectedVersion: '1.6.0',
+                daemonStartedAtMs: 2_000_000_000_000,
+                binaryMtimeMs: 1_900_000_000_000,
+            }),
+            true
+        );
+
+        // 版本一致且二进制未重编：不误触发重启
+        assert.equal(
+            isNlkDaemonOutdated({
+                runningVersion: '1.6.0',
+                expectedVersion: '1.6.0',
+                daemonStartedAtMs: 2_000_000_000_000,
+                binaryMtimeMs: 1_999_999_000_000,
+            }),
+            false
+        );
+
+        // 同版本本地开发重编二进制：mtime 晚于启动时间超过 1 秒时触发重启
+        assert.equal(
+            isNlkDaemonOutdated({
+                runningVersion: '1.6.0',
+                expectedVersion: '1.6.0',
+                daemonStartedAtMs: 2_000_000_000_000,
+                binaryMtimeMs: 2_000_000_005_000,
+            }),
+            true
+        );
+
+        // 缺少版本号但未超过二进制时间：不误判过期
+        assert.equal(
+            isNlkDaemonOutdated({
+                runningVersion: '',
+                expectedVersion: '1.6.0',
+                daemonStartedAtMs: 2_000_000_000_000,
+                binaryMtimeMs: 2_000_000_000_500,
+            }),
+            false
+        );
+    });
+
+    it('resolves connector uninstall package strictly by < 0.3.0 legacy package boundary', () => {
+        // 早期旧版前身（< 0.3.0）使用旧包名 dev.netherlink.mcdk
+        assert.equal(resolveUninstallConnectorPackage('0.2.4'), LEGACY_MCDK_ANDROID_PACKAGE);
+        assert.equal(resolveUninstallConnectorPackage('v0.2.9'), LEGACY_MCDK_ANDROID_PACKAGE);
+
+        // 0.3.0 及以上（含未更新的 1.5.0、当前 1.6.0 与未知版本）一律卸载当前包名 dev.mcdevbench.app
+        assert.equal(resolveUninstallConnectorPackage('0.3.0'), NETHERLINK_ANDROID_PACKAGE);
+        assert.equal(resolveUninstallConnectorPackage('1.5.0'), NETHERLINK_ANDROID_PACKAGE);
+        assert.equal(resolveUninstallConnectorPackage('v1.6.0'), NETHERLINK_ANDROID_PACKAGE);
+        assert.equal(resolveUninstallConnectorPackage(''), NETHERLINK_ANDROID_PACKAGE);
+        assert.equal(resolveUninstallConnectorPackage(undefined), NETHERLINK_ANDROID_PACKAGE);
+    });
+
+    it('deduplicates multiple managed sdk_gphone Android emulator records safely by online status and paired_at', () => {
+        const rawNames = new Map<string, string>([
+            ['27c1462c', 'Google sdk_gphone64_x86_64'],
+            ['phone-1', 'Xiaomi 25091RP04C'],
+            ['a7c693c6', 'Google sdk_gphone64_x86_64'],
+            ['apk-1', 'APK Translator'],
+        ]);
+
+        // 1. 两条均离线且带 paired_at：即使新配对 ID（27c1462c）按 std::map 字典序排在旧 ID（a7c693c6）前面，也必须按 paired_at 保留新项
+        const offlineDedup = deduplicateManagedBuiltinEmulatorDevices(
+            [
+                { id: '27c1462c', name: 'Android 15', online: false, paired_at: 1700000400 },
+                { id: 'phone-1', name: 'Xiaomi 25091RP04C', online: false, paired_at: 1700000100 },
+                { id: 'a7c693c6', name: 'Android 15', online: false, paired_at: 1700000200 },
+                { id: 'apk-1', name: 'APK Translator', online: true, platform: 'win64_apk', isApkTranslator: true },
+            ],
+            rawNames
+        );
+        assert.deepEqual(
+            offlineDedup.devices.map(d => d.id),
+            ['27c1462c', 'phone-1', 'apk-1']
+        );
+        assert.equal(offlineDedup.keptEmulatorId, '27c1462c');
+        assert.deepEqual(offlineDedup.duplicateIdsToRemove, ['a7c693c6']);
+
+        // 2. 两条均离线且均无 paired_at（兼容旧版 daemon）：不凭随机 ID 顺序盲目删除，等待上线或新版 daemon 接管
+        const offlineNoTs = deduplicateManagedBuiltinEmulatorDevices(
+            [
+                { id: '27c1462c', name: 'Android 15', online: false },
+                { id: 'a7c693c6', name: 'Android 15', online: false },
+            ],
+            rawNames,
+            '27c1462c'
+        );
+        assert.deepEqual(
+            offlineNoTs.devices.map(d => d.id),
+            ['27c1462c', 'a7c693c6']
+        );
+        assert.equal(offlineNoTs.keptEmulatorId, '27c1462c');
+        assert.deepEqual(offlineNoTs.duplicateIdsToRemove, []);
+
+        // 3. 一条在线一条离线：优先保留在线项并将离线冗余项标记为待移除
+        const onlineDedup = deduplicateManagedBuiltinEmulatorDevices(
+            [
+                { id: '27c1462c', name: 'Android 15', online: true, paired_at: 1700000200 },
+                { id: 'a7c693c6', name: 'Android 15', online: false, paired_at: 1700000400 },
+            ],
+            rawNames
+        );
+        assert.deepEqual(
+            onlineDedup.devices.map(d => d.id),
+            ['27c1462c']
+        );
+        assert.equal(onlineDedup.keptEmulatorId, '27c1462c');
+        assert.deepEqual(onlineDedup.duplicateIdsToRemove, ['a7c693c6']);
+
+        // 4. 两条均在线（例如同时连着外部 AVD）：保留全部在线项不误隐藏，也不触发自动清理
+        const bothOnline = deduplicateManagedBuiltinEmulatorDevices(
+            [
+                { id: '27c1462c', name: 'Android 15', online: true, paired_at: 1700000200 },
+                { id: 'a7c693c6', name: 'Android 15', online: true, paired_at: 1700000400 },
+            ],
+            rawNames
+        );
+        assert.deepEqual(
+            bothOnline.devices.map(d => d.id),
+            ['27c1462c', 'a7c693c6']
+        );
+        assert.equal(bothOnline.keptEmulatorId, 'a7c693c6');
+        assert.deepEqual(bothOnline.duplicateIdsToRemove, []);
+
+        // 5. 远程 Windows PC（platform === 'windows_pc'）即使主机名含 sdk_gphone 也绝不可被误判为受管安卓模拟器
+        assert.equal(isManagedBuiltinSdkEmulatorName('PC sdk_gphone_host', 'windows_pc'), false);
+        assert.equal(isManagedBuiltinSdkEmulatorName('mcdk_android_15', 'windows_pc'), false);
+        assert.equal(isManagedBuiltinSdkEmulatorName('Google sdk_gphone64_x86_64', 'win64_apk'), false);
+        assert.equal(isManagedBuiltinSdkEmulatorName('Google sdk_gphone64_x86_64', 'android'), true);
+        assert.equal(isManagedBuiltinSdkEmulatorName('mcdk_android_15', undefined), true);
+    });
+
+    it('reconciles, exclusively assigns, and prunes stale deviceAdbSerials across workspaces and daemon dedup', () => {
+        // 1. 工作区 A 首次迁移至全局状态
+        const initA = reconcileDeviceAdbSerialMapOnInit(undefined, { 'phone-a': 'SER-A', 'emu-old': 'emulator-5554' });
+        assert.deepEqual(initA.serials, { 'phone-a': 'SER-A', 'emu-old': 'emulator-5554' });
+        assert.equal(initA.shouldUpdateGlobal, true);
+        assert.equal(initA.shouldClearWorkspace, true);
+
+        // 2. 切到工作区 B 时不丢失工作区 B 独有未迁移项，且以全局映射优先
+        const initB = reconcileDeviceAdbSerialMapOnInit(initA.serials, { 'phone-a': 'OLD-SER', 'phone-b': 'SER-B' });
+        assert.deepEqual(initB.serials, { 'phone-a': 'SER-A', 'emu-old': 'emulator-5554', 'phone-b': 'SER-B' });
+        assert.equal(initB.shouldUpdateGlobal, true);
+        assert.equal(initB.shouldClearWorkspace, true);
+
+        // 3. 当 daemon.cpp 自动去重移除了 emu-old 后，按权威活跃设备集剔除幽灵映射，不阻塞新设备占用该序列号
+        const pruned = pruneStaleDeviceAdbSerials(initB.serials, new Set(['phone-a', 'phone-b', 'emu-new']));
+        assert.equal(pruned.changed, true);
+        assert.deepEqual(pruned.serials, { 'phone-a': 'SER-A', 'phone-b': 'SER-B' });
+
+        // 4. 同一物理序列号赋给新设备 ID 时，排他性清除指向该序列号的旧 ID 键
+        const assigned = assignDeviceAdbSerial(
+            { 'emu-old': 'emulator-5554', 'phone-a': 'SER-A' },
+            'emu-new',
+            'emulator-5554'
+        );
+        assert.equal(assigned.changed, true);
+        assert.deepEqual(assigned.serials, { 'phone-a': 'SER-A', 'emu-new': 'emulator-5554' });
+
+        // 5. 重复写入相同映射时不触发无谓落盘
+        const noop = assignDeviceAdbSerial(assigned.serials, 'emu-new', 'emulator-5554');
+        assert.equal(noop.changed, false);
+        assert.deepEqual(noop.serials, assigned.serials);
     });
 });

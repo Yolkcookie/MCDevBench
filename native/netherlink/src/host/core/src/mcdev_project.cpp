@@ -101,12 +101,12 @@ const std::set<std::string> kPcOnlyKeys{
     "auto_hot_reload_mods", "auto_hot_reload_ui", "auto_hot_reload_shaders",  "auto_hot_reload_materials",
     "auto_hot_reload_particles", "debug_options", "modpc_debugger",           "ptvsd_debugger",
     "window_style",         "netease_config",     "mcp_server_config",        "plugins",
-    "user_name",            "skin_info",
+    "skin_info",
 };
 const std::set<std::string> kWorldKeys{
     "world_name",     "world_folder_name", "world_source_path", "reset_world",       "auto_join_game",
     "world_seed",     "world_type",        "game_mode",         "enable_cheats",     "keep_inventory",
-    "do_weather_cycle", "do_daylight_cycle", "experiment_options",
+    "do_weather_cycle", "do_daylight_cycle", "experiment_options", "user_name",
 };
 
 bool isWorldId(const std::string& id) {
@@ -313,6 +313,14 @@ Result<std::optional<McdevProject>> loadMcdevProject(const McdevProjectOptions& 
             project.worldSettings["seed"] = seed->get<std::string>();
         } else {
             return configError(configFile, "world_seed must be an integer or null");
+        }
+    }
+    if (const auto uname = root.find("user_name"); uname != root.end() && !uname->is_null()) {
+        if (!uname->is_string()) {
+            return configError(configFile, "user_name must be a string");
+        }
+        if (!uname->get<std::string>().empty()) {
+            project.worldSettings["user_name"] = uname->get<std::string>();
         }
     }
 

@@ -156,10 +156,10 @@ export function encodeLengthPrefixedJson(payload: Record<string, unknown>): Buff
 }
 
 /**
- * 封装与 NetherLink 实时流播放器完全同构的 24 字节头 `NLSV` 视频帧包。
+ * 封装与 NetherLink 实时流播放器完全同构的 24 字节头 `NLSV` 音视频帧包。
  */
 export function encodeNlsvVideoPacket(options: {
-    readonly codecId: 1 | 2 | 3;
+    readonly codecId: 1 | 2 | 3 | 4 | 5;
     readonly flags: number;
     readonly width: number;
     readonly height: number;
@@ -191,6 +191,154 @@ export function encodeNlsvVideoPacket(options: {
     packet.writeUInt32BE(options.payload.length >>> 0, 20);
     options.payload.copy(packet, 24);
     return packet;
+}
+
+export function encodeNlsvAudioPacket(options: {
+    readonly codecId?: 4 | 5;
+    readonly sampleRate: number;
+    readonly channels: number;
+    readonly sampleFrames: number;
+    readonly ptsUs: number;
+    readonly payload: Buffer;
+}): Buffer {
+    return encodeNlsvVideoPacket({
+        codecId: options.codecId ?? 4,
+        flags: 0,
+        width: options.sampleRate,
+        height: options.channels,
+        fullWidth: options.sampleFrames,
+        fullHeight: 1,
+        ptsUs: options.ptsUs,
+        payload: options.payload,
+    });
+}
+
+const IMA_STEP_TABLE = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73,
+    80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494,
+    544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499,
+    2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487,
+    12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+] as const;
+
+const IMA_INDEX_TABLE = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8] as const;
+
+export interface ImaAdpcmStatePair {
+    predL: number;
+    idxL: number;
+    predR: number;
+    idxR: number;
+}
+
+/**
+ * 编码单块自包含双声道 4-bit IMA-ADPCM 载荷（8 字节预测头 + N 字节立体声半字节对）。
+ */
+export function encodeImaAdpcmStereoBlock(
+    interleavedStereoPcm16: Int16Array,
+    state: ImaAdpcmStatePair = { predL: 0, idxL: 0, predR: 0, idxR: 0 }
+): Buffer {
+    const frames = Math.floor(interleavedStereoPcm16.length / 2);
+    const out = Buffer.allocUnsafe(8 + frames);
+    out.writeInt16LE(Math.max(-32768, Math.min(32767, state.predL | 0)), 0);
+    out[2] = Math.max(0, Math.min(88, state.idxL | 0));
+    out[3] = 0;
+    out.writeInt16LE(Math.max(-32768, Math.min(32767, state.predR | 0)), 4);
+    out[6] = Math.max(0, Math.min(88, state.idxR | 0));
+    out[7] = 0;
+
+    const encodeOne = (sample: number, isLeft: boolean): number => {
+        let pred = isLeft ? state.predL : state.predR;
+        let idx = isLeft ? state.idxL : state.idxR;
+        const step = IMA_STEP_TABLE[idx];
+        let diff = sample - pred;
+        let code = 0;
+        if (diff < 0) {
+            code = 8;
+            diff = -diff;
+        }
+        let vpdiff = step >> 3;
+        if (diff >= step) {
+            code |= 4;
+            diff -= step;
+            vpdiff += step;
+        }
+        if (diff >= step >> 1) {
+            code |= 2;
+            diff -= step >> 1;
+            vpdiff += step >> 1;
+        }
+        if (diff >= step >> 2) {
+            code |= 1;
+            vpdiff += step >> 2;
+        }
+        pred = (code & 8) !== 0 ? pred - vpdiff : pred + vpdiff;
+        pred = Math.max(-32768, Math.min(32767, pred));
+        idx = Math.max(0, Math.min(88, idx + IMA_INDEX_TABLE[code]));
+        if (isLeft) {
+            state.predL = pred;
+            state.idxL = idx;
+        } else {
+            state.predR = pred;
+            state.idxR = idx;
+        }
+        return code & 0x0f;
+    };
+
+    for (let i = 0; i < frames; i++) {
+        const cL = encodeOne(interleavedStereoPcm16[i * 2], true);
+        const cR = encodeOne(interleavedStereoPcm16[i * 2 + 1], false);
+        out[8 + i] = cL | (cR << 4);
+    }
+    return out;
+}
+
+/**
+ * 解码单块自包含双声道 4-bit IMA-ADPCM 载荷为左右声道 `[-1.0, 1.0]` 浮点数组。
+ */
+export function decodeImaAdpcmStereoBlock(
+    payload: Uint8Array,
+    expectedFrames?: number
+): { left: Float32Array; right: Float32Array } | null {
+    if (payload.byteLength <= 8) {
+        return null;
+    }
+    const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+    let predL = view.getInt16(0, true);
+    let idxL = Math.max(0, Math.min(88, payload[2]));
+    let predR = view.getInt16(4, true);
+    let idxR = Math.max(0, Math.min(88, payload[6]));
+
+    const availFrames = payload.byteLength - 8;
+    const frames =
+        typeof expectedFrames === 'number' && expectedFrames > 0
+            ? Math.min(availFrames, expectedFrames)
+            : availFrames;
+    const left = new Float32Array(frames);
+    const right = new Float32Array(frames);
+
+    for (let i = 0; i < frames; i++) {
+        const packed = payload[8 + i];
+        const codeL = packed & 0x0f;
+        const stepL = IMA_STEP_TABLE[idxL];
+        let vpL = stepL >> 3;
+        if ((codeL & 4) !== 0) vpL += stepL;
+        if ((codeL & 2) !== 0) vpL += stepL >> 1;
+        if ((codeL & 1) !== 0) vpL += stepL >> 2;
+        predL = Math.max(-32768, Math.min(32767, (codeL & 8) !== 0 ? predL - vpL : predL + vpL));
+        idxL = Math.max(0, Math.min(88, idxL + IMA_INDEX_TABLE[codeL]));
+        left[i] = predL / 32768;
+
+        const codeR = (packed >>> 4) & 0x0f;
+        const stepR = IMA_STEP_TABLE[idxR];
+        let vpR = stepR >> 3;
+        if ((codeR & 4) !== 0) vpR += stepR;
+        if ((codeR & 2) !== 0) vpR += stepR >> 1;
+        if ((codeR & 1) !== 0) vpR += stepR >> 2;
+        predR = Math.max(-32768, Math.min(32767, (codeR & 8) !== 0 ? predR - vpR : predR + vpR));
+        idxR = Math.max(0, Math.min(88, idxR + IMA_INDEX_TABLE[codeR]));
+        right[i] = predR / 32768;
+    }
+    return { left, right };
 }
 
 /**
@@ -566,6 +714,13 @@ export interface PcStreamCapturedFrame {
     readonly fullHeight: number;
 }
 
+export interface PcStreamCapturedAudio {
+    readonly adpcm: Buffer;
+    readonly sampleRate: number;
+    readonly channels: number;
+    readonly sampleFrames: number;
+}
+
 export interface StreamServerCallbacks {
     readonly ensureStreamDaemon: () => Promise<NlkDaemonInfo | null>;
     readonly onStreamMeta?: (deviceId: string, meta: NlkStreamMeta) => void;
@@ -574,6 +729,9 @@ export interface StreamServerCallbacks {
         gameOrMcdkPid: number,
         maxHeight: number
     ) => Promise<PcStreamCapturedFrame | null>;
+    readonly capturePcWindowAudio?: (
+        gameOrMcdkPid: number
+    ) => Promise<PcStreamCapturedAudio | null>;
     readonly postPcWindowInput?: (
         gameOrMcdkPid: number,
         command: Record<string, unknown>
@@ -749,8 +907,8 @@ export class NetherLinkStreamServer {
             );
 
             this.activeSockets.add(wsSocket);
+            wsSocket.once('close', () => this.activeSockets.delete(wsSocket));
             if (this.customWsHandler && this.customWsHandler(req, wsSocket, head, parsedUrl)) {
-                wsSocket.once('close', () => this.activeSockets.delete(wsSocket));
                 return;
             }
             const deviceId = (parsedUrl.searchParams.get('device') || '').trim();
@@ -781,6 +939,7 @@ export class NetherLinkStreamServer {
                 quality,
             });
         } catch {
+            this.activeSockets.delete(wsSocket);
             wsSocket.destroy();
         }
     }
@@ -803,12 +962,17 @@ export class NetherLinkStreamServer {
         };
 
         const daemonInfo = await this.callbacks.ensureStreamDaemon();
+        if (this.disposed || wsSocket.destroyed || wsSocket.closed) {
+            this.activeSockets.delete(wsSocket);
+            return;
+        }
         if (!daemonInfo || !daemonInfo.streamCapable) {
             sendWsJson({
                 type: 'error',
                 code: 'daemon_stream_unsupported',
                 message: 'Local nlk daemon does not support streaming yet',
             });
+            this.activeSockets.delete(wsSocket);
             wsSocket.end(encodeWsFrame(0x08, Buffer.alloc(0)));
             return;
         }
@@ -919,7 +1083,11 @@ export class NetherLinkStreamServer {
 
         const forwardStreamChunks = (chunks: readonly ParsedStreamChunk[]) => {
             for (const item of chunks) {
-                if (closed || wsSocket.destroyed) {
+                if (closed) {
+                    return;
+                }
+                if (wsSocket.destroyed) {
+                    cleanup();
                     return;
                 }
                 if (item.kind === 'meta') {
@@ -929,6 +1097,15 @@ export class NetherLinkStreamServer {
                     }
                     sendWsJson({ type: 'meta', meta: item.meta });
                 } else if (item.kind === 'video') {
+                    const codecId = item.packet.length >= 5 ? item.packet[4] : 0;
+                    if (codecId === 4 || codecId === 5) {
+                        // 自包含音频块：背压健康时立即低延迟转发，拥塞时静默丢弃单块防积压且不干扰视频 IDR 参考帧状态
+                        if (wsSocket.writableLength <= 2 * 1024 * 1024) {
+                            wsSocket.write(encodeWsFrame(0x02, item.packet));
+                        }
+                        continue;
+                    }
+
                     const flags = item.packet.length >= 6 ? item.packet[5] : 0;
                     const isConfig = (flags & 0x02) !== 0;
                     const isKeyframe = (flags & 0x01) !== 0;
@@ -1042,12 +1219,15 @@ export class NetherLinkStreamServer {
         }
 
         let targetFps = Math.max(5, Math.min(30, options.fps || 24));
-        let maxHeight = Math.max(180, Math.min(1440, Math.round((options.maxEdge * 9) / 16)));
+        let maxHeight = Math.max(180, Math.min(2160, Math.round((options.maxEdge * 9) / 16)));
         const startedAtMs = Date.now();
         let lastMetaKey = '';
         let closed = false;
         let captureInFlight = false;
+        let audioInFlight = false;
         let timer: NodeJS.Timeout | undefined;
+        let audioTimer: NodeJS.Timeout | undefined;
+        const captureAudioFn = this.callbacks.capturePcWindowAudio;
 
         const cleanup = () => {
             if (closed) {
@@ -1057,6 +1237,10 @@ export class NetherLinkStreamServer {
             if (timer) {
                 clearInterval(timer);
                 timer = undefined;
+            }
+            if (audioTimer) {
+                clearInterval(audioTimer);
+                audioTimer = undefined;
             }
             this.activeSockets.delete(wsSocket);
             if (!wsSocket.destroyed) {
@@ -1164,7 +1348,7 @@ export class NetherLinkStreamServer {
                         }
                         if (cmd.op === 'update' && typeof cmd.max_edge === 'number') {
                             const nextEdge = Math.max(256, Math.min(3840, Math.round(cmd.max_edge)));
-                            maxHeight = Math.max(180, Math.min(1440, Math.round((nextEdge * 9) / 16)));
+                            maxHeight = Math.max(180, Math.min(2160, Math.round((nextEdge * 9) / 16)));
                             void pumpSingleFrame();
                         } else if (cmd.op === 'keyframe') {
                             void pumpSingleFrame();
@@ -1188,5 +1372,47 @@ export class NetherLinkStreamServer {
 
         restartTimer();
         void pumpSingleFrame();
+
+        if (captureAudioFn) {
+            const pumpAudioBurst = async () => {
+                if (closed || audioInFlight || wsSocket.destroyed) {
+                    return;
+                }
+                if (wsSocket.writableLength > 1.5 * 1024 * 1024) {
+                    return;
+                }
+                audioInFlight = true;
+                try {
+                    for (let burst = 0; burst < 4; burst++) {
+                        if (closed || wsSocket.destroyed) {
+                            break;
+                        }
+                        const aud = await captureAudioFn(options.pcPid);
+                        if (!aud || aud.adpcm.length <= 8) {
+                            break;
+                        }
+                        const pkt = encodeNlsvAudioPacket({
+                            codecId: 4,
+                            sampleRate: aud.sampleRate,
+                            channels: aud.channels,
+                            sampleFrames: aud.sampleFrames,
+                            ptsUs: (Date.now() - startedAtMs) * 1000,
+                            payload: aud.adpcm,
+                        });
+                        if (!closed && !wsSocket.destroyed) {
+                            wsSocket.write(encodeWsFrame(0x02, pkt));
+                        }
+                    }
+                } catch {
+                    // 单次音频捕获瞬时异常静默忽略
+                } finally {
+                    audioInFlight = false;
+                }
+            };
+            audioTimer = setInterval(() => {
+                void pumpAudioBurst();
+            }, 14);
+            audioTimer.unref?.();
+        }
     }
 }

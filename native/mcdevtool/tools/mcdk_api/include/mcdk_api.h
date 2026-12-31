@@ -157,6 +157,12 @@ MCDK_API_EXPORT int mcdk_api_viewport_locate_fiducial(
 MCDK_API_EXPORT int mcdk_api_viewport_force_resync(void) MCDK_API_NOEXCEPT;
 
 /*
+ * Poll and consume user button actions clicked on standalone native game window title-bar overlays.
+ * Returns a thread-local UTF-8 JSON array string, e.g. [{"pid":1234,"kind":0,"action":"dock"}] or "[]".
+ */
+MCDK_API_EXPORT const char* mcdk_api_viewport_poll_actions_json(void) MCDK_API_NOEXCEPT;
+
+/*
  * Remove a exited game instance from tracking, gracefully close a running game window (hiding immediately and posting WM_CLOSE),
  * or shut down the viewport worker thread cleanly before DLL unload.
  */
@@ -254,6 +260,22 @@ MCDK_API_EXPORT int mcdk_api_pc_post_input_json(
     unsigned int game_or_mcdk_pid,
     const char*  cmd_json_utf8
 ) MCDK_API_NOEXCEPT;
+
+/*
+ * Poll an IMA-ADPCM encoded stereo audio packet (~20ms) captured from the target PC Minecraft process tree
+ * via Windows WASAPI Process Loopback (falling back to default render endpoint loopback on older Windows builds).
+ * - out_buf / buf_capacity: caller-owned buffer (at least 1024 bytes recommended).
+ * - out_meta: caller-owned int[3] receiving [sample_rate, channels, sample_frames].
+ * Returns encoded byte length (> 0) when an audio packet is ready, 0 if no new audio is available, or < 0 on error.
+ */
+MCDK_API_EXPORT int mcdk_api_pc_capture_audio_adpcm(
+    unsigned int   game_or_mcdk_pid,
+    unsigned char* out_buf,
+    size_t         buf_capacity,
+    int*           out_meta
+) MCDK_API_NOEXCEPT;
+
+MCDK_API_EXPORT void mcdk_api_pc_audio_shutdown(void) MCDK_API_NOEXCEPT;
 
 #if defined(__cplusplus)
 }

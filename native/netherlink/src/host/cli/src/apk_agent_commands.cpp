@@ -241,6 +241,10 @@ json readOfflineApkAgentStatus(const fs::path& home) {
     const std::string token      = cfg.value("token", "");
     const bool        configured = !eps.empty() && !token.empty();
     const std::string rtDir      = cfg.value("runtime_dir", "");
+    const std::string rawJit = cfg.value("jit_mode", "nemc");
+    const std::string jitVal = (rawJit == "multi" || rawJit == "dual")
+                                 ? "multi"
+                                 : (rawJit == "single" ? "single" : "nemc");
     return json{
         {"running", false},
         {"version", NETHERLINK_VERSION},
@@ -251,7 +255,7 @@ json readOfflineApkAgentStatus(const fs::path& home) {
         {"apk_path", cfg.value("apk_path", "")},
         {"angle_dir", cfg.value("angle_dir", "")},
         {"runtime_dir", rtDir.empty() ? pathToUtf8Str(home / "runtime") : rtDir},
-        {"jit_mode", cfg.value("jit_mode", "dual")},
+        {"jit_mode", jitVal},
         {"window_visible", cfg.value("window_visible", false)},
         {"endpoints", eps},
         {"paired_pc", cfg.value("paired_pc", json(nullptr))},
@@ -529,7 +533,7 @@ HumanFormatter apkAgentHumanFormatter() {
         const std::string linkState = link.is_object() ? link.value("state", "idle") : "idle";
         out << "APK Translator: " << devName << " (" << (running ? "daemon running" : "daemon stopped") << ")\n";
         out << "  APK path   : " << data.value("apk_path", "(unconfigured)") << '\n';
-        out << "  JIT mode   : " << data.value("jit_mode", "dual") << '\n';
+        out << "  JIT mode   : " << data.value("jit_mode", "nemc") << '\n';
         out << "  Link state : " << linkState << '\n';
         const json game = data.value("game", json::object());
         if (game.is_object()) {

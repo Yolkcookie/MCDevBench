@@ -53,6 +53,8 @@ endif()
 add_library(nl_guest_dynarmic SHARED cpu.cpp)
 if(NL_COUNTED_TRACES)
     target_compile_definitions(nl_guest_dynarmic PRIVATE NL_COUNTED_TRACES)
+    target_include_directories(nl_guest_dynarmic BEFORE PRIVATE "${overlay}")
+    set_property(SOURCE cpu.cpp APPEND PROPERTY OBJECT_DEPENDS "${overlay}/dynarmic/backend/x64/a64_shared_code_cache.h")
 endif()
 target_compile_features(nl_guest_dynarmic PRIVATE cxx_std_20)
 target_link_libraries(nl_guest_dynarmic PRIVATE dynarmic)
@@ -114,6 +116,7 @@ add_executable(nl_apk_host
     host/input.cpp
     host/textbox.cpp
     host/offline.cpp
+    host/audio.cpp
     host/daemon_bridge.cpp
 )
 target_compile_features(nl_apk_host PRIVATE cxx_std_20)
@@ -140,20 +143,78 @@ target_link_libraries(nl_apk_host PRIVATE
 target_link_options(nl_apk_host PRIVATE /OPT:REF /OPT:ICF)
 set_target_properties(nl_apk_host PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 
+# 显式追踪多语言环境下可能被 Ninja /showIncludes 遗漏的核心头文件依赖
+get_target_property(host_sources nl_apk_host SOURCES)
+set_property(SOURCE ${host_sources} APPEND PROPERTY OBJECT_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/game_clock.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/hotspots.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/trace_profile.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/guest_mutex.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/ndk_mutex.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/runtime.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/guest_worker.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/mappings.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/window.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/input.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/presentation.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/graphics.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/timing.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/audio.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/audio_resampler.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/daemon_bridge.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/cpu_api.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/thread_queries.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/guest_ops.hpp"
+)
+set_property(SOURCE cpu.cpp APPEND PROPERTY OBJECT_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/cpu_api.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/thread_queries.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/guest_ops.hpp"
+)
+set_property(SOURCE host/offline.cpp host/daemon_bridge.cpp APPEND PROPERTY OBJECT_DEPENDS
+    "${CMAKE_CURRENT_BINARY_DIR}/launch.hpp"
+)
+
 if(NETHERLINK_BUILD_TESTS)
     add_executable(nl_apk_host_tests host/test.cpp host/window.cpp host/textbox.cpp)
     target_compile_features(nl_apk_host_tests PRIVATE cxx_std_20)
     target_compile_definitions(nl_apk_host_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
     target_compile_options(nl_apk_host_tests PRIVATE /W4 /EHsc /utf-8)
     target_link_libraries(nl_apk_host_tests PRIVATE nl_apk_files user32 gdi32 advapi32 dwmapi imm32)
-    set_target_properties(nl_apk_host_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+    set_property(SOURCE host/test.cpp APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/host/trace_profile.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/cpu_api.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/host/mappings.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/host/window.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/host/input.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/host/presentation.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/host/textbox.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/host/storage.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/host/audio_resampler.hpp"
+    )
     add_test(NAME netherlink.apk_files COMMAND nl_apk_host_tests)
 
     add_executable(nl_cpu_tests host/cpu_test.cpp host/guest_worker.cpp)
     target_compile_features(nl_cpu_tests PRIVATE cxx_std_20)
     target_compile_definitions(nl_cpu_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    if(NL_COUNTED_TRACES)
+        target_compile_definitions(nl_cpu_tests PRIVATE NL_COUNTED_TRACES)
+    endif()
     target_compile_options(nl_cpu_tests PRIVATE /W4 /EHsc /utf-8)
     target_link_libraries(nl_cpu_tests PRIVATE nl_guest_dynarmic)
-    set_target_properties(nl_cpu_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+    set_property(SOURCE host/cpu_test.cpp APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/atomic_add.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/atomic_cas.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/host/guest_worker.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/host/game_clock.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/host/hotspots.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/host/trace_profile.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/host/guest_mutex.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/host/ndk_mutex.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/cpu_api.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/thread_queries.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/guest_ops.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/host/timing.hpp"
+    )
     add_test(NAME netherlink.apk_cpu COMMAND nl_cpu_tests)
 endif()

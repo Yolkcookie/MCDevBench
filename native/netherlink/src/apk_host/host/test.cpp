@@ -1,5 +1,8 @@
 #include "storage.hpp"
+#include "audio_resampler.hpp"
+#include "guest_mutex.hpp"
 #include "program_cache.hpp"
+#include "trace_profile.hpp"
 #include "silent_packs.hpp"
 #include "mappings.hpp"
 #include "window.hpp"
@@ -7,11 +10,92 @@
 #include "textbox.hpp"
 #include <dwmapi.h>
 #include <array>
+#include <climits>
 #include <iostream>
 
 namespace {
     void check(bool valid) {
         if (!valid) throw std::runtime_error("native APK host regression");
+    }
+
+    void traceProfile() {
+        using namespace apk;
+        const std::filesystem::path file = std::filesystem::temp_directory_path() / "nl-trace-test.bin";
+        TraceProfile                profile;
+        profile.identity = "image1";
+        profile.images.push_back({0x10000, 256, "fixture"});
+        profile.seeds.push_back({0x10000, 0, 20, 1, 18, 2});
+        check(profile.valid() && profile.seeds[0].preferTaken());
+        check(profile.save(file));
+        profile.seeds.clear();
+        check(profile.load(file) && profile.seeds.size() == 1 && profile.seeds[0].taken == 18);
+        profile.seeds[0].taken = 17;
+        check(!profile.seeds[0].preferTaken());
+        profile.seeds[0].pc += 2;
+        check(!profile.valid());
+        profile.seeds[0].pc = 0x10100;
+        check(!profile.valid());
+        profile.identity = "other";
+        check(!profile.load(file) && profile.seeds.empty());
+        profile.identity = "image1";
+        std::ofstream(file, std::ios::binary) << "corrupt";
+        check(!profile.load(file));
+        check(TraceProfile::forward(0xb4000060) == 3 && TraceProfile::forward(0x36000060) == 3);
+        check(!TraceProfile::forward(0x54ffffe1) && !TraceProfile::forward(0x5400006e));
+        std::error_code ec;
+        std::filesystem::remove(file, ec);
+    }
+
+    void guestMutexes128() {
+        using namespace apk;
+        GuestMutexes locks;
+        constexpr uint64_t m1 = 0x40001000ULL;
+        constexpr uint64_t m2 = 0x40001008ULL;
+
+        // 512 分槽快速路径：加锁、同线程重入、跨线程忙冲突、无等待者解锁
+        check(locks.fast(m1, 1, false, true) == GuestMutexes::Result::success);
+        check(locks.fast(m1, 1, false, true) == GuestMutexes::Result::success);
+        check(locks.fast(m1, 2, false, true) == GuestMutexes::Result::busy);
+        check(locks.fast(m1, 1, true, true) == GuestMutexes::Result::success);
+        check(locks.fast(m1, 1, true, true) == GuestMutexes::Result::success);
+
+        // whileIdle 仅在目标锁完全空闲时放行
+        bool ran = false;
+        check(locks.whileIdle(m1, true, [&]() noexcept {
+            ran = true;
+            return true;
+        }));
+        check(ran);
+
+        // 超过 32 线程的 128 位等待图（覆盖低 64 位边界 63 与高 64 位 64/95/127）
+        check(locks.acquire(m2, 1, true));
+        check(!locks.acquire(m2, 95, true));
+        check(!locks.acquire(m2, 64, true));
+        check(!locks.acquire(m2, 63, true));
+        check(!locks.acquire(m2, 127, true));
+        // 有等待者时解锁必须退回慢路径通知调度器唤醒
+        check(locks.fast(m2, 1, true, true) == GuestMutexes::Result::defer);
+        auto w1 = locks.release(m2, 1);
+        check(w1 && *w1 == 63);
+        check(locks.acquire(m2, 63, true));
+        auto w2 = locks.release(m2, 63);
+        check(w2 && *w2 == 64);
+        check(locks.acquire(m2, 64, true));
+        auto w3 = locks.release(m2, 64);
+        check(w3 && *w3 == 95);
+        check(locks.acquire(m2, 95, true));
+        auto w4 = locks.release(m2, 95);
+        check(w4 && *w4 == 127);
+        check(locks.acquire(m2, 127, true));
+        check(!locks.release(m2, 127).has_value());
+
+        // reacquire 验证条件变量唤醒后的非入队试探与成功清零
+        uint64_t pending = m2;
+        check(locks.acquire(m2, 2, true));
+        check(!locks.reacquire(pending, 70, false) && pending == m2);
+        check(!locks.release(m2, 2).has_value());
+        check(locks.reacquire(pending, 70, true) && pending == 0);
+        check(!locks.release(m2, 70).has_value());
     }
 
     void programCache() {
@@ -113,6 +197,42 @@ namespace {
         }
         check(rejected);
     }
+    void audioResamplerAndSymbols() {
+        using namespace apk;
+        check(audio_detail::isAAudioSymbolName("AAudio_createStreamBuilder"));
+        check(audio_detail::isAAudioSymbolName("AAudioStream_requestStart"));
+        check(audio_detail::isAAudioSymbolName("__nl_aaudio_pump_loop"));
+        check(!audio_detail::isAAudioSymbolName("eglSwapBuffers"));
+
+        // 48000 Hz 立体声 Float -> 44100 Hz 立体声 Pcm16 重采样
+        std::vector<float> srcF32(512U * 2U, 0.0f);
+        for (uint32_t i = 0; i < 512U; ++i) {
+            const float v       = 0.5f * std::sin(float(i) * 0.1f);
+            srcF32[i * 2U]      = v;
+            srcF32[i * 2U + 1U] = -v;
+        }
+        std::vector<int16_t> outI16(441U * 2U, 0);
+        check(audio_detail::convertPcmPreview(
+            48000, 2, 2, reinterpret_cast<const uint8_t*>(srcF32.data()), 512U,
+            44100, 2, 2, reinterpret_cast<uint8_t*>(outI16.data()), 441U
+        ));
+        int32_t peak = 0;
+        for (int16_t s : outI16) peak = std::max<int32_t>(peak, std::abs(int(s)));
+        check(peak > 12000 && peak < 20000);
+
+        // 48000 Hz 立体声 I16 -> 16000 Hz 单声道 Pcm16 缩混（蓝牙免提设备兼容）
+        std::vector<int16_t> srcI16(256U * 2U, 0);
+        for (uint32_t i = 0; i < 256U; ++i) {
+            srcI16[i * 2U]      = 20000;
+            srcI16[i * 2U + 1U] = 10000;
+        }
+        std::vector<int16_t> outMono(160U, 0);
+        check(audio_detail::convertPcmPreview(
+            48000, 2, 1, reinterpret_cast<const uint8_t*>(srcI16.data()), 256U,
+            16000, 1, 2, reinterpret_cast<uint8_t*>(outMono.data()), 160U
+        ));
+        check(outMono[80] > 14500 && outMono[80] < 15500);
+    }
     void gameControls() {
         using namespace apk;
         check(
@@ -120,6 +240,25 @@ namespace {
             && Window::keyCode('D') == 32
         );
         check(Window::keyCode(VK_ESCAPE) == 111 && Window::keyCode(VK_SPACE) == 62 && Window::keyCode(VK_SHIFT) == 59);
+        check(Window::keyCode(VK_MENU) == 57 && Window::keyCode(VK_LMENU) == 57 && Window::keyCode(VK_RMENU) == 58);
+        // 验证打开背包/聊天/暂停等全屏菜单时的短窗口串行保护与无符号回绕
+        GameInput controls;
+        controls.gameplay(true);
+        controls.beginKey(Window::keyCode('W'), 42);
+        check(controls.canPair(42));
+        for (unsigned key : {unsigned('E'), unsigned('T'), unsigned(VK_OEM_2), unsigned(VK_ESCAPE)}) {
+            controls.beginKey(Window::keyCode(key), 42);
+            check(!controls.canPair(42));
+            check(!controls.canPair(42 + GameInput::uiTransitionHoldSwaps - 1));
+            check(controls.canPair(42 + GameInput::uiTransitionHoldSwaps));
+            controls.beginKey(Window::keyCode(key), 200);
+            controls.gameplay(false);
+            check(!controls.canPair(400));
+            controls.gameplay(true);
+            check(controls.canPair(201));
+        }
+        controls.beginKey(Window::keyCode('E'), UINT_MAX - 10);
+        check(!controls.canPair(0) && controls.canPair(GameInput::uiTransitionHoldSwaps));
         InputQueue queue;
         queue.push({Input::move, 0, 0, false, true, 3, -9});
         queue.push({Input::move, 0, 0, false, true, 5, 4});
@@ -169,6 +308,13 @@ namespace {
         check(screen.scaled());
         screen.viewport(0, 0, 2880, 1659);
         check(!screen.scaled());
+        // 非 16:9 奇数高度视口下，引擎采纳精确尺寸或 1px 偶数对齐画布后均应消除黑边
+        screen.resize(980, 609);
+        check(screen.scaled() && screen.bottom > 0);
+        screen.viewport(0, 0, 980, 608);
+        check(screen.canvasWidth == 980 && screen.canvasHeight == 608 && screen.drawHeight >= 608 && screen.bottom <= 1);
+        screen.viewport(0, 0, 980, 609);
+        check(!screen.scaled() && screen.left == 0 && screen.bottom == 0);
         screen.resize(1920, 720);
         check(screen.left > 0 && screen.bottom == 0);
     }
@@ -313,10 +459,13 @@ int main(int argc, char** argv) {
             return 0;
         }
         check(argc == 1);
+        traceProfile();
+        guestMutexes128();
         programCache();
         gameControls();
         textBox();
         soundCatalog();
+        audioResamplerAndSymbols();
         // Large PROT_NONE reservations cost no backing memory. Splitting one with
         // MAP_FIXED must not free the adjacent reservations or lose protected data.
         Mappings mappings;
@@ -387,17 +536,53 @@ int main(int argc, char** argv) {
                 check(pyFile && !pyFile->directory);
                 const string scriptText = "X = 42\n";
                 pyFile->data.assign(scriptText.begin(), scriptText.end());
-                pyFile->dirty = true;
+                pyFile->markFullRewrite();
                 pyFile->flush();
                 auto reloaded = disk->find("/data/files/mod/main.py");
                 check(reloaded && !reloaded->loaded && reloaded->diskSize == scriptText.size() && reloaded->mtime > 0);
                 reloaded->load();
                 check(reloaded->data == Bytes(scriptText.begin(), scriptText.end()));
+
+                // 验证增量脏区间原地 flush（覆写中间区间、尾部追加、以及缩短截断全量重写）
+                auto logFile = disk->create("/data/files/mod/wal.log", false);
+                check(logFile && !logFile->directory);
+                const string initWal = "0123456789";
+                logFile->data.assign(initWal.begin(), initWal.end());
+                logFile->markFullRewrite();
+                logFile->flush();
+                // 局部覆写 [3, 6) -> "ABC"
+                logFile->data[3] = 'A';
+                logFile->data[4] = 'B';
+                logFile->data[5] = 'C';
+                logFile->markDirtyRange(3, 3);
+                logFile->flush();
+                // 尾部追加 [10, 13) -> "XYZ"
+                logFile->data.push_back('X');
+                logFile->data.push_back('Y');
+                logFile->data.push_back('Z');
+                logFile->markDirtyRange(10, 3);
+                logFile->flush();
+                auto walReload = disk->find("/data/files/mod/wal.log");
+                check(walReload && walReload->diskSize == 13);
+                walReload->load();
+                const string expectedWal = "012ABC6789XYZ";
+                check(walReload->data == Bytes(expectedWal.begin(), expectedWal.end()));
+                // 缩短截断校验
+                walReload->data.resize(5);
+                walReload->markFullRewrite();
+                walReload->flush();
+                auto walTrunc = disk->find("/data/files/mod/wal.log");
+                check(walTrunc && walTrunc->diskSize == 5);
+                walTrunc->load();
+                const string expectedTrunc = "012AB";
+                check(walTrunc->data == Bytes(expectedTrunc.begin(), expectedTrunc.end()));
+                check(disk->remove("/data/files/mod/wal.log"));
+
                 check(disk->rename("/data/files/mod/main.py", "/data/files/mod/renamed.py"));
                 check(!disk->find("/data/files/mod/main.py") && disk->find("/data/files/mod/renamed.py"));
                 check(disk->remove("/data/files/mod/renamed.py") && disk->remove("/data/files/mod"));
 
-                // 验证模组资源包下的音频定义清单在内存中静默虚拟为 "{}" 且不污染磁盘原文件
+                // 验证默认音频启用模式下完整读取模组音频定义清单，且显式开启静音模式时在内存中虚拟为 "{}"
                 const auto hostSoundDef =
                     diskRoot / "data/files/games/com.netease/resource_packs/rp1/sounds/sound_definitions.json";
                 std::filesystem::create_directories(hostSoundDef.parent_path(), ec);
@@ -406,8 +591,15 @@ int main(int argc, char** argv) {
                     std::ofstream out(hostSoundDef, std::ios::binary | std::ios::trunc);
                     out.write(rawSoundJson.data(), static_cast<std::streamsize>(rawSoundJson.size()));
                 }
-                auto silentSound =
+                auto realSound =
                     disk->find("/data/files/games/com.netease/resource_packs/rp1/sounds/sound_definitions.json");
+                check(realSound && !realSound->loaded && realSound->diskSize == rawSoundJson.size());
+                realSound->load();
+                check(realSound->data == Bytes(rawSoundJson.begin(), rawSoundJson.end()));
+
+                auto mutedDisk = diskStorage(source, diskRoot, true);
+                auto silentSound =
+                    mutedDisk->find("/data/files/games/com.netease/resource_packs/rp1/sounds/sound_definitions.json");
                 check(silentSound && silentSound->loaded && silentSound->diskSize == 2
                       && silentSound->data == Bytes{'{', '}'});
                 check(std::filesystem::file_size(hostSoundDef, ec) == rawSoundJson.size());

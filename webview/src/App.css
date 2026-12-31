@@ -3373,6 +3373,68 @@ button.mod-review-status:disabled {
   opacity: 0.65;
 }
 
+.game-path-translator-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.game-path-stop-translator-btn {
+  width: auto;
+  flex: 0 0 auto;
+  padding-right: 6px;
+}
+
+.game-path-jit-tabs {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: inline-grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 2px;
+  padding: 2px;
+  border-radius: 5px;
+  background-color: color-mix(in srgb, var(--vscode-input-background, #1e1e1e) 82%, transparent);
+  border: 1px solid color-mix(in srgb, var(--control-border, rgba(128, 128, 128, 0.35)) 80%, transparent);
+}
+
+.game-path-jit-tab {
+  min-width: 0;
+  height: 24px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 3.5px;
+  background: transparent;
+  color: var(--vscode-descriptionForeground);
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.game-path-jit-tab:hover:not(:disabled):not(.is-active) {
+  color: var(--vscode-foreground);
+  background-color: var(--vscode-list-hoverBackground);
+}
+
+.game-path-jit-tab.is-active {
+  color: var(--vscode-button-foreground, #ffffff);
+  background-color: var(--vscode-button-background, #0078d4);
+  font-weight: 600;
+}
+
+.game-path-jit-tab:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .game-path-option:hover,
 .game-path-option.active {
   background-color: var(--vscode-list-hoverBackground);
@@ -3519,11 +3581,10 @@ button.mod-review-status:disabled {
 
 .inline-log-session-tabs {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
   margin-bottom: 8px;
-  overflow-x: auto;
-  padding-bottom: 2px;
 }
 
 .inline-log-session-tab {
@@ -5103,6 +5164,12 @@ body.vscode-high-contrast .nl-device-refresh-select {
   flex: 0 0 61px;
 }
 
+.nl-stream-mini-dropdown.is-res-dropdown {
+  width: auto;
+  min-width: 61px;
+  flex: 0 0 auto;
+}
+
 .nl-stream-mini-dropdown .number-select-trigger {
   height: 24px;
   min-height: 24px;
@@ -5140,7 +5207,8 @@ body.vscode-high-contrast .nl-device-refresh-select {
     width: 100%;
   }
 
-  .nl-stream-mini-dropdown {
+  .nl-stream-mini-dropdown,
+  .nl-stream-mini-dropdown.is-res-dropdown {
     flex: 1 1 0;
     width: auto;
     min-width: 0;
@@ -5343,4 +5411,16 @@ body.vscode-high-contrast .nl-device-refresh-select {
   flex: 0 0 96px;
   font-family: var(--vscode-editor-font-family, monospace);
   letter-spacing: 1px;
+}
+
+.nl-emu-launch-btn.is-confirming,
+.game-path-option.is-stop-action.is-confirming {
+  font-weight: 650;
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: -1px;
+}
+
+.game-path-option.is-stop-action.is-confirming {
+  background-color: color-mix(in srgb, var(--vscode-errorForeground, #e5534b) 20%, var(--vscode-list-hoverBackground));
+  color: var(--vscode-errorForeground, #f48771);
 }

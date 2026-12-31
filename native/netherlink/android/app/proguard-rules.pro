@@ -19,6 +19,9 @@
 # 它继承 dev 版的 MainActivity，覆盖的方法由 dev 版的代码调用。整个包原样保留
 -keep class dev.netherlink.game.** { *; }
 
+# :game 进程内拦截 FMOD AudioTrack Java 输出（引擎原生代码通过 JNI 按名字反射调用 init / write / close）
+-keep class org.fmod.AudioDevice { *; }
+
 # dev 版引擎 nativeJsCall 的回调契约：引擎的原生代码按名字调用 Callback.Result / Reject（Java 侧看不到调用）
 -keep class com.facebook.react.bridge.Callback { *; }
 -keep interface com.facebook.react.bridge.Callback$Listener { *; }

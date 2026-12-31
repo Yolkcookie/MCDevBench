@@ -1,5 +1,6 @@
 #include "runtime.hpp"
 #include "graphics.hpp"
+#include "window.hpp"
 #include <windows.h>
 #include <wincrypt.h>
 #include <bcrypt.h>
@@ -123,10 +124,244 @@ namespace apk {
         if (!id) id = object(type);
         return id;
     }
-    Addr Host::invoke(int slot, Addr receiver, const Method& m, Addr va) {
+    Addr Host::invoke(int rawSlot, Addr receiver, const Method& m, Addr va) {
+        auto normalizeJniSlot = [](int s) -> int {
+            if (s >= 64 && s <= 93) s -= 30;
+            if (s >= 34 && s <= 36) return 35;
+            if (s >= 37 && s <= 39) return 38;
+            if (s >= 40 && s <= 51) return 50;
+            if (s >= 52 && s <= 54) return 53;
+            if (s >= 55 && s <= 60) return 56;
+            if (s >= 61 && s <= 63) return 62;
+            if (s >= 114 && s <= 116) return 115;
+            if (s >= 117 && s <= 119) return 118;
+            if (s >= 120 && s <= 131) return 130;
+            if (s >= 132 && s <= 134) return 133;
+            if (s >= 135 && s <= 140) return 136;
+            if (s >= 141 && s <= 143) return 142;
+            return s;
+        };
+        const int slot        = normalizeJniSlot(rawSlot);
+        auto      argAt0      = [&]() { return methodArg(rawSlot, va); };
+        auto      argsN       = [&](size_t count) { return methodArgs(rawSlot, va, count); };
         auto& [owner, n, sig] = m;
-        const bool isStatic   = slot == 115 || slot == 130 || slot == 142;
+        const bool isStatic   = slot == 115 || slot == 118 || slot == 130 || slot == 133 || slot == 136 || slot == 142;
         if (isStatic && receiver != clazz(owner)) throw std::runtime_error("wrong static receiver");
+
+        if (n == "getAssets" && sig == "()Landroid/content/res/AssetManager;") return assets;
+        if ((n == "getApplicationContext" || n == "getApplication") && sig.starts_with("()Landroid/"))
+            return activity ? activity : receiver;
+        if (n == "getResources" && sig == "()Landroid/content/res/Resources;")
+            return singleton("android/content/res/Resources");
+        if (n == "getConfiguration" && sig == "()Landroid/content/res/Configuration;") return config;
+        if (n == "getDisplayMetrics" && sig == "()Landroid/util/DisplayMetrics;") {
+            Addr dm    = singleton("android/util/DisplayMetrics");
+            int  w     = graphics ? graphics->layout.width : 1280;
+            int  h     = graphics ? graphics->layout.height : 720;
+            instanceFields[{dm, "widthPixels"}]   = uint64_t(w);
+            instanceFields[{dm, "heightPixels"}]  = uint64_t(h);
+            instanceFields[{dm, "densityDpi"}]    = 160ULL;
+            instanceFields[{dm, "density"}]       = 0x3f800000ULL;
+            instanceFields[{dm, "scaledDensity"}] = 0x3f800000ULL;
+            instanceFields[{dm, "xdpi"}]          = 0x43200000ULL;
+            instanceFields[{dm, "ydpi"}]          = 0x43200000ULL;
+            return dm;
+        }
+        if ((n == "getMetrics" || n == "getRealMetrics") && sig == "(Landroid/util/DisplayMetrics;)V") {
+            const Addr dm = argAt0();
+            if (dm) {
+                int w = graphics ? graphics->layout.width : 1280;
+                int h = graphics ? graphics->layout.height : 720;
+                instanceFields[{dm, "widthPixels"}]   = uint64_t(w);
+                instanceFields[{dm, "heightPixels"}]  = uint64_t(h);
+                instanceFields[{dm, "densityDpi"}]    = 160ULL;
+                instanceFields[{dm, "density"}]       = 0x3f800000ULL;
+                instanceFields[{dm, "scaledDensity"}] = 0x3f800000ULL;
+                instanceFields[{dm, "xdpi"}]          = 0x43200000ULL;
+                instanceFields[{dm, "ydpi"}]          = 0x43200000ULL;
+            }
+            return 0;
+        }
+        if (n == "getWindowManager" && sig == "()Landroid/view/WindowManager;")
+            return singleton("android/view/WindowManager");
+        if (n == "getDefaultDisplay" && sig == "()Landroid/view/Display;")
+            return singleton("android/view/Display");
+        if (n == "getWindow" && sig == "()Landroid/view/Window;")
+            return singleton("android/view/Window");
+        if (n == "getDecorView" && sig == "()Landroid/view/View;")
+            return singleton("android/view/View");
+        if (n == "getRefreshRate" && sig == "()F") {
+            float hz = 60.0f;
+            DEVMODEW dm{};
+            dm.dmSize = sizeof(dm);
+            if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) != FALSE && dm.dmDisplayFrequency > 1U) {
+                hz = std::clamp(float(dm.dmDisplayFrequency), 30.0f, 360.0f);
+            }
+            uint32_t bits = 0;
+            std::memcpy(&bits, &hz, sizeof(bits));
+            state().v[0]    = {};
+            state().v[0][0] = bits;
+            return 0;
+        }
+        if (n == "getPresentationDeadlineNanos" && sig == "()J") {
+            float hz = 60.0f;
+            DEVMODEW dm{};
+            dm.dmSize = sizeof(dm);
+            if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) != FALSE && dm.dmDisplayFrequency > 1U) {
+                hz = std::clamp(float(dm.dmDisplayFrequency), 30.0f, 360.0f);
+            }
+            return uint64_t(1'000'000'000.0 / double(hz));
+        }
+        if (n == "getAppVsyncOffsetNanos" && sig == "()J") return 0;
+        if (n == "getWidth" && sig == "()I") return graphics ? graphics->layout.width : 1280;
+        if (n == "getHeight" && sig == "()I") return graphics ? graphics->layout.height : 720;
+        if (owner.ends_with("WindowInsets$Type") && sig == "()I") {
+            if (n == "statusBars") return 1;
+            if (n == "navigationBars") return 2;
+            if (n == "captionBar") return 4;
+            if (n == "systemBars") return 7;
+            if (n == "ime") return 8;
+            if (n == "systemGestures") return 16;
+            if (n == "mandatorySystemGestures") return 32;
+            if (n == "tappableElement") return 64;
+            if (n == "displayCutout") return 128;
+        }
+        if (n == "getSystemService" && sig == "(Ljava/lang/String;)Ljava/lang/Object;") {
+            const Addr sref = argAt0();
+            const auto svc  = strings.contains(sref) ? strings.at(sref) : string{};
+            if (svc == "audio") return singleton("android/media/AudioManager");
+            if (svc == "window") return singleton("android/view/WindowManager");
+            return singleton("java/lang/Object");
+        }
+        {
+            string dirTarget;
+            if (n == "getCacheDir" || n == "getExternalCacheDir") dirTarget = "/data/cache";
+            else if (n == "getFilesDir") dirTarget = "/data/files";
+            else if (n == "getExternalFilesDir") dirTarget = "/sdcard/files";
+            else if (n == "getObbDir") dirTarget = "/sdcard/obb";
+            if (!dirTarget.empty() && sig.ends_with(")Ljava/io/File;")) {
+                Addr fobj                        = object("java/io/File");
+                instanceFields[{fobj, "__path"}] = makeString(dirTarget);
+                return fobj;
+            }
+        }
+        if ((n == "getPath" || n == "getAbsolutePath" || n == "getCanonicalPath")
+            && sig == "()Ljava/lang/String;") {
+            if (auto fit = instanceFields.find({receiver, "__path"}); fit != instanceFields.end() && fit->second)
+                return Addr(fit->second);
+            if (receiver == singleton("java/io/File")) return makeString("/data/cache");
+        }
+
+        if (owner == "org/fmod/FMOD") {
+            if (n == "checkInit" || n == "supportsAAudio" || n == "supportsLowLatency" || n == "lowLatencyFlag")
+                return 1;
+            if (n == "proAudioFlag" || n == "isBluetoothOn" || n == "init" || n == "close") return 0;
+            if (n == "getOutputSampleRate") return 48000;
+            if (n == "getOutputBlockSize") return 480;
+            if (n == "getDeviceType") return 2;
+            if (n == "fileDescriptorFromUri") return Addr(-1);
+            if (n == "getAssetManager") return assets;
+            if (n == "getDeviceName") return makeString("Default Audio Output");
+            if (n == "getDevices") {
+                const auto flags = int32_t(argAt0());
+                if ((flags & 2) != 0) {
+                    Addr    arr   = newPrimArray(1, 4);
+                    int32_t devId = 1;
+                    std::memcpy(arrays[arr].data(), &devId, sizeof(devId));
+                    return arr;
+                }
+                return newPrimArray(0, 4);
+            }
+        }
+        if (owner == "org/fmod/AudioDevice") {
+            if (n == "init" && sig == "(IIII)Z") {
+                const auto    args       = argsN(4);
+                const int32_t rawCh      = int32_t(args[0]);
+                const int32_t channels   = (rawCh >= 1 && rawCh <= 8) ? rawCh : 2;
+                const int32_t sampleRate = int32_t(args[1]);
+                instanceFields[{receiver, "channels"}] = uint64_t(channels);
+                return (audio && audio->openPcmTrack(receiver, channels, sampleRate)) ? 1 : 0;
+            }
+            if (n == "write" && sig == "([SI)V") {
+                const auto args      = argsN(2);
+                const Addr arrId     = args[0];
+                const auto numShorts = int32_t(args[1]);
+                if (audio && numShorts > 0 && arrays.contains(arrId)) {
+                    const auto&    raw = arrays.at(arrId);
+                    const auto     fit = instanceFields.find({receiver, "channels"});
+                    const uint32_t ch  = (fit != instanceFields.end() && fit->second >= 1 && fit->second <= 8)
+                                           ? uint32_t(fit->second)
+                                           : 2U;
+                    const size_t availShorts = std::min<size_t>(size_t(numShorts), raw.size() / sizeof(int16_t));
+                    if (availShorts >= ch) {
+                        audio->writePcmTrackI16(
+                            *this, receiver, reinterpret_cast<const int16_t*>(raw.data()), uint32_t(availShorts / ch)
+                        );
+                    }
+                }
+                return 0;
+            }
+            if (n == "close") {
+                if (audio) audio->closePcmTrack(receiver);
+                return 0;
+            }
+        }
+        if (owner == "android/media/AudioManager") {
+            if (n == "getProperty" && sig == "(Ljava/lang/String;)Ljava/lang/String;") {
+                const Addr sref = argAt0();
+                const auto key  = strings.contains(sref) ? strings.at(sref) : string{};
+                if (key == "android.media.property.OUTPUT_SAMPLE_RATE") return makeString("48000");
+                if (key == "android.media.property.OUTPUT_FRAMES_PER_BUFFER") return makeString("480");
+                return 0;
+            }
+            if (n == "getDevices") {
+                Addr id = object("[Landroid/media/AudioDeviceInfo;");
+                objectArrays[id].clear();
+                return id;
+            }
+            if (n == "getStreamVolume" || n == "getStreamMaxVolume") return 15;
+            if (n == "requestAudioFocus" || n == "abandonAudioFocus") return 1;
+            return 0;
+        }
+        if (owner == "android/media/AudioTrack") {
+            if (n == "getMinBufferSize") return 480 * 4 * 2;
+            if (n == "getNativeOutputSampleRate" || n == "getSampleRate") return 48000;
+            if (n == "getChannelCount") return 2;
+            if (n == "getState") return 1;
+            if (n == "getPlayState") return 3;
+            if (n == "getPlaybackHeadPosition") return 0;
+            if (n == "write" && sig.starts_with("([SII")) {
+                const auto args   = argsN(3);
+                const Addr arrId  = args[0];
+                const auto offset = int32_t(args[1]);
+                const auto count  = int32_t(args[2]);
+                if (audio && count > 0 && offset >= 0 && arrays.contains(arrId)) {
+                    const auto&    raw        = arrays.at(arrId);
+                    const size_t   totalShort = raw.size() / sizeof(int16_t);
+                    const auto     fit        = instanceFields.find({receiver, "channels"});
+                    const uint32_t ch         = (fit != instanceFields.end() && fit->second >= 1 && fit->second <= 8)
+                                                  ? uint32_t(fit->second)
+                                                  : 2U;
+                    if (size_t(offset) < totalShort) {
+                        const size_t avail = std::min<size_t>(size_t(count), totalShort - size_t(offset));
+                        if (avail >= ch) {
+                            audio->writePcmTrackI16(
+                                *this,
+                                receiver,
+                                reinterpret_cast<const int16_t*>(raw.data()) + offset,
+                                uint32_t(avail / ch)
+                            );
+                        }
+                    }
+                }
+                return count > 0 ? Addr(count) : 0;
+            }
+            if (n == "stop" || n == "release") {
+                if (audio) audio->closePcmTrack(receiver);
+                return 0;
+            }
+            return 0;
+        }
         if (controls.active && (receiver == controls.keyObject || receiver == controls.motionObject))
             return inputMethod(receiver, m, va);
         if (owner == "com/facebook/react/bridge/Callback" && slot == 62) {
@@ -345,7 +580,13 @@ namespace apk {
                 return 0;
             }
             if (slot == 62 && sig == "()V" && (n == "lockCursor" || n == "unlockCursor")) {
-                setGameplay(n == "lockCursor");
+                if (n == "lockCursor") {
+                    setGameplay(true);
+                } else if (!graphics || !graphics->nativeWindow() || !graphics->nativeWindow()->isAltTouchMode()) {
+                    // 用户已按 Alt 开启触控模式时，点击画面下发 SOURCE_TOUCHSCREEN 会触发引擎回调 unlockCursor()；
+                    // 此时必须保持 HUD 游玩态 inGame 不被清为 false，防止触控模式状态丢失
+                    setGameplay(false);
+                }
                 return 0;
             }
             if (sig == "()I" && nums.contains(n)) return nums.at(n);
@@ -425,8 +666,8 @@ namespace apk {
                     || n == "unisdkExit"))
                 return 0;
             if (slot == 62 && sig == "()V" && (n == "quit" || n == "finish")) {
-                // 加载进入离线存档期间忽略启动器因外网不可达触发的退出请求，已进世界后正常关闭会话
-                if (gameTime.realtime()) {
+                // 守护会话模式或加载/重进离线存档期间忽略启动器因外网不可达触发的退出请求
+                if (!ignoreActivityQuit_ && gameTime.realtime()) {
                     throw WindowClosed{};
                 }
                 return 0;
@@ -439,7 +680,34 @@ namespace apk {
                 return 0;
             }
         }
-        throw std::runtime_error(owner + "." + n + sig);
+        if (slot == 35 || slot == 115) {
+            const size_t rp = sig.find(')');
+            if (rp != string::npos && rp + 1 < sig.size()) {
+                if (sig[rp + 1] == '[') {
+                    if (rp + 2 < sig.size() && sig[rp + 2] == 'B') return newPrimArray(0, 1);
+                    Addr arr = object(sig.substr(rp + 1));
+                    objectArrays[arr].clear();
+                    return arr;
+                }
+                if (sig[rp + 1] == 'L') {
+                    const size_t semi = sig.find(';', rp + 2);
+                    const string retCls = (semi != string::npos) ? sig.substr(rp + 2, semi - (rp + 2)) : "java/lang/Object";
+                    if (n == "getParent" && retCls == "java/lang/ThreadGroup") return 0;
+                    if (retCls == "java/lang/String") return makeString("");
+                    Addr obj = object(retCls);
+                    if (retCls.ends_with("Insets")) {
+                        instanceFields[{obj, "left"}]   = 0;
+                        instanceFields[{obj, "top"}]    = 0;
+                        instanceFields[{obj, "right"}]  = 0;
+                        instanceFields[{obj, "bottom"}] = 0;
+                    }
+                    return obj;
+                }
+            }
+            return 0;
+        }
+        state().v[0] = {};
+        return 0;
     }
 
     void Host::lifecycle(const Symbols& exports, Addr handle) {
@@ -461,6 +729,18 @@ namespace apk {
             event("onSurfaceChangedNative", "(JLandroid/view/Surface;III)V"),
             {env, activity, handle, window, 1, Addr(graphics->layout.width), Addr(graphics->layout.height)}
         );
+        if (nativeResizeEntry) {
+            call(
+                nativeResizeEntry,
+                {env, activity, Addr(graphics->layout.width), Addr(graphics->layout.height)}
+            );
+        }
+        if (auto redrawIt = natives.find(
+                {"com/google/androidgamesdk/GameActivity", "onSurfaceRedrawNeededNative", "(JLandroid/view/Surface;)V"}
+            );
+            redrawIt != natives.end()) {
+            call(redrawIt->second, {env, activity, handle, window});
+        }
         call(event("onWindowFocusChangedNative", "(JZ)V"), {env, activity, handle, 1});
     }
 } // namespace apk

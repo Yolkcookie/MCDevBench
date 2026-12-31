@@ -327,6 +327,54 @@ namespace {
         return std::min(distEyeCut, distSlash);
     }
 
+    /**
+     * 计算重进存档刷新图标（顺时针开口圆弧 + 右上角双翼箭头，Round Cap）的有向距离场（SDF）。
+     */
+    float signedDistReloadIcon(float px, float py, float cx, float cy, float radius, float halfStroke, float scale) {
+        const float dx = px - cx;
+        const float dy = py - cy;
+
+        // 开口位于右上象限（中心角约 +42°，半开口角约 38°）
+        constexpr float kGapCenter = 0.73f;
+        constexpr float kGapHalf   = 0.66f;
+        const float ang            = std::atan2(dx, -dy); // 0 为正上方，顺时针为正
+        float diff                 = ang - kGapCenter;
+        while (diff > 3.14159265f) diff -= 6.2831853f;
+        while (diff < -3.14159265f) diff += 6.2831853f;
+
+        float distArcCenter = 0.0f;
+        if (std::fabs(diff) >= kGapHalf) {
+            distArcCenter = std::fabs(std::hypot(dx, dy) - radius);
+        } else {
+            const float a1 = kGapCenter - kGapHalf;
+            const float a2 = kGapCenter + kGapHalf;
+            const float d1 = std::hypot(dx - radius * std::sin(a1), dy + radius * std::cos(a1));
+            const float d2 = std::hypot(dx - radius * std::sin(a2), dy + radius * std::cos(a2));
+            distArcCenter  = std::min(d1, d2);
+        }
+        const float distArc = distArcCenter - halfStroke;
+
+        // 在开口上沿端点（顺时针圆弧抵达处 a1）绘制顺时针切向双翼箭头
+        const float tipAng = kGapCenter - kGapHalf + 0.12f;
+        const float tipX   = radius * std::sin(tipAng);
+        const float tipY   = -radius * std::cos(tipAng);
+        const float tanX   = std::cos(tipAng);
+        const float tanY   = std::sin(tipAng);
+        const float nrmX   = -tanY;
+        const float nrmY   = tanX;
+        const float wingL  = 3.05f * scale;
+        const float wingW  = 2.25f * scale;
+
+        const float w1x = tipX - tanX * wingL + nrmX * wingW;
+        const float w1y = tipY - tanY * wingL + nrmY * wingW;
+        const float w2x = tipX - tanX * wingL - nrmX * wingW;
+        const float w2y = tipY - tanY * wingL - nrmY * wingW;
+
+        const float distWing1 = distPointToSegment(dx, dy, tipX, tipY, w1x, w1y) - halfStroke;
+        const float distWing2 = distPointToSegment(dx, dy, tipX, tipY, w2x, w2y) - halfStroke;
+        return std::min({distArc, distWing1, distWing2});
+    }
+
     void blendPremultiplied(uint32_t& dst, uint8_t sr, uint8_t sg, uint8_t sb, float alpha01) {
         const float a = std::clamp(alpha01, 0.0f, 1.0f);
         if (a <= 0.001f) {
@@ -471,6 +519,25 @@ namespace {
             return hideRequested_.exchange(false);
         }
 
+        bool consumeReloadWorldRequested() {
+            return reloadWorldRequested_.exchange(false);
+        }
+
+        void setGameInWorld(bool inWorld) {
+            HWND notifyHwnd = nullptr;
+            {
+                std::lock_guard lock(stateMutex_);
+                if (gameInWorld_ == inWorld) {
+                    return;
+                }
+                gameInWorld_ = inWorld;
+                notifyHwnd   = overlayHwnd_;
+            }
+            if (notifyHwnd != nullptr && IsWindow(notifyHwnd)) {
+                PostMessageW(notifyHwnd, WM_EMU_OVERLAY_SYNC, 0, 0);
+            }
+        }
+
         void setLoadingStatus(const char* statusUtf8) {
             const std::string nextRaw = statusUtf8 ? statusUtf8 : "";
             HWND notifyHwnd           = nullptr;
@@ -512,9 +579,10 @@ namespace {
 
     private:
         enum class OverlayButton : int {
-            None = 0,
-            Hide = 1,
-            Stop = 2,
+            None        = 0,
+            Hide        = 1,
+            Stop        = 2,
+            ReloadWorld = 3,
         };
 
         EmulatorStopOverlay() = default;
@@ -526,9 +594,17 @@ namespace {
             if (x < currentSingleBtnW_) {
                 return OverlayButton::Hide;
             }
-            const int stopLeft = std::max(currentSingleBtnW_, currentW_ - currentSingleBtnW_);
+            const int stopWidth = currentStopBtnW_ > 0 ? currentStopBtnW_ : currentSingleBtnW_;
+            const int stopLeft  = std::max(currentSingleBtnW_, currentW_ - stopWidth);
             if (x >= stopLeft) {
                 return OverlayButton::Stop;
+            }
+            if (lastDrawnInWorld_ && currentBtnGap_ >= 0) {
+                const int reloadLeft  = currentSingleBtnW_ + currentBtnGap_;
+                const int reloadRight = reloadLeft + currentSingleBtnW_;
+                if (x >= reloadLeft && x < reloadRight) {
+                    return OverlayButton::ReloadWorld;
+                }
             }
             return OverlayButton::None;
         }
@@ -632,14 +708,24 @@ namespace {
                     self.hoveredBtn_ = releaseHit;
                     if (wasPressed != OverlayButton::None && !self.stoppingUi_ && releaseHit == wasPressed) {
                         if (wasPressed == OverlayButton::Stop) {
+                            bool doStopNow = false;
                             {
                                 std::lock_guard lock(self.stateMutex_);
-                                self.stoppingUi_      = true;
-                                self.lastStoppingPid_ = self.targetEmuPid_;
-                                self.stopClickedTick_ = GetTickCount64();
+                                if (!self.confirmingStopUi_) {
+                                    self.confirmingStopUi_ = true;
+                                    self.confirmStopTick_  = GetTickCount64();
+                                } else {
+                                    self.confirmingStopUi_ = false;
+                                    self.stoppingUi_       = true;
+                                    self.lastStoppingPid_  = self.targetEmuPid_;
+                                    self.stopClickedTick_  = GetTickCount64();
+                                    doStopNow              = true;
+                                }
                             }
-                            self.hoveredBtn_ = OverlayButton::None;
-                            self.stopRequested_.store(true);
+                            if (doStopNow) {
+                                self.hoveredBtn_ = OverlayButton::None;
+                                self.stopRequested_.store(true);
+                            }
                             self.syncOverlayOnUiThread();
                             return 0;
                         }
@@ -647,10 +733,20 @@ namespace {
                             self.hoveredBtn_ = OverlayButton::None;
                             {
                                 std::lock_guard lock(self.stateMutex_);
-                                self.shouldShow_ = false;
+                                self.confirmingStopUi_ = false;
+                                self.shouldShow_       = false;
                             }
                             self.hideRequested_.store(true);
                             self.hideOverlay(hwnd);
+                            return 0;
+                        }
+                        if (wasPressed == OverlayButton::ReloadWorld) {
+                            {
+                                std::lock_guard lock(self.stateMutex_);
+                                self.confirmingStopUi_ = false;
+                            }
+                            self.reloadWorldRequested_.store(true);
+                            self.syncOverlayOnUiThread();
                             return 0;
                         }
                     }
@@ -753,8 +849,9 @@ namespace {
             SetWindowPos(tt, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 
             const bool isZh = isChineseSystemLocale();
-            const wchar_t* stopTipText = isZh ? L"停止模拟器" : L"Stop Emulator";
-            const wchar_t* hideTipText = isZh ? L"隐藏窗口" : L"Hide Window";
+            const wchar_t* stopTipText   = isZh ? L"停止模拟器" : L"Stop Emulator";
+            const wchar_t* hideTipText   = isZh ? L"隐藏窗口" : L"Hide Window";
+            const wchar_t* reloadTipText = isZh ? L"重进存档" : L"Reload World";
 
             RECT clientRc{};
             GetClientRect(ownerHwnd, &clientRc);
@@ -770,6 +867,16 @@ namespace {
             tiHide.rect     = RECT{0, 0, midX, clientRc.bottom};
             SendMessageW(tt, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tiHide));
 
+            TTTOOLINFOW tiReload{};
+            tiReload.cbSize   = sizeof(tiReload);
+            tiReload.uFlags   = TTF_SUBCLASS;
+            tiReload.hwnd     = ownerHwnd;
+            tiReload.hinst    = hInst;
+            tiReload.uId      = 3;
+            tiReload.lpszText = const_cast<LPWSTR>(reloadTipText);
+            tiReload.rect     = RECT{0, 0, 0, 0};
+            SendMessageW(tt, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tiReload));
+
             TTTOOLINFOW tiStop{};
             tiStop.cbSize   = sizeof(tiStop);
             tiStop.uFlags   = TTF_SUBCLASS;
@@ -784,10 +891,31 @@ namespace {
             tooltipHwnd_ = tt;
         }
 
-        void updateTooltipRect(HWND ownerHwnd, int w, int h, int singleBtnW, bool stopping) {
+        void updateTooltipRect(HWND ownerHwnd, int w, int h, int singleBtnW, int stopBtnW, int btnGap, bool stopping, bool confirmingStop, bool inWorld) {
             if (tooltipHwnd_ == nullptr || !IsWindow(tooltipHwnd_)) {
                 return;
             }
+            const bool isZh = isChineseSystemLocale();
+            const wchar_t* hideText = inWorld
+                                        ? (isZh ? L"内嵌回标签页" : L"Dock to Tab")
+                                        : (isZh ? L"隐藏窗口" : L"Hide Window");
+            TTTOOLINFOW tiHideText{};
+            tiHideText.cbSize   = sizeof(tiHideText);
+            tiHideText.hwnd     = ownerHwnd;
+            tiHideText.uId      = 2;
+            tiHideText.lpszText = const_cast<LPWSTR>(hideText);
+            SendMessageW(tooltipHwnd_, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&tiHideText));
+
+            const wchar_t* stopText = confirmingStop
+                                        ? (isZh ? L"再次点击确认停止模拟器" : L"Click again to confirm stopping emulator")
+                                        : (isZh ? L"停止模拟器" : L"Stop Emulator");
+            TTTOOLINFOW tiStopText{};
+            tiStopText.cbSize   = sizeof(tiStopText);
+            tiStopText.hwnd     = ownerHwnd;
+            tiStopText.uId      = 1;
+            tiStopText.lpszText = const_cast<LPWSTR>(stopText);
+            SendMessageW(tooltipHwnd_, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&tiStopText));
+
             TTTOOLINFOW tiHide{};
             tiHide.cbSize = sizeof(tiHide);
             tiHide.hwnd   = ownerHwnd;
@@ -795,7 +923,17 @@ namespace {
             tiHide.rect   = stopping ? RECT{0, 0, 0, 0} : RECT{0, 0, singleBtnW, h};
             SendMessageW(tooltipHwnd_, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&tiHide));
 
-            const int stopLeft = std::max(singleBtnW, w - singleBtnW);
+            const int reloadLeft = singleBtnW + btnGap;
+            TTTOOLINFOW tiReload{};
+            tiReload.cbSize = sizeof(tiReload);
+            tiReload.hwnd   = ownerHwnd;
+            tiReload.uId    = 3;
+            tiReload.rect   = (stopping || !inWorld)
+                                ? RECT{0, 0, 0, 0}
+                                : RECT{reloadLeft, 0, reloadLeft + singleBtnW, h};
+            SendMessageW(tooltipHwnd_, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&tiReload));
+
+            const int stopLeft = std::max(singleBtnW, w - stopBtnW);
             TTTOOLINFOW tiStop{};
             tiStop.cbSize = sizeof(tiStop);
             tiStop.hwnd   = ownerHwnd;
@@ -1193,11 +1331,13 @@ namespace {
         }
 
         void syncOverlayOnUiThread() {
-            HWND  ov         = nullptr;
-            HWND  emuHwnd    = nullptr;
-            DWORD emuPid     = 0;
-            bool  shouldShow = false;
-            bool  stopping   = false;
+            HWND  ov             = nullptr;
+            HWND  emuHwnd        = nullptr;
+            DWORD emuPid         = 0;
+            bool  shouldShow     = false;
+            bool  stopping       = false;
+            bool  confirmingStop = false;
+            bool  inWorld        = false;
             std::string loadingStatus;
             {
                 std::lock_guard lock(stateMutex_);
@@ -1205,20 +1345,29 @@ namespace {
                 emuHwnd       = targetEmuHwnd_;
                 emuPid        = targetEmuPid_;
                 shouldShow    = shouldShow_;
+                inWorld       = gameInWorld_;
                 loadingStatus = loadingRawJson_;
-                if (stoppingUi_ && stopClickedTick_ > 0 && GetTickCount64() - stopClickedTick_ > 35000) {
+                const ULONGLONG nowTick = GetTickCount64();
+                if (stoppingUi_ && stopClickedTick_ > 0 && nowTick - stopClickedTick_ > 35000) {
                     stoppingUi_ = false;
                 }
-                stopping = stoppingUi_;
+                if (confirmingStopUi_ && confirmStopTick_ > 0 && nowTick - confirmStopTick_ > 3500) {
+                    confirmingStopUi_ = false;
+                }
+                stopping       = stoppingUi_;
+                confirmingStop = !stopping && confirmingStopUi_;
             }
 
             if (ov == nullptr || !IsWindow(ov)) {
                 return;
             }
             if (!shouldShow || emuHwnd == nullptr || !IsWindow(emuHwnd) || !IsWindowVisible(emuHwnd) || IsIconic(emuHwnd)) {
-                if (emuHwnd == nullptr || !IsWindow(emuHwnd)) {
+                {
                     std::lock_guard lock(stateMutex_);
-                    stoppingUi_ = false;
+                    confirmingStopUi_ = false;
+                    if (emuHwnd == nullptr || !IsWindow(emuHwnd)) {
+                        stoppingUi_ = false;
+                    }
                 }
                 unhookEvents();
                 hideOverlay(ov);
@@ -1246,10 +1395,14 @@ namespace {
             const bool hasCaptionBar   = rawTitleBarH >= minCaptionH && rawTitleBarH <= static_cast<int>(std::lround(64.0 * scale));
 
             const int singleBtnW = static_cast<int>(std::lround(36.0 * scale));
+            const int stopBtnW   = confirmingStop
+                                     ? static_cast<int>(std::lround((isZh ? 68.0 : 66.0) * scale))
+                                     : singleBtnW;
             const int btnGap     = static_cast<int>(std::lround(4.0 * scale));
+            const int leftBtns   = inWorld ? 2 : 1;
             const int btnW       = stopping
                                      ? static_cast<int>(std::lround((isZh ? 84.0 : 92.0) * scale))
-                                     : (singleBtnW * 2 + btnGap);
+                                     : (singleBtnW * leftBtns + stopBtnW + btnGap * leftBtns);
             int btnH       = static_cast<int>(std::lround(24.0 * scale));
             int targetX    = 0;
             int targetY    = 0;
@@ -1276,23 +1429,33 @@ namespace {
             }
 
             const bool stoppingChanged = (stopping != lastDrawnStopping_);
+            const bool confirmChanged  = (confirmingStop != lastDrawnConfirmingStop_);
+            const bool inWorldChanged  = (inWorld != lastDrawnInWorld_);
             const bool needRedraw = (btnW != currentW_
                                      || btnH != currentH_
                                      || singleBtnW != currentSingleBtnW_
+                                     || stopBtnW != currentStopBtnW_
+                                     || btnGap != currentBtnGap_
                                      || std::fabs(scale - currentScale_) > 0.01
                                      || stoppingChanged
+                                     || confirmChanged
+                                     || inWorldChanged
                                      || hasCaptionBar != lastHasCaption_
                                      || !hasDrawnOnce_);
-            const bool sizeChanged = (btnW != currentW_ || btnH != currentH_ || singleBtnW != currentSingleBtnW_);
-            currentW_          = btnW;
-            currentH_          = btnH;
-            currentSingleBtnW_ = singleBtnW;
-            currentScale_      = scale;
-            lastHasCaption_    = hasCaptionBar;
-            lastDrawnStopping_ = stopping;
+            const bool sizeChanged = (btnW != currentW_ || btnH != currentH_ || singleBtnW != currentSingleBtnW_ || stopBtnW != currentStopBtnW_ || btnGap != currentBtnGap_);
+            currentW_                = btnW;
+            currentH_                = btnH;
+            currentSingleBtnW_       = singleBtnW;
+            currentStopBtnW_         = stopBtnW;
+            currentBtnGap_           = btnGap;
+            currentScale_            = scale;
+            lastHasCaption_          = hasCaptionBar;
+            lastDrawnStopping_       = stopping;
+            lastDrawnConfirmingStop_ = confirmingStop;
+            lastDrawnInWorld_        = inWorld;
 
-            if (sizeChanged || stoppingChanged) {
-                updateTooltipRect(ov, btnW, btnH, singleBtnW, stopping);
+            if (sizeChanged || stoppingChanged || confirmChanged || inWorldChanged) {
+                updateTooltipRect(ov, btnW, btnH, singleBtnW, stopBtnW, btnGap, stopping, confirmingStop, inWorld);
             }
 
             if (needRedraw) {
@@ -1324,10 +1487,12 @@ namespace {
             const double scale   = currentScale_ > 0.25 ? currentScale_ : 1.0;
             const auto fScale    = static_cast<float>(scale);
 
-            bool stopping = false;
+            bool stopping       = false;
+            bool confirmingStop = false;
             {
                 std::lock_guard lock(stateMutex_);
-                stopping = stoppingUi_;
+                stopping       = stoppingUi_;
+                confirmingStop = !stopping && confirmingStopUi_;
             }
 
             BITMAPINFO bmi{};
@@ -1340,7 +1505,7 @@ namespace {
 
             HDC screenDc = GetDC(nullptr);
 
-            // 若处于“正在停止...”状态，先在离屏位图渲染抗锯齿状态文字
+            // 若处于“正在停止...”或“确认执行”状态，先在离屏位图渲染抗锯齿状态文字
             HDC textDc        = nullptr;
             HBITMAP textBmp   = nullptr;
             HGDIOBJ oldTxtBmp = nullptr;
@@ -1348,9 +1513,14 @@ namespace {
             HGDIOBJ oldFn     = nullptr;
             void* textBitsRaw = nullptr;
 
-            if (stopping) {
+            const int stopBtnWPx = currentStopBtnW_ > 0 ? currentStopBtnW_ : currentSingleBtnW_;
+            const int stopLeftPx = std::max(currentSingleBtnW_, w - stopBtnWPx);
+
+            if (stopping || confirmingStop) {
                 const bool isZh      = isChineseSystemLocale();
-                const wchar_t* label = isZh ? L"正在停止..." : L"Stopping...";
+                const wchar_t* label = stopping
+                                         ? (isZh ? L"正在停止..." : L"Stopping...")
+                                         : (isZh ? L"确认执行" : L"Confirm");
                 textDc               = CreateCompatibleDC(screenDc);
                 textBmp              = CreateDIBSection(screenDc, &bmi, DIB_RGB_COLORS, &textBitsRaw, nullptr, 0);
                 if (textBmp != nullptr && textBitsRaw != nullptr) {
@@ -1358,7 +1528,7 @@ namespace {
                     std::memset(textBitsRaw, 0, static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4);
 
                     LOGFONTW lf{};
-                    lf.lfHeight  = -static_cast<LONG>(std::lround(11.5 * scale));
+                    lf.lfHeight  = -static_cast<LONG>(std::lround((stopping ? 11.5 : 11.0) * scale));
                     lf.lfWeight  = FW_SEMIBOLD;
                     lf.lfCharSet = DEFAULT_CHARSET;
                     lf.lfQuality = ANTIALIASED_QUALITY;
@@ -1368,7 +1538,7 @@ namespace {
 
                     SetBkMode(textDc, TRANSPARENT);
                     SetTextColor(textDc, RGB(255, 255, 255));
-                    RECT textRc{0, 0, w, h};
+                    RECT textRc = stopping ? RECT{0, 0, w, h} : RECT{stopLeftPx, 0, w, h};
                     DrawTextW(textDc, label, -1, &textRc, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
                     GdiFlush();
                 }
@@ -1408,6 +1578,16 @@ namespace {
                 hideBgR = 86; hideBgG = 94; hideBgB = 110; hideBgA = 0.97f;
             }
 
+            const bool reloadActiveDown  = (pressedBtn_ == OverlayButton::ReloadWorld && hoveredBtn_ == OverlayButton::ReloadWorld);
+            const bool reloadActiveHover = (!reloadActiveDown && pressedBtn_ == OverlayButton::None && hoveredBtn_ == OverlayButton::ReloadWorld);
+            uint8_t reloadBgR = 31, reloadBgG = 111, reloadBgB = 235;
+            float   reloadBgA = 0.94f;
+            if (reloadActiveDown) {
+                reloadBgR = 25; reloadBgG = 88; reloadBgB = 183; reloadBgA = 1.0f;
+            } else if (reloadActiveHover) {
+                reloadBgR = 56; reloadBgG = 139; reloadBgB = 253; reloadBgA = 0.99f;
+            }
+
             const bool stopActiveDown  = (pressedBtn_ == OverlayButton::Stop && hoveredBtn_ == OverlayButton::Stop);
             const bool stopActiveHover = (!stopActiveDown && pressedBtn_ == OverlayButton::None && hoveredBtn_ == OverlayButton::Stop);
             uint8_t stopBgR = 196, stopBgG = 43, stopBgB = 28;
@@ -1419,9 +1599,13 @@ namespace {
                 stopBgR = 220; stopBgG = 59; stopBgB = 43; stopBgA = 1.0f;
             }
 
-            const float cornerR    = static_cast<float>(4.5 * scale);
-            const float singleW    = static_cast<float>(currentSingleBtnW_ > 0 ? currentSingleBtnW_ : (w / 2));
-            const float stopLeftF  = std::max(singleW, static_cast<float>(w) - singleW);
+            const float cornerR     = static_cast<float>(4.5 * scale);
+            const float singleW     = static_cast<float>(currentSingleBtnW_ > 0 ? currentSingleBtnW_ : (w / 2));
+            const float gapF        = static_cast<float>(std::max(0, currentBtnGap_));
+            const float reloadLeftF = singleW + gapF;
+            const float reloadCx    = reloadLeftF + singleW * 0.5f;
+            const float reloadCy    = static_cast<float>(h) * 0.5f;
+            const float stopLeftF   = static_cast<float>(stopLeftPx);
             const float hideCx     = singleW * 0.5f;
             const float hideCy     = static_cast<float>(h) * 0.5f;
             const float stopCx     = (stopLeftF + static_cast<float>(w)) * 0.5f;
@@ -1468,17 +1652,48 @@ namespace {
                             }
                         }
 
-                        // 2. 右侧「停止模拟器」按钮
+                        // 2. 中间「重进存档」按钮（仅在游戏已进入世界时显示）
+                        if (lastDrawnInWorld_) {
+                            const float reloadBoxDist = signedDistRoundedBox(
+                                px, py, reloadLeftF + 0.5f, 0.5f, reloadLeftF + singleW - 0.5f, static_cast<float>(h) - 0.5f, cornerR
+                            );
+                            const float reloadBoxCov = std::clamp(0.5f - reloadBoxDist, 0.0f, 1.0f);
+                            if (reloadBoxCov > 0.001f) {
+                                blendPremultiplied(out, reloadBgR, reloadBgG, reloadBgB, reloadBoxCov * reloadBgA);
+                                const float rDist = signedDistReloadIcon(
+                                    px, py, reloadCx, reloadCy, iconRadius * 0.96f, halfStroke, fScale
+                                );
+                                const float rCov = std::clamp(0.5f - rDist, 0.0f, 1.0f);
+                                if (rCov > 0.001f) {
+                                    blendPremultiplied(out, 255, 255, 255, rCov);
+                                }
+                            }
+                        }
+
+                        // 3. 右侧「停止模拟器」按钮（首次点击变为“确认执行”胶囊，二次点击才关机）
                         const float stopBoxDist = signedDistRoundedBox(
                             px, py, stopLeftF + 0.5f, 0.5f, static_cast<float>(w) - 0.5f, static_cast<float>(h) - 0.5f, cornerR
                         );
                         const float stopBoxCov = std::clamp(0.5f - stopBoxDist, 0.0f, 1.0f);
                         if (stopBoxCov > 0.001f) {
                             blendPremultiplied(out, stopBgR, stopBgG, stopBgB, stopBoxCov * stopBgA);
-                            const float pDist = signedDistPowerIcon(px, py, stopCx, stopCy, iconRadius, halfStroke, fScale);
-                            const float pCov  = std::clamp(0.5f - pDist, 0.0f, 1.0f);
-                            if (pCov > 0.001f) {
-                                blendPremultiplied(out, stopIcR, stopIcG, stopIcB, pCov);
+                            if (confirmingStop) {
+                                if (tPix != nullptr) {
+                                    const uint32_t tp = tPix[y * w + x];
+                                    const uint8_t lum = static_cast<uint8_t>(
+                                        std::max({(tp >> 16) & 0xFFu, (tp >> 8) & 0xFFu, tp & 0xFFu})
+                                    );
+                                    if (lum > 0) {
+                                        const float tAlpha = std::pow(static_cast<float>(lum) / 255.0f, 0.85f);
+                                        blendPremultiplied(out, 255, 255, 255, tAlpha);
+                                    }
+                                }
+                            } else {
+                                const float pDist = signedDistPowerIcon(px, py, stopCx, stopCy, iconRadius, halfStroke, fScale);
+                                const float pCov  = std::clamp(0.5f - pDist, 0.0f, 1.0f);
+                                if (pCov > 0.001f) {
+                                    blendPremultiplied(out, stopIcR, stopIcG, stopIcB, pCov);
+                                }
                             }
                         }
                     }
@@ -1527,31 +1742,39 @@ namespace {
         HWND                    tooltipHwnd_     = nullptr;
         HWND                    targetEmuHwnd_   = nullptr;
         DWORD                   targetEmuPid_    = 0;
-        bool                    shouldShow_      = false;
-        bool                    stoppingUi_      = false;
-        DWORD                   lastStoppingPid_ = 0;
-        ULONGLONG               stopClickedTick_ = 0;
+        bool                    shouldShow_        = false;
+        bool                    gameInWorld_       = false;
+        bool                    stoppingUi_        = false;
+        bool                    confirmingStopUi_  = false;
+        DWORD                   lastStoppingPid_   = 0;
+        ULONGLONG               stopClickedTick_   = 0;
+        ULONGLONG               confirmStopTick_   = 0;
         std::string             loadingRawJson_;
         std::atomic<bool>       stopRequested_{false};
         std::atomic<bool>       hideRequested_{false};
+        std::atomic<bool>       reloadWorldRequested_{false};
 
         // 以下字段仅由 UI 线程读写
-        HWND              bannerHwnd_          = nullptr;
-        HWND              currentOwner_        = nullptr;
-        HWND              currentBannerOwner_  = nullptr;
+        HWND              bannerHwnd_               = nullptr;
+        HWND              currentOwner_             = nullptr;
+        HWND              currentBannerOwner_       = nullptr;
         std::string       lastBannerRaw_;
         ParsedLoadingCard cachedCard_;
-        double            lastBannerScale_     = 1.0;
-        ULONGLONG         lastBannerPaintTick_ = 0;
-        int               lastBannerW_         = 0;
-        int               lastBannerH_         = 0;
-        int               currentW_            = 0;
-        int               currentH_            = 0;
-        int               currentSingleBtnW_   = 0;
-        double            currentScale_        = 1.0;
-        bool              hasDrawnOnce_        = false;
-        bool              lastHasCaption_      = true;
-        bool              lastDrawnStopping_   = false;
+        double            lastBannerScale_          = 1.0;
+        ULONGLONG         lastBannerPaintTick_      = 0;
+        int               lastBannerW_              = 0;
+        int               lastBannerH_              = 0;
+        int               currentW_                 = 0;
+        int               currentH_                 = 0;
+        int               currentSingleBtnW_        = 0;
+        int               currentStopBtnW_          = 0;
+        int               currentBtnGap_            = 0;
+        double            currentScale_             = 1.0;
+        bool              hasDrawnOnce_             = false;
+        bool              lastHasCaption_           = true;
+        bool              lastDrawnStopping_        = false;
+        bool              lastDrawnConfirmingStop_  = false;
+        bool              lastDrawnInWorld_         = false;
         OverlayButton     hoveredBtn_          = OverlayButton::None;
         OverlayButton     pressedBtn_          = OverlayButton::None;
         bool              trackingLeave_       = false;
@@ -1761,10 +1984,26 @@ namespace {
                         } else {
                             SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
                         }
-                        const int targetW = savedWidth_ > 240 ? savedWidth_ : curW;
-                        const int targetH = savedHeight_ > 240 ? savedHeight_ : curH;
-                        const int workW   = static_cast<int>(workArea.right - workArea.left);
-                        const int workH   = static_cast<int>(workArea.bottom - workArea.top);
+                        int targetW = curW;
+                        int targetH = curH;
+                        if (savedWidth_ > 240 && savedHeight_ > 240) {
+                            const bool savedLandscape = savedWidth_ > savedHeight_;
+                            const bool curLandscape   = curW > curH;
+                            targetW = (savedLandscape == curLandscape) ? savedWidth_ : savedHeight_;
+                            targetH = (savedLandscape == curLandscape) ? savedHeight_ : savedWidth_;
+                        }
+                        const int workW = std::max<int>(640, static_cast<int>(workArea.right - workArea.left));
+                        const int workH = std::max<int>(480, static_cast<int>(workArea.bottom - workArea.top));
+                        const int maxW  = static_cast<int>(workW * 0.92);
+                        const int maxH  = static_cast<int>(workH * 0.92);
+                        if (targetW > maxW || targetH > maxH) {
+                            const double fit = std::min<double>(
+                                static_cast<double>(maxW) / std::max<int>(1, targetW),
+                                static_cast<double>(maxH) / std::max<int>(1, targetH)
+                            );
+                            targetW = std::max<int>(320, static_cast<int>(std::lround(targetW * fit)));
+                            targetH = std::max<int>(320, static_cast<int>(std::lround(targetH * fit)));
+                        }
                         const int centerX = static_cast<int>(workArea.left) + std::max<int>(0, (workW - targetW) / 2);
                         const int centerY = static_cast<int>(workArea.top) + std::max<int>(0, (workH - targetH) / 2);
                         const RECT targetRect{centerX, centerY, centerX + targetW, centerY + targetH};
@@ -1778,9 +2017,10 @@ namespace {
                 }
             }
 
-            // 同步更新或隐藏模拟器标题栏右侧的悬浮快捷按钮（隐藏窗口 + 停止模拟器）
-            const bool stopRequested = EmulatorStopOverlay::instance().consumeStopRequested();
-            const bool hideRequested = EmulatorStopOverlay::instance().consumeHideRequested();
+            // 同步更新或隐藏模拟器标题栏右侧的悬浮快捷按钮（隐藏/内嵌回标签页 + 重进存档 + 停止模拟器）
+            const bool stopRequested        = EmulatorStopOverlay::instance().consumeStopRequested();
+            const bool hideRequested        = EmulatorStopOverlay::instance().consumeHideRequested();
+            const bool reloadWorldRequested = EmulatorStopOverlay::instance().consumeReloadWorldRequested();
             EmulatorStopOverlay::instance().updateTarget(
                 ctx.bestEmuHwnd,
                 ctx.bestEmuPid,
@@ -1825,6 +2065,8 @@ namespace {
             json.append(stopRequested ? "true" : "false");
             json.append(",\"hideRequested\":");
             json.append(hideRequested ? "true" : "false");
+            json.append(",\"reloadWorldRequested\":");
+            json.append(reloadWorldRequested ? "true" : "false");
             json.push_back('}');
             return json;
         }
@@ -2651,6 +2893,7 @@ extern "C" void mcdk_api_emu_set_loading_status(const char* status_utf8) noexcep
 extern "C" void mcdk_api_emu_set_game_input_state(int game_in_world, int text_input_active) noexcept {
     try {
 #ifdef _WIN32
+        EmulatorStopOverlay::instance().setGameInWorld(game_in_world != 0);
         EmulatorGameInputBridge::instance().setGameInputState(game_in_world != 0, text_input_active != 0);
 #else
         (void)game_in_world;

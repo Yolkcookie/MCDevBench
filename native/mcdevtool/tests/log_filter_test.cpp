@@ -112,6 +112,10 @@ namespace {
         );
         require(filter.shouldHide("[Minecraft] NO LOG FILE! - DBStorage - Compaction Starting...", false), "Bedrock NO LOG FILE noise");
         require(filter.shouldHide("[Minecraft] MinecraftGame::init && MinecraftGame::setSize!", false), "MinecraftGame init size noise");
+        require(
+            filter.shouldHide("[MCPE] *** setCachedDeviceId(2eae941c-f436-40b2-976a-6dce3111f3be)", false),
+            "MCPE setCachedDeviceId startup noise"
+        );
 
         // 模组业务日志、[INFO][Developer] 下的真实 UI 警告/错误与 Python 异常堆栈必须完整保留
         require(

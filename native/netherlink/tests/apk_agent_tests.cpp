@@ -102,6 +102,7 @@ void testApkAgentPairSyncConfigureAndDisconnect() {
     std::thread apkThread([&] { apkDaemon->run(); });
     const auto  apkInfo = apkDaemon->info();
 
+    // 验证历史配置别名 "dual" 自动兼容归一化为 "multi"（多路并行）
     const auto connected = nl::host::controlCall(
         apkInfo.port,
         apkInfo.token,
@@ -117,7 +118,7 @@ void testApkAgentPairSyncConfigureAndDisconnect() {
     );
     CHECK(connected.ok);
     CHECK(connected.result.value("configured", false));
-    CHECK(connected.result.value("jit_mode", "") == "dual");
+    CHECK(connected.result.value("jit_mode", "") == "multi");
     const std::string apkDeviceId = connected.result.value("device_id", "");
     CHECK(apkDeviceId.rfind("apk-", 0) == 0);
 
@@ -200,6 +201,14 @@ void testApkAgentPairSyncConfigureAndDisconnect() {
     const auto toggledWin = nl::host::controlCall(apkInfo.port, apkInfo.token, "agent.window", {{"visible", true}}, 5s);
     CHECK(toggledWin.ok);
     CHECK(toggledWin.result.value("window_visible", false));
+
+    const auto switchedSingle = nl::host::controlCall(apkInfo.port, apkInfo.token, "agent.configure", {{"jit_mode", "single"}}, 5s);
+    CHECK(switchedSingle.ok);
+    CHECK(switchedSingle.result.value("jit_mode", "") == "single");
+
+    const auto switchedMulti = nl::host::controlCall(apkInfo.port, apkInfo.token, "agent.configure", {{"jit_mode", "multi"}}, 5s);
+    CHECK(switchedMulti.ok);
+    CHECK(switchedMulti.result.value("jit_mode", "") == "multi");
 
     const auto switchedNemc = nl::host::controlCall(apkInfo.port, apkInfo.token, "agent.configure", {{"jit_mode", "nemc"}}, 5s);
     CHECK(switchedNemc.ok);

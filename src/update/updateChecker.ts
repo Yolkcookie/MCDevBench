@@ -1,5 +1,7 @@
+import * as fs from 'fs';
 import * as http from 'http';
 import * as https from 'https';
+import * as path from 'path';
 import { compareSemver, getCurrentExtensionVersion } from '../config/versionFingerprint';
 
 export const MCDEVBENCH_REPO_OWNER = 'Yolkcookie';
@@ -317,5 +319,251 @@ export function checkLatestGithubRelease(
                 errorMessage: err instanceof Error ? err.message : String(err),
             });
         }
+    });
+}
+
+/**
+ * 解析扩展更新对应的 `.vsix` 下载直链（优先取 Release 附件列表中的 `.vsix`，若未命中则按标准命名拼接回退直链）。
+ */
+export function resolveReleaseVsixDownloadUrl(result: UpdateCheckResult): string | null {
+    if (result.vsixAsset?.downloadUrl) {
+        return result.vsixAsset.downloadUrl;
+    }
+    if (result.latestVersion) {
+        return `${MCDEVBENCH_GITHUB_URL}/releases/download/v${result.latestVersion}/MCDevBench-${result.latestVersion}.vsix`;
+    }
+    return null;
+}
+
+export interface DownloadReleaseAssetOptions {
+    readonly url: string;
+    readonly destFilePath: string;
+    readonly expectedSizeBytes?: number;
+    readonly timeoutMs?: number;
+    readonly redirectsLeft?: number;
+    readonly signal?: AbortSignal;
+    readonly onProgress?: (info: {
+        readonly downloadedBytes: number;
+        readonly totalBytes: number;
+        readonly percent: number;
+    }) => void;
+}
+
+/**
+ * 从 GitHub Releases（含 `objects.githubusercontent.com` CDN 多跳重定向）流式拉取 `.vsix` 安装包至本地临时文件，
+ * 并校验 ZIP/VSIX 头部魔数 `PK\x03\x04`，杜绝将 HTML 错误页误当作安装包交给 VS Code。
+ */
+export async function downloadGithubReleaseAssetToFile(options: DownloadReleaseAssetOptions): Promise<void> {
+    const timeoutMs = options.timeoutMs ?? 60_000;
+    const redirectsLeft = options.redirectsLeft ?? 8;
+    const currentVersion = getCurrentExtensionVersion();
+    const partFilePath = `${options.destFilePath}.part`;
+
+    await fs.promises.mkdir(path.dirname(options.destFilePath), { recursive: true });
+
+    await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        let outStream: fs.WriteStream | undefined;
+
+        const cleanupPartAndReject = (err: Error) => {
+            void fs.promises
+                .rm(partFilePath, { force: true })
+                .catch(() => undefined)
+                .then(() => fs.promises.rm(options.destFilePath, { force: true }).catch(() => undefined))
+                .finally(() => reject(err));
+        };
+
+        const fail = (err: Error) => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            if (outStream && !outStream.closed) {
+                outStream.once('close', () => cleanupPartAndReject(err));
+                try {
+                    outStream.destroy();
+                } catch {
+                    cleanupPartAndReject(err);
+                }
+                return;
+            }
+            cleanupPartAndReject(err);
+        };
+
+        if (options.signal?.aborted) {
+            fail(new Error('用户已取消下载'));
+            return;
+        }
+
+        let parsedUrl: URL;
+        try {
+            parsedUrl = new URL(options.url);
+        } catch {
+            fail(new Error('无效的下载地址'));
+            return;
+        }
+        const isLoopbackHttp =
+            parsedUrl.protocol === 'http:' &&
+            (parsedUrl.hostname === '127.0.0.1' || parsedUrl.hostname === 'localhost' || parsedUrl.hostname === '::1');
+        if (parsedUrl.protocol !== 'https:' && !isLoopbackHttp) {
+            fail(new Error(`拒绝使用不安全的下载协议：${parsedUrl.protocol}`));
+            return;
+        }
+
+        const transport = parsedUrl.protocol === 'http:' ? http : https;
+        const req = transport.get(
+            parsedUrl.href,
+            {
+                headers: {
+                    'User-Agent': `MCDevBench/${currentVersion}`,
+                    Accept: 'application/octet-stream, */*',
+                },
+                timeout: timeoutMs,
+            },
+            res => {
+                const code = res.statusCode ?? 0;
+                if (
+                    (code === 301 || code === 302 || code === 303 || code === 307 || code === 308) &&
+                    typeof res.headers.location === 'string' &&
+                    res.headers.location.trim()
+                ) {
+                    res.resume();
+                    if (redirectsLeft <= 0) {
+                        fail(new Error('下载重定向次数过多'));
+                        return;
+                    }
+                    let nextUrl: string;
+                    try {
+                        nextUrl = new URL(res.headers.location, parsedUrl.href).href;
+                    } catch {
+                        fail(new Error('下载重定向地址无效'));
+                        return;
+                    }
+                    settled = true;
+                    void downloadGithubReleaseAssetToFile({
+                        ...options,
+                        url: nextUrl,
+                        redirectsLeft: redirectsLeft - 1,
+                    }).then(resolve, reject);
+                    return;
+                }
+
+                if (code < 200 || code >= 300) {
+                    res.resume();
+                    fail(new Error(`下载安装包失败（HTTP ${code}）`));
+                    return;
+                }
+
+                const contentLen = Number(res.headers['content-length']);
+                const hasContentLength = Number.isFinite(contentLen) && contentLen > 0;
+                const totalBytes = hasContentLength
+                    ? contentLen
+                    : options.expectedSizeBytes && options.expectedSizeBytes > 0
+                      ? options.expectedSizeBytes
+                      : 0;
+
+                let downloadedBytes = 0;
+                let headerChecked = false;
+                let headerPrefix = Buffer.alloc(0);
+
+                outStream = fs.createWriteStream(partFilePath);
+                outStream.on('error', err => fail(err));
+
+                res.on('data', (chunk: Buffer) => {
+                    if (settled) {
+                        return;
+                    }
+                    if (!headerChecked) {
+                        headerPrefix = Buffer.concat([headerPrefix, chunk]);
+                        if (headerPrefix.length >= 4) {
+                            headerChecked = true;
+                            if (
+                                headerPrefix[0] !== 0x50 ||
+                                headerPrefix[1] !== 0x4b ||
+                                headerPrefix[2] !== 0x03 ||
+                                headerPrefix[3] !== 0x04
+                            ) {
+                                req.destroy();
+                                fail(new Error('下载的文件不是有效的 VSIX 安装包'));
+                                return;
+                            }
+                        }
+                    }
+
+                    downloadedBytes += chunk.length;
+                    if (options.onProgress) {
+                        const percent =
+                            totalBytes > 0
+                                ? Math.min(100, Math.max(0, Math.round((downloadedBytes / totalBytes) * 100)))
+                                : 0;
+                        options.onProgress({
+                            downloadedBytes,
+                            totalBytes,
+                            percent,
+                        });
+                    }
+                });
+
+                res.on('error', err => fail(err));
+                res.on('aborted', () => fail(new Error('下载连接意外中断')));
+                res.on('close', () => {
+                    if (!settled && !res.complete) {
+                        fail(new Error('下载连接在传输完成前中断'));
+                    }
+                });
+                res.pipe(outStream);
+
+                outStream.on('finish', () => {
+                    if (settled) {
+                        return;
+                    }
+                    const expectedAssetBytes =
+                        options.expectedSizeBytes && options.expectedSizeBytes > 0
+                            ? options.expectedSizeBytes
+                            : 0;
+                    if (
+                        !res.complete ||
+                        downloadedBytes < 4 ||
+                        (hasContentLength && downloadedBytes !== contentLen) ||
+                        (expectedAssetBytes > 0 && downloadedBytes !== expectedAssetBytes) ||
+                        (headerPrefix.length >= 4 &&
+                            (headerPrefix[0] !== 0x50 ||
+                                headerPrefix[1] !== 0x4b ||
+                                headerPrefix[2] !== 0x03 ||
+                                headerPrefix[3] !== 0x04))
+                    ) {
+                        fail(new Error('下载的 VSIX 安装包不完整或已损坏'));
+                        return;
+                    }
+                    settled = true;
+                    void fs.promises
+                        .rename(partFilePath, options.destFilePath)
+                        .then(
+                            () => resolve(),
+                            renameErr => {
+                                void fs.promises.rm(partFilePath, { force: true }).catch(() => undefined);
+                                reject(renameErr instanceof Error ? renameErr : new Error(String(renameErr)));
+                            }
+                        );
+                });
+            }
+        );
+
+        const onAbort = () => {
+            req.destroy();
+            fail(new Error('用户已取消下载'));
+        };
+        options.signal?.addEventListener('abort', onAbort, { once: true });
+
+        req.on('timeout', () => {
+            req.destroy(new Error('从 GitHub 下载安装包超时'));
+        });
+        req.on('error', err => {
+            options.signal?.removeEventListener('abort', onAbort);
+            fail(err);
+        });
+        req.on('close', () => {
+            options.signal?.removeEventListener('abort', onAbort);
+        });
     });
 }

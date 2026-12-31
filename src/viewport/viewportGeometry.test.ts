@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { dynamicLibraryManager } from '../native/dynamicLibraryManager';
@@ -13,6 +14,7 @@ import {
     decodeNativeFiducialBgraForTest,
     isNativeViewportDockSupported,
     isNativeViewportPidDocked,
+    pollNativeViewportActions,
     removeNativeViewportGame,
     setNativeViewportTargetMode,
     shutdownNativeViewportDock,
@@ -364,6 +366,93 @@ test('安卓模拟器原生键盘与输入法桥接状态同步及空闲事件�
         await setEmulatorGameInputStateNative(repoRoot, false, false);
     } finally {
         await shutdownEmulatorWindowsNative(repoRoot);
+    }
+});
+
+test('模拟 12 个多实例标签在运行日志与游戏视口窄宽下自动换行排列且内嵌锚点无漂移', () => {
+    const repoRoot = path.resolve(__dirname, '..', '..');
+    const appCss = fs.readFileSync(path.join(repoRoot, 'webview', 'src', 'App.css'), 'utf8');
+    const gvCss = fs.readFileSync(path.join(repoRoot, 'webview', 'src', 'GameViewportApp.css'), 'utf8');
+
+    const logTabsMatch = /\.inline-log-session-tabs\s*\{([^}]*)\}/.exec(appCss);
+    assert.ok(logTabsMatch, 'App.css 应定义 .inline-log-session-tabs');
+    assert.match(logTabsMatch[1], /flex-wrap:\s*wrap\s*;/);
+
+    const gvBarMatch = /\.gv-bar\s*\{([^}]*)\}/.exec(gvCss);
+    assert.ok(gvBarMatch, 'GameViewportApp.css 应定义 .gv-bar');
+    assert.match(gvBarMatch[1], /flex-wrap:\s*wrap\s*;/);
+    assert.match(gvBarMatch[1], /height:\s*auto\s*;/);
+
+    const gvTabsMatch = /\.gv-tabs\s*\{([^}]*)\}/.exec(gvCss);
+    assert.ok(gvTabsMatch, 'GameViewportApp.css 应定义 .gv-tabs');
+    assert.match(gvTabsMatch[1], /flex-wrap:\s*wrap\s*;/);
+
+    // 不启动任何真实游戏进程，纯内存模拟 12 个多平台会话标签在 520px 容器宽度下的自动换行排布
+    const simulatedTabs = Array.from({ length: 12 }, (_, idx) => ({
+        id: `mock-session-${idx + 1}`,
+        label: `Minecraft 实例 #${idx + 1}`,
+        widthPx: 132 + (idx % 3) * 14,
+    }));
+    const containerWidth = 520;
+    const gapX = 4;
+    const gapY = 4;
+    const rowHeight = 23;
+    const padY = 4;
+
+    let curX = 0;
+    let rowIndex = 0;
+    for (const tab of simulatedTabs) {
+        if (curX > 0 && curX + gapX + tab.widthPx > containerWidth) {
+            rowIndex += 1;
+            curX = 0;
+        }
+        const left = curX === 0 ? 0 : curX + gapX;
+        assert.ok(left + tab.widthPx <= containerWidth, `标签 ${tab.id} 换行后不应超出容器右边界`);
+        curX = left + tab.widthPx;
+    }
+    const totalRows = rowIndex + 1;
+    assert.ok(totalRows >= 3, '12 个模拟标签在 520px 宽度下应自动换行为至少 3 行');
+
+    // 验证游戏视口顶栏从单行 (32px) 自动换行扩展至多行高度时，内嵌锚点纵坐标精确下移且顶边距零漂移
+    const tracker = new ViewportGeometryTracker();
+    const baseHost: HostClientSnapshot = {
+        cursorX: 480,
+        cursorY: 320,
+        clientLeft: 80,
+        clientTop: 40,
+        clientWidth: 1600,
+        clientHeight: 960,
+        leftButtonDown: false,
+    };
+    const singleRowMetrics = makeMetrics(960, 720, 3, 32, 1);
+    tracker.applyOpticalFiducialOffset({ leftMargin: 320, topMargin: 68 }, singleRowMetrics, baseHost);
+
+    const wrappedBarHeight = padY * 2 + totalRows * rowHeight + (totalRows - 1) * gapY;
+    const wrappedMetrics = makeMetrics(960, 720, 3, wrappedBarHeight, 1);
+    const placement = tracker.updateOnMetrics(wrappedMetrics, baseHost);
+
+    assert.equal(placement.relX, 320 + 3);
+    assert.equal(placement.relY, 68 + wrappedBarHeight + 3);
+    assert.equal(placement.height, 720 - wrappedBarHeight - 6);
+});
+
+test('原生独立弹出窗口标题栏动作队列与后台音频捕获在无效 PID 下安全零阻塞返回', async () => {
+    if (!isNativeViewportDockSupported) {
+        return;
+    }
+    const repoRoot = path.resolve(__dirname, '..', '..');
+    const { capturePcMinecraftWindowAudio, shutdownPcMinecraftWindowAudio } = await import(
+        '../native/pcWindowStream'
+    );
+    try {
+        const actions = await pollNativeViewportActions(repoRoot);
+        assert.deepEqual(actions, []);
+
+        const noAudio = await capturePcMinecraftWindowAudio(repoRoot, 999993);
+        assert.equal(noAudio, null);
+    } finally {
+        await shutdownPcMinecraftWindowAudio(repoRoot);
+        await shutdownNativeViewportDock(repoRoot);
     }
 });
 

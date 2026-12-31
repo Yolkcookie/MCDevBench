@@ -36,6 +36,7 @@ export interface NlkDeviceSummary {
     readonly name: string;
     readonly online: boolean;
     readonly paired: boolean;
+    readonly paired_at?: number;
     readonly platform?: 'windows_pc' | 'win64_apk' | 'android' | string;
     readonly isRemotePc?: boolean;
     readonly isApkTranslator?: boolean;
@@ -43,6 +44,7 @@ export interface NlkDeviceSummary {
     readonly emulatorRunning?: boolean;
     readonly usesNativeWindow?: boolean;
     readonly agent_version?: string;
+    readonly agent_version_code?: number;
     readonly agentOutdated?: boolean;
     readonly remote?: string;
     readonly rtt_ms?: number | null;

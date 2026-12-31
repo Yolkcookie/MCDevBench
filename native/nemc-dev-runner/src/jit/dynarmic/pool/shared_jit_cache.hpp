@@ -26,6 +26,22 @@
 
 namespace nemc::jit::detail {
 
+inline std::size_t ComputeAutoSharedCacheWorkers(std::size_t capacity_bytes,
+                                                 std::size_t region_size,
+                                                 std::size_t hardware_threads) noexcept {
+    const std::size_t region_slots = (region_size > 0U) ? (capacity_bytes / region_size) : 2U;
+    const std::size_t max_workers_for_cap =
+        (region_slots > 1U) ? (region_slots - 1U) : std::size_t{1};
+    // Keep compact <=64 MiB caches at 3 workers so live/retired regions retain >=5 slots;
+    // larger caches scale up to clamp(hw_threads >= 4 ? hw_threads - 2 : 2, 3, 8) workers.
+    if (capacity_bytes <= 64U * 1024U * 1024U) {
+        return std::min(std::size_t{3}, max_workers_for_cap);
+    }
+    const std::size_t desired = (hardware_threads >= 4U) ? (hardware_threads - 2U) : std::size_t{2};
+    const std::size_t scaled = std::clamp<std::size_t>(desired, std::size_t{3}, std::size_t{8});
+    return std::min(scaled, max_workers_for_cap);
+}
+
 #ifdef NEMC_HAS_SHARED_CODE_CACHE
 inline std::size_t RoundDownPow2(std::size_t v) noexcept {
     std::size_t p = 1;
@@ -50,10 +66,11 @@ inline std::shared_ptr<Dynarmic::A64::SharedCodeCache> CreateSharedCodeCache(
         sc.max_pending_jobs = 32768U;
         const std::size_t max_workers_for_cap =
             std::max<std::size_t>(1U, (sc.capacity_bytes / sc.region_size) - 1U);
-        const std::size_t desired_workers = (cfg.shared_worker_count > 0U)
-            ? std::clamp<std::size_t>(cfg.shared_worker_count, 1U, 4U)
-            : 3U;
-        sc.worker_count = std::min(desired_workers, max_workers_for_cap);
+        sc.worker_count = (cfg.shared_worker_count > 0U)
+            ? std::min(std::clamp<std::size_t>(cfg.shared_worker_count, 1U, 8U), max_workers_for_cap)
+            : ComputeAutoSharedCacheWorkers(
+                  sc.capacity_bytes, sc.region_size,
+                  static_cast<std::size_t>(std::thread::hardware_concurrency()));
         const std::size_t req_blocks = std::clamp<std::size_t>(cfg.shared_max_blocks, 65536U, 4194304U);
         sc.max_blocks = RoundDownPow2(req_blocks);
         if (!cfg.jit_cache_dir.empty()) {
@@ -62,9 +79,12 @@ inline std::shared_ptr<Dynarmic::A64::SharedCodeCache> CreateSharedCodeCache(
             std::filesystem::create_directories(versioned_dir, ec);
             if (!ec) {
                 sc.persistent_directory = versioned_dir;
+                // Serialized .a64c files include source words, relocations, and block indices
+                // (~1.25x raw code bytes), so 5/4 capacity (640 MiB on 512 MiB) preserves all
+                // restorable regions on disk while MaxRestoreBytesLocked() keeps RAM <= 80%.
                 sc.persistent_capacity_bytes = std::min<std::uint64_t>(
-                    256ULL * 1024ULL * 1024ULL,
-                    static_cast<std::uint64_t>(sc.capacity_bytes / 2U));
+                    640ULL * 1024ULL * 1024ULL,
+                    (static_cast<std::uint64_t>(sc.capacity_bytes) * 5ULL) / 4ULL);
             } else {
                 log::Warn("JIT", "Failed to create --jit-cache directory: " + ec.message());
             }
@@ -93,6 +113,19 @@ inline void SetSharedCodeCacheLoadingPhase(
     } catch (...) {}
 }
 
+inline void ShrinkSharedCodeCache(
+    const std::shared_ptr<Dynarmic::A64::SharedCodeCache>& cache,
+    std::size_t target_bytes) noexcept {
+    if (!cache || target_bytes == 0U) return;
+    try {
+        cache->ShrinkCapacity(target_bytes);
+        log::Info("JIT", "Requested post-HUD SharedCodeCache contraction to " +
+                             std::to_string(target_bytes / (1024U * 1024U)) + " MiB");
+    } catch (const std::exception& e) {
+        log::Warn("JIT", std::string("SharedCodeCache::ShrinkCapacity skipped: ") + e.what());
+    } catch (...) {}
+}
+
 inline void RegisterSharedCodeImage(const std::shared_ptr<Dynarmic::A64::SharedCodeCache>& cache,
                                     mem::FastmemArena* arena,
                                     const std::shared_ptr<std::atomic<bool>>& alive,
@@ -115,6 +148,28 @@ inline void RegisterSharedCodeImage(const std::shared_ptr<Dynarmic::A64::SharedC
     } catch (const std::exception& e) {
         log::Warn("JIT", std::string("SharedCodeCache::RegisterImage skipped: ") + e.what());
     }
+}
+
+inline void DisableSharedCodeCacheShutdownPersistence(
+    const std::shared_ptr<Dynarmic::A64::SharedCodeCache>& cache) noexcept {
+    if (!cache) return;
+    cache->DisableShutdownPersistence();
+}
+
+inline void FlushOrDisableSharedCodeCachePersistence(
+    const std::shared_ptr<Dynarmic::A64::SharedCodeCache>& cache,
+    const std::filesystem::path& jit_cache_dir,
+    bool& persistence_flushed,
+    bool clean_shutdown) noexcept {
+    if (!cache || jit_cache_dir.empty()) return;
+    if (!clean_shutdown) {
+        cache->DisableShutdownPersistence();
+        persistence_flushed = true;
+        return;
+    }
+    if (persistence_flushed) return;
+    persistence_flushed = true;
+    try { cache->FlushPersistence(); } catch (...) {}
 }
 
 inline SharedJitCacheStats ReadSharedCacheStats(

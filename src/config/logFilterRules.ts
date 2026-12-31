@@ -250,6 +250,10 @@ export const DEFAULT_GLOBAL_LOG_FILTER_RULES: readonly LogFilterRule[] = Object.
     {
         type: 'keyword',
         pattern: 'record_offline_login No JSON object could be decoded Error!'
+    },
+    {
+        type: 'keyword',
+        pattern: '[MCPE] *** setCachedDeviceId('
     }
 ]);
 

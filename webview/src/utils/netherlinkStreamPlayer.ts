@@ -39,10 +39,93 @@ export interface StreamKeyDispatchOptions {
 const CODEC_ID_H265 = 1;
 const CODEC_ID_H264 = 2;
 const CODEC_ID_MJPEG = 3;
+const CODEC_ID_IMA_ADPCM = 4;
+const CODEC_ID_PCM_I16LE = 5;
 
 const FLAG_KEYFRAME = 0x01;
 const FLAG_CONFIG = 0x02;
 const FLAG_TEXT_INPUT = 0x04;
+
+const IMA_STEP_TABLE = [
+  7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73,
+  80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494,
+  544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499,
+  2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487,
+  12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+] as const;
+
+const IMA_INDEX_TABLE = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8] as const;
+
+function decodeImaAdpcmStereoPayload(
+  payload: Uint8Array,
+  expectedFrames: number,
+): { left: Float32Array<ArrayBuffer>; right: Float32Array<ArrayBuffer> } | null {
+  if (payload.byteLength <= 8) {
+    return null;
+  }
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  let predL = view.getInt16(0, true);
+  let idxL = Math.max(0, Math.min(88, payload[2]));
+  let predR = view.getInt16(4, true);
+  let idxR = Math.max(0, Math.min(88, payload[6]));
+
+  const availFrames = payload.byteLength - 8;
+  const frames = expectedFrames > 0 ? Math.min(availFrames, expectedFrames) : availFrames;
+  if (frames <= 0) {
+    return null;
+  }
+  const left: Float32Array<ArrayBuffer> = new Float32Array(frames);
+  const right: Float32Array<ArrayBuffer> = new Float32Array(frames);
+
+  for (let i = 0; i < frames; i++) {
+    const packed = payload[8 + i];
+    const codeL = packed & 0x0f;
+    const stepL = IMA_STEP_TABLE[idxL];
+    let vpL = stepL >> 3;
+    if ((codeL & 4) !== 0) vpL += stepL;
+    if ((codeL & 2) !== 0) vpL += stepL >> 1;
+    if ((codeL & 1) !== 0) vpL += stepL >> 2;
+    predL = Math.max(-32768, Math.min(32767, (codeL & 8) !== 0 ? predL - vpL : predL + vpL));
+    idxL = Math.max(0, Math.min(88, idxL + IMA_INDEX_TABLE[codeL]));
+    left[i] = predL / 32768;
+
+    const codeR = (packed >>> 4) & 0x0f;
+    const stepR = IMA_STEP_TABLE[idxR];
+    let vpR = stepR >> 3;
+    if ((codeR & 4) !== 0) vpR += stepR;
+    if ((codeR & 2) !== 0) vpR += stepR >> 1;
+    if ((codeR & 1) !== 0) vpR += stepR >> 2;
+    predR = Math.max(-32768, Math.min(32767, (codeR & 8) !== 0 ? predR - vpR : predR + vpR));
+    idxR = Math.max(0, Math.min(88, idxR + IMA_INDEX_TABLE[codeR]));
+    right[i] = predR / 32768;
+  }
+  return { left, right };
+}
+
+function decodePcm16LePayload(
+  payload: Uint8Array,
+  channels: number,
+  expectedFrames: number,
+): { left: Float32Array<ArrayBuffer>; right: Float32Array<ArrayBuffer> } | null {
+  const safeCh = Math.max(1, Math.min(8, channels || 2));
+  const bytesPerFrame = safeCh * 2;
+  const availFrames = Math.floor(payload.byteLength / bytesPerFrame);
+  const frames = expectedFrames > 0 ? Math.min(availFrames, expectedFrames) : availFrames;
+  if (frames <= 0) {
+    return null;
+  }
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const left: Float32Array<ArrayBuffer> = new Float32Array(frames);
+  const right: Float32Array<ArrayBuffer> = new Float32Array(frames);
+  for (let i = 0; i < frames; i++) {
+    const base = i * bytesPerFrame;
+    const sL = view.getInt16(base, true) / 32768;
+    const sR = safeCh >= 2 ? view.getInt16(base + 2, true) / 32768 : sL;
+    left[i] = sL;
+    right[i] = sR;
+  }
+  return { left, right };
+}
 
 let cachedSupportedCodecsPromise: Promise<StreamCodecName[]> | null = null;
 
@@ -265,6 +348,7 @@ export class NetherLinkStreamPlayer {
 
   private frameCounter = 0;
   private totalRenderedFrames = 0;
+  private sessionRenderedFrames = 0;
   private receivedVideoPackets = 0;
   private firstVideoPacketAt = 0;
   private currentMeasuredFps = 0;
@@ -274,6 +358,12 @@ export class NetherLinkStreamPlayer {
   private reconnectTimer: number | null = null;
   private pendingViewportSize: { readonly width: number; readonly height: number } | null = null;
   private lastTextInputActive = false;
+  private audioCtx: AudioContext | null = null;
+  private audioGain: GainNode | null = null;
+  private readonly activeAudioSources = new Set<AudioBufferSourceNode>();
+  private nextAudioPlayTime = 0;
+  private audioMuted = false;
+  private audioUnlockHandler: (() => void) | null = null;
   private disposed = false;
 
   constructor(
@@ -287,14 +377,33 @@ export class NetherLinkStreamPlayer {
     return Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
   }
 
+  public get isMuted(): boolean {
+    return this.audioMuted;
+  }
+
+  public setMuted(muted: boolean): void {
+    this.audioMuted = Boolean(muted);
+    if (this.audioGain && this.audioCtx) {
+      this.audioGain.gain.setValueAtTime(this.audioMuted ? 0 : 1, this.audioCtx.currentTime);
+    }
+    if (this.audioMuted) {
+      this.stopScheduledAudioSources();
+      this.nextAudioPlayTime = 0;
+    } else if (this.audioCtx && this.audioCtx.state === 'suspended') {
+      void this.audioCtx.resume().catch(() => undefined);
+    }
+  }
+
   public async connect(params: StreamConnectParams): Promise<void> {
     if (this.disposed) {
       return;
     }
+    this.clearReconnectTimer();
     this.currentParams = params;
     this.closeTransportOnly();
     this.destroyVideoDecoder();
     this.updateTextInputState(false);
+    this.sessionRenderedFrames = 0;
     this.receivedVideoPackets = 0;
     this.firstVideoPacketAt = 0;
 
@@ -363,6 +472,10 @@ export class NetherLinkStreamPlayer {
       if (typeof data === 'string') {
         this.handleTextMessage(data);
       } else if (data instanceof ArrayBuffer) {
+        // 音频包旁路视频硬解串行链直接解码播放，避免 VideoDecoder 异步配置 IPC 阻塞引发欠载和爆音
+        if (this.tryHandleAudioBinaryPacket(data)) {
+          return;
+        }
         // 严格按序串行处理每一个视频包，杜绝 CONFIG 包与紧随其后的 KEYFRAME 包在异步 isConfigSupported 期间并发互相销毁解码器
         this.packetChain = this.packetChain
           .then(() => {
@@ -518,6 +631,7 @@ export class NetherLinkStreamPlayer {
     this.clearReconnectTimer();
     this.closeTransportOnly();
     this.destroyVideoDecoder();
+    this.destroyAudioOutput();
     this.updateTextInputState(false);
   }
 
@@ -586,6 +700,35 @@ export class NetherLinkStreamPlayer {
     }
   }
 
+  private tryHandleAudioBinaryPacket(buffer: ArrayBuffer): boolean {
+    if (buffer.byteLength <= 24) {
+      return false;
+    }
+    const view = new DataView(buffer);
+    if (
+      view.getUint8(0) !== 0x4e ||
+      view.getUint8(1) !== 0x4c ||
+      view.getUint8(2) !== 0x53 ||
+      view.getUint8(3) !== 0x56
+    ) {
+      return false;
+    }
+    const codecId = view.getUint8(4);
+    if (codecId !== CODEC_ID_IMA_ADPCM && codecId !== CODEC_ID_PCM_I16LE) {
+      return false;
+    }
+    const payloadLen = view.getUint32(20, false);
+    if (24 + payloadLen > buffer.byteLength) {
+      return true;
+    }
+    const sampleRate = view.getUint16(6, false);
+    const channels = view.getUint16(8, false);
+    const sampleFrames = view.getUint16(10, false) || sampleRate;
+    const payload = new Uint8Array(buffer, 24, payloadLen);
+    this.feedAudioPacket(codecId, sampleRate, channels, sampleFrames, payload);
+    return true;
+  }
+
   private async handleBinaryPacket(buffer: ArrayBuffer): Promise<void> {
     if (buffer.byteLength <= 24) {
       return;
@@ -615,6 +758,13 @@ export class NetherLinkStreamPlayer {
       return;
     }
 
+    const payload = new Uint8Array(buffer, 24, payloadLen);
+
+    if (codecId === CODEC_ID_IMA_ADPCM || codecId === CODEC_ID_PCM_I16LE) {
+      this.feedAudioPacket(codecId, width, height, fullWidth, payload);
+      return;
+    }
+
     if ((flags & FLAG_CONFIG) === 0) {
       this.updateTextInputState((flags & FLAG_TEXT_INPUT) !== 0);
     }
@@ -623,7 +773,6 @@ export class NetherLinkStreamPlayer {
     this.lastHeight = height;
     this.lastFullWidth = fullWidth;
     this.lastFullHeight = fullHeight;
-    const payload = new Uint8Array(buffer, 24, payloadLen);
 
     if (codecId === CODEC_ID_MJPEG) {
       this.activeCodec = 'mjpeg';
@@ -687,7 +836,7 @@ export class NetherLinkStreamPlayer {
     if (this.firstVideoPacketAt === 0) {
       this.firstVideoPacketAt = performance.now();
     } else if (
-      this.totalRenderedFrames === 0 &&
+      this.sessionRenderedFrames === 0 &&
       this.receivedVideoPackets >= 4 &&
       performance.now() - this.firstVideoPacketAt >= 1200
     ) {
@@ -855,6 +1004,7 @@ export class NetherLinkStreamPlayer {
 
     this.frameCounter++;
     this.totalRenderedFrames++;
+    this.sessionRenderedFrames++;
     const now = performance.now();
     const elapsed = now - this.fpsWindowStartedAt;
     if (elapsed >= 900) {
@@ -908,6 +1058,8 @@ export class NetherLinkStreamPlayer {
 
   private closeTransportOnly(): void {
     this.connectSeq++;
+    this.stopScheduledAudioSources();
+    this.nextAudioPlayTime = 0;
     const prev = this.ws;
     this.ws = null;
     this.pendingJpegPacket = null;
@@ -936,6 +1088,169 @@ export class NetherLinkStreamPlayer {
       } catch {
         // 忽略释放异常
       }
+    }
+  }
+
+  private stopScheduledAudioSources(): void {
+    for (const src of this.activeAudioSources) {
+      src.onended = null;
+      try {
+        src.stop();
+      } catch {
+        // 忽略已结束节点异常
+      }
+      try {
+        src.disconnect();
+      } catch {
+        // 忽略断开异常
+      }
+    }
+    this.activeAudioSources.clear();
+  }
+
+  private detachAudioUnlockHandler(): void {
+    if (this.audioUnlockHandler) {
+      window.removeEventListener('pointerdown', this.audioUnlockHandler, true);
+      window.removeEventListener('keydown', this.audioUnlockHandler, true);
+      this.audioUnlockHandler = null;
+    }
+  }
+
+  private ensureAudioContext(): AudioContext | null {
+    if (this.disposed) {
+      return null;
+    }
+    if (this.audioCtx) {
+      if (this.audioCtx.state !== 'closed') {
+        return this.audioCtx;
+      }
+      this.stopScheduledAudioSources();
+      this.audioGain = null;
+      this.audioCtx = null;
+      this.nextAudioPlayTime = 0;
+      this.detachAudioUnlockHandler();
+    }
+    const AudioCtxCtor =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (typeof AudioCtxCtor !== 'function') {
+      return null;
+    }
+    try {
+      const ctx = new AudioCtxCtor({ latencyHint: 'interactive' });
+      const gain = ctx.createGain();
+      gain.gain.value = this.audioMuted ? 0 : 1;
+      gain.connect(ctx.destination);
+      this.audioCtx = ctx;
+      this.audioGain = gain;
+
+      if (ctx.state === 'suspended' && !this.audioUnlockHandler) {
+        const unlock = () => {
+          const cur = this.audioCtx;
+          if (!cur || cur.state === 'closed' || cur.state === 'running') {
+            this.detachAudioUnlockHandler();
+            return;
+          }
+          if (!this.audioMuted && cur.state === 'suspended') {
+            void cur
+              .resume()
+              .then(() => {
+                if (!this.audioCtx || this.audioCtx.state === 'running') {
+                  this.detachAudioUnlockHandler();
+                }
+              })
+              .catch(() => undefined);
+          }
+        };
+        this.audioUnlockHandler = unlock;
+        window.addEventListener('pointerdown', unlock, true);
+        window.addEventListener('keydown', unlock, true);
+        void ctx
+          .resume()
+          .then(() => {
+            if (!this.audioCtx || this.audioCtx.state === 'running') {
+              this.detachAudioUnlockHandler();
+            }
+          })
+          .catch(() => undefined);
+      }
+      return ctx;
+    } catch {
+      return null;
+    }
+  }
+
+  private destroyAudioOutput(): void {
+    this.detachAudioUnlockHandler();
+    this.stopScheduledAudioSources();
+    this.nextAudioPlayTime = 0;
+    this.audioGain = null;
+    const ctx = this.audioCtx;
+    this.audioCtx = null;
+    if (ctx) {
+      void ctx.close().catch(() => undefined);
+    }
+  }
+
+  private feedAudioPacket(
+    codecId: number,
+    sampleRate: number,
+    channels: number,
+    sampleFrames: number,
+    payload: Uint8Array,
+  ): void {
+    if (this.disposed || this.audioMuted) {
+      return;
+    }
+    const ctx = this.ensureAudioContext();
+    if (!ctx || !this.audioGain) {
+      return;
+    }
+    // 浏览器挂起音频上下文期间跳过逐包解码与高频 resume，等待首次用户交互回调解锁
+    if (ctx.state !== 'running') {
+      return;
+    }
+
+    const safeRate = Math.max(8000, Math.min(96000, sampleRate || 48000));
+    const decoded =
+      codecId === CODEC_ID_IMA_ADPCM
+        ? decodeImaAdpcmStereoPayload(payload, sampleFrames)
+        : decodePcm16LePayload(payload, channels, sampleFrames);
+    if (!decoded || decoded.left.length === 0) {
+      return;
+    }
+
+    try {
+      const audioBuf = ctx.createBuffer(2, decoded.left.length, safeRate);
+      audioBuf.copyToChannel(decoded.left, 0);
+      audioBuf.copyToChannel(decoded.right, 1);
+
+      const now = ctx.currentTime;
+      if (this.nextAudioPlayTime < now + 0.004) {
+        // 首次开播或短暂欠载：预置 28ms 轻量抗抖动安全垫
+        this.nextAudioPlayTime = now + 0.028;
+      } else if (this.nextAudioPlayTime - now > 0.14) {
+        // 网络突发积压超 140ms：先停掉尚未播完的未来排期源再追帧，防止新旧音频重叠混音爆音
+        this.stopScheduledAudioSources();
+        this.nextAudioPlayTime = now + 0.038;
+      }
+
+      const src = ctx.createBufferSource();
+      src.buffer = audioBuf;
+      src.connect(this.audioGain);
+      this.activeAudioSources.add(src);
+      src.onended = () => {
+        this.activeAudioSources.delete(src);
+        try {
+          src.disconnect();
+        } catch {
+          // 忽略断开异常
+        }
+      };
+      src.start(this.nextAudioPlayTime);
+      this.nextAudioPlayTime += audioBuf.duration;
+    } catch {
+      // 忽略异常采样率单包错误
     }
   }
 }

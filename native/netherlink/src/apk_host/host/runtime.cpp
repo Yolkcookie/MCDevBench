@@ -1,12 +1,16 @@
 #include "runtime.hpp"
 #include "graphics.hpp"
+#include "window.hpp"
 #include <windows.h>
 #include <bcrypt.h>
+#include <algorithm>
 #include <bit>
+#include <cctype>
 #include <cmath>
 #include <cstring>
-#include <thread>
 #include <format>
+#include <iostream>
+#include <thread>
 
 namespace apk {
     namespace {
@@ -20,6 +24,10 @@ namespace apk {
             {"strlen", Operation::length},
             {"strcmp", Operation::strings},
             {"strncmp", Operation::prefix},
+            {"strcpy", Operation::string_copy},
+            {"strncpy", Operation::padded_copy},
+            {"strrchr", Operation::last_char},
+            {"atof", Operation::parse_double},
             {"__strlen_chk", Operation::checked_length},
             {"__memcpy_chk", Operation::checked_copy},
             {"__memmove_chk", Operation::checked_copy},
@@ -34,7 +42,40 @@ namespace apk {
             {"tanf", Operation::tan_float},
             {"atanf", Operation::atan_float},
             {"powf", Operation::pow_float},
-            {"ldexpf", Operation::scale_float}
+            {"ldexpf", Operation::scale_float},
+            {"expf", Operation::exp_float},
+            {"exp2f", Operation::exp2_float},
+            {"logf", Operation::log_float},
+            {"log2f", Operation::log2_float},
+            {"log10f", Operation::log10_float},
+            {"sqrtf", Operation::sqrt_float},
+            {"floorf", Operation::floor_float},
+            {"ceilf", Operation::ceil_float},
+            {"fabsf", Operation::fabs_float},
+            {"modff", Operation::modf_float},
+            {"frexpf", Operation::frexp_float},
+            {"fmod", Operation::remainder_double},
+            {"sincos", Operation::sincos_double},
+            {"atan2", Operation::atan2_double},
+            {"sin", Operation::sin_double},
+            {"cos", Operation::cos_double},
+            {"asin", Operation::asin_double},
+            {"acos", Operation::acos_double},
+            {"tan", Operation::tan_double},
+            {"atan", Operation::atan_double},
+            {"pow", Operation::pow_double},
+            {"ldexp", Operation::scale_double},
+            {"exp", Operation::exp_double},
+            {"exp2", Operation::exp2_double},
+            {"log", Operation::log_double},
+            {"log2", Operation::log2_double},
+            {"log10", Operation::log10_double},
+            {"sqrt", Operation::sqrt_double},
+            {"floor", Operation::floor_double},
+            {"ceil", Operation::ceil_double},
+            {"fabs", Operation::fabs_double},
+            {"modf", Operation::modf_double},
+            {"frexp", Operation::frexp_double}
         };
         enum class Native : uint32_t {
             self = 1,
@@ -44,6 +85,8 @@ namespace apk {
             tryLock,
             ndkTryLock,
             duplicateString,
+            alignedAllocation,
+            reallocate,
             semWait,
             semPost,
             getEnv,
@@ -63,6 +106,8 @@ namespace apk {
             caret,
             timeSeconds,
             findChar,
+            readLock,
+            readUnlock,
         };
         const std::unordered_map<string, Native> nativeImports{
             {"gettid", Native::self},
@@ -72,6 +117,8 @@ namespace apk {
             {"pthread_mutex_unlock", Native::unlock},
             {"pthread_mutex_trylock", Native::tryLock},
             {"strdup", Native::duplicateString},
+            {"posix_memalign", Native::alignedAllocation},
+            {"realloc", Native::reallocate},
             {"sem_post", Native::semPost},
             {"vm:6", Native::getEnv},
             {"jni:15", Native::jniZero},
@@ -83,6 +130,8 @@ namespace apk {
             {"sem_wait", Native::semWait},
             {"sem_trywait", Native::semWait},
             {"ndk:try_lock", Native::ndkTryLock},
+            {"ndk:read_lock", Native::readLock},
+            {"ndk:read_unlock", Native::readUnlock},
             {"ndk:steady_clock", Native::steadyClock},
             {"ndk:system_clock", Native::systemClock},
             {"malloc", Native::allocate},
@@ -104,21 +153,68 @@ namespace apk {
             {"glActiveTexture", GLScalar::active},
             {"glUseProgram", GLScalar::program},
             {"glEnable", GLScalar::enable},
-            {"glDisable", GLScalar::disable}
+            {"glDisable", GLScalar::disable},
+            {"glBindVertexArray", GLScalar::vao},
+            {"glEnableVertexAttribArray", GLScalar::enableAttrib},
+            {"glDisableVertexAttribArray", GLScalar::disableAttrib},
+            {"glBlendFunc", GLScalar::blendFunc},
+            {"glBlendEquationSeparate", GLScalar::blendEqSeparate},
+            {"glFrontFace", GLScalar::frontFace},
+            {"glBindRenderbuffer", GLScalar::bindRenderbuffer},
+            {"glStencilMaskSeparate", GLScalar::stencilMaskSeparate}
         };
+        // 注意：故意不包含 pthread_setname_np，确保捕获 Guest 线程名以识别本地 Server Thread 并赋予高优先级
+        bool isNoopZeroPthread(string_view n) noexcept {
+            return n == "pthread_mutex_init" || n == "pthread_mutex_destroy" || n == "pthread_cond_init"
+                || n == "pthread_cond_destroy" || n == "pthread_mutexattr_init" || n == "pthread_mutexattr_settype"
+                || n == "pthread_mutexattr_destroy" || n == "pthread_condattr_init" || n == "pthread_condattr_setclock"
+                || n == "pthread_condattr_destroy" || n == "pthread_attr_init" || n == "pthread_attr_destroy"
+                || n == "pthread_attr_setdetachstate" || n == "pthread_attr_setstacksize" || n == "pthread_detach"
+                || n == "pthread_rwlock_init" || n == "pthread_rwlock_rdlock" || n == "pthread_rwlock_wrlock"
+                || n == "pthread_rwlock_tryrdlock" || n == "pthread_rwlock_trywrlock" || n == "pthread_rwlock_unlock"
+                || n == "pthread_rwlock_destroy";
+        }
+        bool containsIgnoreCase(string_view hay, string_view needle) noexcept {
+            if (needle.empty() || hay.size() < needle.size()) return false;
+            for (size_t i = 0; i + needle.size() <= hay.size(); ++i) {
+                bool ok = true;
+                for (size_t j = 0; j < needle.size(); ++j) {
+                    if (std::tolower(static_cast<unsigned char>(hay[i + j]))
+                        != std::tolower(static_cast<unsigned char>(needle[j]))) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) return true;
+            }
+            return false;
+        }
+        // 与 NEMC-Dev-Runner 对齐的基岩版服务端线程命名识别规则
+        bool isServerThreadName(string_view raw) noexcept {
+            if (raw.empty()) return false;
+            if (raw.size() == 6 && containsIgnoreCase(raw, "server")) return true;
+            return containsIgnoreCase(raw, "serverinst") || containsIgnoreCase(raw, "server thread")
+                || containsIgnoreCase(raw, "serverthread") || containsIgnoreCase(raw, "server_thread")
+                || containsIgnoreCase(raw, "mc_server") || containsIgnoreCase(raw, "mcserver");
+        }
         uint64_t capacity(size_t size) {
             auto step = size <= 4096 ? 16ull : 1ull << (std::bit_width(size) - 5);
             return (std::max<size_t>(size, 1) + step - 1) & ~(step - 1);
         }
     } // namespace
-    Host::Host(Source& apk, const wchar_t* cache, bool parallel)
-    : dualRequested(parallel),
+
+    Host::Host(Source& apk, const wchar_t* cache, unsigned lanes, unsigned workers, bool weakLock, bool muteAudio)
+    : nativeWeakLock(weakLock),
+      laneLimit(lanes),
       slots((stop - traps) / 8),
       bridge{traps, slots.size(), slots.data(), nullptr, nullptr},
-      cpu(nldyn::nl_dyn_create(&bridge, stop, cache), nldyn::nl_dyn_destroy),
+      cpu(nldyn::nl_dyn_create_with_workers(&bridge, stop, cache, workers), nldyn::nl_dyn_destroy),
+      silentAudio(muteAudio),
+      audio(std::make_unique<AudioEngine>(muteAudio)),
       source(apk),
       caching(cache != nullptr) {
         if (!cpu) throw std::runtime_error("cannot create ARM64 CPU");
+        if (!lanes || lanes > nldyn::maxLanes) throw std::runtime_error("invalid guest lane count");
         // The native host never reads per-import counts. Keeping the slot
         // table read-only avoids bouncing its cache lines between JIT lanes.
         nl_dyn_count_imports(cpu.get(), false);
@@ -130,19 +226,27 @@ namespace apk {
         profiler = alloc(page);
         map(traps, stop - traps + page, 5);
         put<uint32_t>(stop, 0xd4000021);
+        // 严格保留前 4 槽与第 5 槽固定地址布局，匹配 thread_queries.inc 零退出内联机器码
+        static_assert(traps == nldyn::queryBase);
+        for (size_t i = 0; i < nldyn::queryNames.size(); ++i)
+            if (trap(nldyn::queryNames[i]) != traps + 8 * i)
+                throw std::runtime_error("invalid thread query stub layout");
+        if (nativeWeakLock && trap("ndk:weak_lock") != nldyn::weakLockPc)
+            throw std::runtime_error("invalid weak promotion stub layout");
         threads.emplace_back();
         map(0x1000000, 8 << 20, 3);
-        state().tls         = alloc(page);
-        thread().error      = alloc(4);
-        vm                  = table("vm:", 8);
-        env                 = table("jni:", 233);
-        activity            = object(string(activityClass));
-        assets              = object("android/content/res/AssetManager");
-        config              = object("android/content/res/Configuration");
-        classLoader         = object("java/lang/ClassLoader");
-        window              = alloc(8);
-        auto standard       = alloc(page);
-        dataSymbols["__sF"] = standard;
+        state().tls            = alloc(page);
+        thread().queries.id    = 1;
+        thread().queries.error = alloc(4);
+        vm                     = table("vm:", 8);
+        env                    = table("jni:", 233);
+        activity               = object(string(activityClass));
+        assets                 = object("android/content/res/AssetManager");
+        config                 = object("android/content/res/Configuration");
+        classLoader            = object("java/lang/ClassLoader");
+        window                 = alloc(8);
+        auto standard          = alloc(page);
+        dataSymbols["__sF"]    = standard;
         for (auto [key, p] : std::initializer_list<std::pair<string, Addr>>{
                  {"stdin", standard},
                  {"stdout", standard + 152},
@@ -153,6 +257,9 @@ namespace apk {
             put(ref, p);
             dataSymbols[key] = ref;
         }
+    }
+    Host::~Host() {
+        if (audio) audio->stopAll();
     }
     void Host::check(int result) const {
         if (result < 0) throw std::runtime_error(nl_dyn_error(activeCpu()));
@@ -222,31 +329,59 @@ namespace apk {
         write(ref, s.c_str(), s.size() + 1);
         return ref;
     }
-    // In a JIT callback, state() is a stale snapshot. Only use the live
-    // argument registers, and defer anything that may modify executable maps.
     nldyn::FastResult Host::fastImport(void* context, uint32_t code, const uint64_t* args, uint64_t* out) noexcept {
         auto& host = *static_cast<Host*>(context);
         return host.invokeFast(host.current, code, args, out);
     }
     nldyn::FastResult Host::workerImport(void* context, uint32_t code, const uint64_t* args, uint64_t* out) noexcept {
-        // No EGL context is current on this thread. Dispatch such calls at
-        // the rendezvous, never from a secondary CPU callback.
+        // 副车道无 EGL 上下文，图形调用全部退回主线程汇合点分发
         if (code >= uint32_t(GLScalar::texture)) return nldyn::FastResult::defer;
-        auto& host = *static_cast<Host*>(context);
-        return host.invokeFast(host.pairedThread, code, args, out);
+        auto& lane = *static_cast<Lane*>(context);
+        return lane.host.invokeFast(lane.tid, code, args, out);
     }
-    void Host::enableWorker() {
-        auto lane = nldyn::nl_dyn_peer(cpu.get());
-        if (!lane) throw std::runtime_error(std::string("cannot attach worker: ") + nl_dyn_error(cpu.get()));
-        nldyn::nl_dyn_set_fast_call(lane, this, workerImport);
-        worker.emplace(lane, performancePool);
+    void Host::enableWorkers() {
+        if (worker || laneLimit <= 1) return;
+        auto attach = [&](unsigned index) {
+            auto* lane = nldyn::nl_dyn_peer_at(cpu.get(), index);
+            if (!lane) throw std::runtime_error(std::string("cannot attach worker: ") + nl_dyn_error(cpu.get()));
+            return lane;
+        };
+        auto* second = attach(1);
+        // 三路并行时先创建第三条执行车道，再将主/次车道切分至高性能核心池
+        if (laneLimit >= 3) {
+            extra.emplace(*this, attach(2), PerformancePool{});
+            nldyn::nl_dyn_set_fast_call(extra->executor.cpu, &*extra, workerImport);
+        }
+        worker.emplace(*this, second, performancePool);
+        nldyn::nl_dyn_set_fast_call(second, &*worker, workerImport);
     }
     nldyn::FastResult Host::invokeFast(size_t tid, uint32_t code, const uint64_t* args, uint64_t* out) noexcept {
-        // Thread IDs, TLS keys, errno slots and clock anchors cannot change
-        // during a paired slice. These reads need no callback serialization.
+        // 互斥锁走 512 独立缓存行分槽自旋，不再多核争抢同一把全局 callbackMutex
         switch (Native(code)) {
+        case Native::lock:
+        case Native::tryLock:
+        case Native::ndkTryLock:
+        case Native::unlock: {
+            using Result  = GuestMutexes::Result;
+            const auto op = Native(code);
+            const auto rc = locks.fast(args[0], unsigned(tid), op == Native::unlock, worker && worker->tid);
+            if (rc == Result::defer || (rc == Result::busy && op == Native::lock)) return nldyn::FastResult::defer;
+            if (op == Native::ndkTryLock) *out = rc == Result::success;
+            else *out = rc == Result::busy ? 16 : 0;
+            break;
+        }
+        case Native::readLock:
+        case Native::readUnlock: {
+            const bool release = Native(code) == Native::readUnlock;
+            const Addr address = args[0];
+            if (!readers.lock || !locks.whileIdle(address, worker && worker->tid, [&]() noexcept {
+                    return NdkReaders::adjust(activeCpu(), address, release);
+                }))
+                return nldyn::FastResult::defer;
+            *out = 0;
+            break;
+        }
         case Native::caret: {
-            // Only the read-only GameActivity query can bypass general JNI.
             auto i = ids.find(args[2]);
             if (args[0] != env || args[1] != activity || i == ids.end() || i->second.type != activityClass
                 || i->second.name != "getCaretPosition" || i->second.signature != "()I")
@@ -265,7 +400,7 @@ namespace apk {
             *out = threads[tid].specific(args[0]);
             break;
         case Native::errLocation:
-            *out = threads[tid].error;
+            *out = threads[tid].queries.error;
             break;
         case Native::steadyClock:
             *out = gameTime.read();
@@ -279,9 +414,8 @@ namespace apk {
         return nldyn::FastResult::handled;
     }
     std::unique_lock<std::mutex> Host::lockWhilePaired(std::mutex& mutex) {
-        // Only the foreground submits work. After observing idle (acquire),
-        // no new callback can start until it submits the next slice.
-        if (!pairedThread || !worker->busy()) return {};
+        if (!worker || !worker->tid) return {};
+        if (!worker->executor.busy() && (!extra || !extra->executor.busy())) return {};
         std::unique_lock lock(mutex, std::defer_lock);
         for (int i = 0; i < 16; ++i) {
             if (lock.try_lock()) return lock;
@@ -297,9 +431,7 @@ namespace apk {
         const Addr a    = args[0];
         try {
             if (code >= uint32_t(GLScalar::texture)) {
-                if (!host.graphics) return Result::defer;
-                // EGL is foreground-only. Vertex setup needs the allocation
-                // index; other draws use only this lane's registers and TLB.
+                if (!host.graphics || tid != 1) return Result::defer;
                 if (code >= Graphics::streamBase) {
                     const auto&                  name = host.names.at(code - Graphics::streamBase);
                     std::unique_lock<std::mutex> lock;
@@ -309,14 +441,13 @@ namespace apk {
                 return Result::handled;
             }
             const auto op = Native(code);
-            // Mappings stay frozen during Run. No fast callback needs both
-            // the allocator index and scheduler state; new operations default
-            // to serialized dispatch unless explicitly classified here.
             std::unique_lock<std::mutex> lock;
             switch (op) {
             case Native::allocate:
+            case Native::alignedAllocation:
             case Native::duplicateString:
             case Native::release:
+            case Native::reallocate:
                 lock = lockWhilePaired(heapMutex);
                 break;
             case Native::findChar:
@@ -333,20 +464,8 @@ namespace apk {
                 break;
             }
             switch (op) {
-            case Native::lock:
-            case Native::tryLock:
-                if (!locks.acquire(a, unsigned(tid))) {
-                    if (op == Native::lock) return Result::defer;
-                    *out = 16;
-                }
-                break;
-            case Native::ndkTryLock:
-                *out = locks.acquire(a, unsigned(tid)); // libc++ returns bool, not pthread's errno.
-                break;
             case Native::findChar:
             case Native::duplicateString: {
-                // Heap expansion belongs to the scheduler, not the JIT callback.
-                // For long strings the regular ABI adapter handles the entire copy.
                 char       value[256];
                 const auto count = std::min<size_t>(sizeof(value), page - a % page);
                 host.read(a, value, count);
@@ -366,7 +485,7 @@ namespace apk {
             }
             case Native::semPost:
                 if (!host.postSemaphore(a)) return Result::defer;
-                if (host.yield) return Result::reschedule;
+                if (host.yield.load(std::memory_order_relaxed)) return Result::reschedule;
                 break;
             case Native::getEnv:
                 if (a != host.vm || args[1] < 0x1000000 || args[1] > heapBase - sizeof(Addr)) return Result::defer;
@@ -383,12 +502,48 @@ namespace apk {
                 --it->second;
                 break;
             }
-            case Native::unlock:
-                host.unlock(a, tid);
-                if (host.yield) return Result::reschedule;
+            case Native::alignedAllocation: {
+                const Addr alignment = args[1], size = args[2];
+                const bool validOut =
+                    (a >= 0x1000000 && a <= heapBase - sizeof(Addr))
+                    || (a >= heapBase && a + sizeof(Addr) <= host.top)
+                    || (a >= 0x20000000ull && a < 0x1800000000ull);
+                if (!validOut || alignment < sizeof(Addr) || !std::has_single_bit(alignment) || alignment > page
+                    || size > imageLimit || capacity(size) + std::max<Addr>(alignment, 16) + 32 > host.end - host.top)
+                    return Result::defer;
+                host.put(a, host.allocate(size, alignment));
+                *out = 0;
                 break;
+            }
+            case Native::reallocate: {
+                const Addr newSz = args[1];
+                if (!a || !newSz || newSz > 65536) return Result::defer;
+                auto found = host.sizes.find(a);
+                if (found == host.sizes.end()) return Result::defer;
+                const size_t oldSz = found->second;
+                if (capacity(oldSz) == capacity(newSz)) {
+                    found->second = newSz;
+                    *out          = a;
+                    break;
+                }
+                if (capacity(newSz) + 32 > host.end - host.top) return Result::defer;
+                const Addr   ptr    = host.allocate(newSz);
+                const size_t copySz = std::min<size_t>(oldSz, newSz);
+                if (copySz <= page) {
+                    uint8_t tmp[page];
+                    host.read(a, tmp, copySz);
+                    host.write(ptr, tmp, copySz);
+                } else {
+                    thread_local Bytes tmp;
+                    if (tmp.size() < copySz) tmp.resize(copySz);
+                    host.read(a, tmp.data(), copySz);
+                    host.write(ptr, tmp.data(), copySz);
+                }
+                host.release(a);
+                *out = ptr;
+                break;
+            }
             case Native::allocate:
-                // Heap growth maps new pages and must happen outside Run().
                 if (a > imageLimit || capacity(a) + 16 > host.end - host.top) return Result::defer;
                 *out = host.allocate(a);
                 break;
@@ -403,7 +558,7 @@ namespace apk {
             case Native::broadcast:
             case Native::signal:
                 host.notifyCondition(a, op == Native::broadcast);
-                if (host.yield) return Result::reschedule;
+                if (host.yield.load(std::memory_order_relaxed)) return Result::reschedule;
                 break;
             case Native::timeOfDay:
             case Native::clock: {
@@ -443,17 +598,15 @@ namespace apk {
         else if (Graphics::isStream(name)) slots[names.size()].reserved = Graphics::streamBase + uint32_t(names.size());
         names.push_back(name);
         trapsByName.emplace(name, addr);
-        // Constant offline profiler results fit in a MOVZ + RET. Leave the
-        // pointer on the callback path if it ever needs a second immediate.
         uint32_t first = 0xd4000001; // SVC #0
-        if (isTracyOfflineZero(name) || name == "pthread_mutex_destroy") first = 0xd2800000;
+        if (isTracyOfflineZero(name) || isNoopZeroPthread(name)) first = 0xd2800000;
         if (isTracyGetProfiler(name) && !(profiler & ~0xffff0000ull))
             first = 0xd2a00000 | (uint32_t(profiler >> 16) << 5);
         put<uint64_t>(addr, 0xd65f03c000000000ull | first);
         return addr;
     }
 
-    void Host::registerImage(const string& name, Addr base, View data) {
+    string Host::imageDigest(View data) {
         unsigned char digest[32];
         if (BCryptHash(
                 BCRYPT_SHA256_ALG_HANDLE,
@@ -466,35 +619,163 @@ namespace apk {
             )
             < 0)
             throw std::runtime_error("cache identity unavailable");
-        string key = std::format("native:{}:{:x}:", name, base);
-        for (auto v : digest) key += std::format("{:02x}", v);
+        string hex;
+        for (auto v : digest) hex += std::format("{:02x}", v);
+        return hex;
+    }
+    void Host::registerImage(const string& name, Addr base, View data) {
+        string key = std::format("native:{}:{:x}:{}", name, base, imageDigest(data));
+        if (pgo) {
+            pgo->profile.images.push_back({base, data.size(), std::move(key)});
+            return;
+        }
         check(nl_dyn_register(cpu.get(), key.c_str(), base, data.size()));
     }
+    void Host::prepareTraces() {
+        auto&  profile = pgo->profile;
+        string manifest;
+        for (const auto& r : profile.images) manifest += r.key + "\n";
+        profile.identity = imageDigest({reinterpret_cast<const uint8_t*>(manifest.data()), manifest.size()});
+        string suffix;
+        if (!pgo->sampler) {
+            if (!profile.load(pgo->file))
+                throw std::runtime_error("PGO profile missing, damaged or for another image; run --pgo train");
+            suffix = (pgo->mode == PgoMode::use ? ":guided:" : ":warm:") + imageDigest(profile.bytes());
+        }
+        for (const auto& r : profile.images)
+            check(nl_dyn_register(cpu.get(), (r.key + suffix).c_str(), r.base, r.size));
+        if (pgo->sampler) return;
+        std::vector<nldyn::TraceRequest> requests;
+        for (const auto& s : profile.seeds)
+            requests.push_back({s.pc, s.fpcr, pgo->mode == PgoMode::use && s.preferTaken() ? s.branch : 0});
+        nldyn::PrimeStats result{};
+        const auto        begin = std::chrono::steady_clock::now();
+        check(nl_dyn_prime(cpu.get(), requests.data(), requests.size(), &result));
+        const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+        std::cout << std::format(
+            "pgo={} seeds={} submitted={} compiled={} restored={} guided={} pending={} prepare_ms={:.2f}",
+            pgo->mode == PgoMode::use ? "use" : "warm",
+            requests.size(),
+            result.submitted,
+            result.compiled,
+            result.restored,
+            result.guided,
+            result.pending,
+            ms
+        ) << std::endl;
+    }
+
+    void Host::saveTraining() {
+        auto& profile = pgo->profile;
+        pgo->sampler->collect(profile, [&](Addr pc) { return get<uint32_t>(pc); });
+        if (!profile.save(pgo->file)) throw std::runtime_error("could not save PGO profile or no usable samples");
+        auto preferred =
+            std::count_if(profile.seeds.begin(), profile.seeds.end(), [](const auto& s) { return s.preferTaken(); });
+        std::cout << "pgo=train samples=" << pgo->sampler->size() << " seeds=" << profile.seeds.size()
+                  << " preferred=" << preferred << " (instrumented run; not a performance baseline)" << std::endl;
+    }
+
     std::array<uint64_t, 6> Host::stats() {
         std::array<uint64_t, 6> out{};
         check(nl_dyn_stats(cpu.get(), out.data()));
         return out;
     }
 
-    void Host::spawn(Addr entry, Addr arg) {
-        if (threads.size() >= 32) throw std::runtime_error("guest thread limit");
-        auto& t     = threads.emplace_back();
-        Addr  stack = 0x20000000 + threads.size() * 0x800000;
+    void Host::tagGuestThreadName(size_t tidIndex, string_view rawName) {
+        if (tidIndex >= threads.size() || rawName.empty()) return;
+        auto& t       = threads[tidIndex];
+        t.threadName  = string(rawName);
+        t.isServer    = isServerThreadName(rawName);
+    }
+
+    bool Host::hasReadyServerThread() const noexcept {
+        for (size_t i = 2; i < threads.size(); ++i) {
+            if (threads[i].isServer && threads[i].wait == Thread::ready) return true;
+        }
+        return false;
+    }
+
+    void Host::yieldForServerIfSingleLane() noexcept {
+        if (!parallelGameplay() && hasReadyServerThread()) {
+            yield.store(true, std::memory_order_relaxed);
+        }
+    }
+
+    size_t Host::spawn(Addr entry, Addr arg) {
+        auto isJoinTarget = [&](size_t tid1Based) {
+            for (const auto& w : threads)
+                if (w.wait == Thread::joining && w.key == tid1Based) return true;
+            return false;
+        };
+        for (size_t i = 2; i < threads.size(); ++i) {
+            auto& slot = threads[i];
+            if (slot.wait == Thread::finished && slot.stackBase != 0 && !isJoinTarget(i + 1)) {
+                const Addr reuseStack = slot.stackBase;
+                const Addr reuseTls   = slot.state.tls ? slot.state.tls : alloc(page);
+                const Addr reuseErr   = slot.queries.error ? slot.queries.error : alloc(4);
+                slot                  = Thread{};
+                slot.stackBase        = reuseStack;
+                slot.state.sp         = reuseStack + (4 << 20) - 256;
+                slot.state.pc         = entry;
+                slot.state.x[30]      = stop;
+                slot.state.tls        = reuseTls;
+                slot.state.x[0]       = arg;
+                slot.queries.id       = i + 1;
+                slot.queries.error    = reuseErr;
+                put<uint32_t>(reuseErr, 0);
+                return i + 1;
+            }
+        }
+        if (threads.size() >= 96) throw std::runtime_error("guest thread limit");
+        auto&        t     = threads.emplace_back();
+        const size_t idx   = threads.size();
+        const Addr   stack = (idx <= 31) ? (0x20000000ull + idx * 0x800000ull)
+                                         : (0x1600000000ull + (idx - 31) * 0x800000ull);
         map(stack, 4 << 20, 3);
-        t.state.sp    = stack + (4 << 20) - 256;
-        t.state.pc    = entry;
-        t.state.x[30] = stop;
-        t.state.tls   = alloc(page);
-        t.state.x[0]  = arg;
-        t.error       = alloc(4);
+        t.stackBase     = stack;
+        t.state.sp      = stack + (4 << 20) - 256;
+        t.state.pc      = entry;
+        t.state.x[30]   = stop;
+        t.state.tls     = alloc(page);
+        t.state.x[0]    = arg;
+        t.queries.id    = idx;
+        t.queries.error = alloc(4);
+        return idx;
+    }
+
+    void Host::wakeJoiners(Addr finishedTid) {
+        for (auto& t : threads) {
+            if (t.wait == Thread::joining && t.key == finishedTid) {
+                t.key = 0;
+                wake(t);
+            }
+        }
+    }
+
+    void Host::sleepCurrentThreadAndJump(uint64_t delayNs, Addr nextPc) {
+        thread().wait     = Thread::sleeping;
+        thread().deadline = gameTime.read() + std::max<uint64_t>(1, delayNs);
+        state().pc        = nextPc;
+    }
+
+    void Host::terminateCurrentThread() {
+        state().pc    = stop;
+        thread().wait = Thread::finished;
+        wakeJoiners(current + 1);
     }
 
     bool Host::lock(Addr id, bool queue) { return locks.acquire(id, unsigned(current), queue); }
     void Host::wake(Thread& t) {
         t.wait = Thread::ready;
-        // Re-enter schedule() promptly when a blocked game thread wakes, or
-        // a solo foreground slice can now be paired with a ready worker.
-        if (&t == &threads[0] || (worker && !pairedThread && (current == 1 || &t == &threads[1]))) yield = true;
+        // UI 线程、被唤醒且未处于并行执行的服务端线程，或空闲可配对的主渲染切片均立即触发重新调度，
+        // 消除放置/挖掘方块后客户端唤醒本地 Server Thread 仍需空等当前渲染切片耗尽的延迟
+        const bool serverNeedsDispatch = t.isServer && gameTime.realtime()
+            && (!worker || (worker->tid != size_t(t.queries.id - 1)
+                            && (!extra || extra->tid != size_t(t.queries.id - 1))));
+        if (&t == &threads[0] || serverNeedsDispatch
+            || (worker && !worker->tid && (current == 1 || &t == &threads[1]) && parallelGameplay())) {
+            yield.store(true, std::memory_order_relaxed);
+        }
     }
     void Host::unlock(Addr id, size_t owner) {
         if (auto waiter = locks.release(id, unsigned(owner))) wake(threads[*waiter]);
@@ -519,6 +800,16 @@ namespace apk {
                 if (!all) break;
             }
     }
+    void Host::noteInteractiveInput() noexcept {
+        if (!gameTime.realtime()) return;
+        interactionBoostUntilNs_ = gameTime.read() + 250'000'000ULL;
+        if (framePacerSleep_ && threads.size() > 1 && threads[1].wait == Thread::sleeping) {
+            framePacerSleep_    = false;
+            threads[1].deadline = 0;
+            threads[1].wait     = Thread::ready;
+        }
+    }
+
     void Host::schedule() {
         if (pendingUi) {
             if (!uiEntry || threads[0].wait != Thread::parked) throw std::runtime_error("UI thread unavailable");
@@ -533,38 +824,124 @@ namespace apk {
             return;
         }
         for (;;) {
+            if (framePacerSleep_ && threads.size() > 1 && threads[1].wait == Thread::sleeping && graphics
+                && graphics->nativeWindow() && graphics->nativeWindow()->input.hasPending()) {
+                framePacerSleep_    = false;
+                threads[1].deadline = 0;
+                threads[1].wait     = Thread::ready;
+            }
             const auto now  = gameTime.read();
             Addr       next = UINT64_MAX;
-            for (auto& t : threads)
+            for (size_t idx = 0; idx < threads.size(); ++idx) {
+                auto& t = threads[idx];
                 if (t.deadline) {
                     if (t.deadline <= now) {
+                        if (idx == 1) framePacerSleep_ = false;
                         if (t.wait == Thread::condition) t.state.x[0] = 110;
                         t.deadline = 0;
                         t.wait     = Thread::ready;
                     } else next = std::min(next, t.deadline);
                 }
+            }
             const auto count    = threads.size();
             const auto previous = current;
-            for (size_t i = 1; i <= count; ++i) {
-                size_t j = (previous + i) % count;
-                auto&  t = threads[j];
-                if (t.wait != Thread::ready) continue;
+            auto       tryPick  = [&](size_t j) -> bool {
+                auto& t = threads[j];
+                if (t.wait != Thread::ready) return false;
                 current = j;
-                if (t.relock) {
-                    if (!lock(t.relock, true)) {
-                        t.wait = Thread::mutex;
-                        t.key  = t.relock;
-                        continue;
-                    }
-                    t.relock = 0;
+                if (!locks.reacquire(t.relock, unsigned(j), true)) {
+                    t.wait = Thread::mutex;
+                    t.key  = t.relock;
+                    return false;
                 }
-                return;
+                return true;
+            };
+            if (count > 0 && tryPick(0)) return;
+            if (gameTime.realtime() && count > 2) {
+                const bool parallelActive = parallelGameplay();
+                if (!parallelActive) {
+                    // 单路兼容（或菜单过渡态）：服务端线程具备最高后台优先级，防止在 ~27 条区块线程后排队饥饿；
+                    // 常规渲染与非服务端后台按 1:1 均衡交替，消除原先 88.9% 渲染独占导致方块交互延迟
+                    const bool prevWasServer = (previous >= 2 && previous < count && threads[previous].isServer);
+                    if (!prevWasServer) {
+                        for (size_t idx = 2; idx < count; ++idx) {
+                            if (threads[idx].isServer && tryPick(idx)) {
+                                singleFgStreak_ = 0;
+                                return;
+                            }
+                        }
+                    }
+                    if (singleFgStreak_ < 1 && tryPick(1)) {
+                        ++singleFgStreak_;
+                        return;
+                    }
+                    const size_t bgSpan = count - 2;
+                    if (bgRoundRobinCursor_ < 2 || bgRoundRobinCursor_ >= count) bgRoundRobinCursor_ = 2;
+                    for (size_t s = 0; s < bgSpan; ++s) {
+                        const size_t idx = 2 + ((bgRoundRobinCursor_ - 2 + s) % bgSpan);
+                        if (tryPick(idx)) {
+                            bgRoundRobinCursor_ = 2 + ((idx - 2 + 1) % bgSpan);
+                            singleFgStreak_     = 0;
+                            return;
+                        }
+                    }
+                    if (tryPick(1)) {
+                        singleFgStreak_ = 0;
+                        return;
+                    }
+                } else {
+                    // 多路并行实时态：主渲染跑 Lane 0、服务端优先直上 Lane 1、其余后台线程轮转上 Lane 2；
+                    // 若存在未获配对且带锁/阻塞待推进的服务端线程，立刻由主核接管而不空等连发渲染
+                    for (size_t idx = 2; idx < count; ++idx) {
+                        if (threads[idx].isServer && threads[idx].wait == Thread::ready && !threads[idx].canPair()
+                            && tryPick(idx)) {
+                            parallelFgStreak_ = 0;
+                            return;
+                        }
+                    }
+                    if (parallelFgStreak_ < 2 && tryPick(1)) {
+                        ++parallelFgStreak_;
+                        return;
+                    }
+                    const size_t bgSpan = count - 2;
+                    if (bgRoundRobinCursor_ < 2 || bgRoundRobinCursor_ >= count) bgRoundRobinCursor_ = 2;
+                    for (size_t s = 0; s < bgSpan; ++s) {
+                        const size_t idx = 2 + ((bgRoundRobinCursor_ - 2 + s) % bgSpan);
+                        if (threads[idx].wait == Thread::ready && !threads[idx].canPair() && tryPick(idx)) {
+                            bgRoundRobinCursor_ = 2 + ((idx - 2 + 1) % bgSpan);
+                            parallelFgStreak_   = 0;
+                            return;
+                        }
+                    }
+                    for (size_t s = 0; s < bgSpan; ++s) {
+                        const size_t idx = 2 + ((bgRoundRobinCursor_ - 2 + s) % bgSpan);
+                        if (tryPick(idx)) {
+                            bgRoundRobinCursor_ = 2 + ((idx - 2 + 1) % bgSpan);
+                            parallelFgStreak_   = 0;
+                            return;
+                        }
+                    }
+                    if (tryPick(1)) {
+                        parallelFgStreak_ = 0;
+                        return;
+                    }
+                }
+            } else {
+                for (size_t i = 1; i <= count; ++i) {
+                    const size_t j = (previous + i) % count;
+                    if (tryPick(j)) return;
+                }
             }
             if (next == UINT64_MAX) throw std::runtime_error("guest deadlock");
             if (!gameTime.realtime()) gameTime.advanceTo(next);
             else {
                 if (graphics) graphics->checkWindow();
-                std::this_thread::sleep_for(std::chrono::nanoseconds(std::min<Addr>(next - now, 4000000)));
+                const Addr remNs = next - now;
+                if (remNs <= 350'000ULL) {
+                    YieldProcessor();
+                } else {
+                    std::this_thread::sleep_for(std::chrono::nanoseconds(std::min<Addr>(remNs, 1'000'000ULL)));
+                }
             }
         }
     }
@@ -590,64 +967,171 @@ namespace apk {
             );
         }
     }
-    // Thread zero owns UI calls; thread one owns EGL. Respect the scheduler's
-    // turn even when it picked a worker first. A ready mutex waiter must still
-    // reacquire its lock through schedule() before it can join a pair.
-    size_t Host::partner() const {
-        if (!worker || !current || uiCaller || !threads[1].canPair()) return 0;
-        if (current > 1) return current;
-        for (size_t i = 2; i < threads.size(); i++)
-            if (threads[i].canPair()) return i;
+
+    bool Host::parallelGameplay() const {
+        return worker && !pairingPaused_ && gameTime.realtime() && !uiCaller && !pendingUi && !editor.visible
+            && graphics && controls.canPair(graphics->swaps)
+            && (screen == "hud_screen" || screen == "in_game_play_screen");
+    }
+
+    bool Host::resumeForPair(size_t id) {
+        auto& t = threads[id];
+        if (t.wait != Thread::ready || !t.relock || !locks.reacquire(t.relock, unsigned(id), false)) return false;
+        if (graphics && graphics->measuring) ++graphics->pairedRelocks;
+        return true;
+    }
+
+    size_t Host::backgroundPartner(size_t skipA, size_t skipB, bool allowRelock) {
+        const size_t n = threads.size();
+        if (n <= 2) return 0;
+        const auto isSkipped = [skipA, skipB](size_t tid) noexcept { return tid == skipA || tid == skipB; };
+        // 1. 最高优先级：优先将就绪的本地 Server Thread（含可通过 pairRelock 立即拿锁的）送入并行副车道
+        for (size_t i = 2; i < n; ++i) {
+            if (!isSkipped(i) && threads[i].isServer && threads[i].canPair()) return i;
+        }
+        if (allowRelock) {
+            for (size_t i = 2; i < n; ++i) {
+                if (!isSkipped(i) && threads[i].isServer && resumeForPair(i)) return i;
+            }
+        }
+        // 2. 公平轮转其他后台线程（区块生成、网格重建、FMOD 音频混音等），避免高编号线程饥饿
+        const size_t span = n - 2;
+        if (partnerCursor_ < 2 || partnerCursor_ >= n) partnerCursor_ = 2;
+        for (size_t step = 0; step < span; ++step) {
+            const size_t idx = 2 + ((partnerCursor_ - 2 + step) % span);
+            if (!isSkipped(idx) && threads[idx].canPair()) {
+                partnerCursor_ = 2 + ((idx - 2 + 1) % span);
+                return idx;
+            }
+        }
+        if (allowRelock) {
+            for (size_t step = 0; step < span; ++step) {
+                const size_t idx = 2 + ((partnerCursor_ - 2 + step) % span);
+                if (!isSkipped(idx) && resumeForPair(idx)) {
+                    partnerCursor_ = 2 + ((idx - 2 + 1) % span);
+                    return idx;
+                }
+            }
+        }
         return 0;
     }
 
-    int Host::runPair(size_t other, uint64_t& budget, uint64_t& workerBudget, bool switched) {
-        auto&      foreground = state();
-        auto&      bg         = threads[other];
-        const auto initial    = workerBudget;
-        const bool measure    = graphics->measuring;
-        const auto before     = FrameMeter::Clock::now();
-        pairedThread          = other;
+    size_t Host::partner(bool allowRelock) {
+        if (!current || !parallelGameplay() || !threads[current].canPair()) return 0;
+        if (current == 1) return backgroundPartner(0, 0, allowRelock);
+        if (threads[1].canPair() || (allowRelock && resumeForPair(1))) return current;
+        // 主渲染处于睡眠/等待态时，允许两条后台线程直接配对并行推进（如服务端 + 区块）
+        return backgroundPartner(current, 0, allowRelock);
+    }
+
+    void Host::completeSlice(Lane& lane, Slice& slice, size_t fgTid) {
+        auto& bg = threads[slice.tid];
+        if (slice.event < 0) throw std::runtime_error(nl_dyn_error(lane.executor.cpu));
+        if (bg.state.pc == stop) {
+            bg.wait = Thread::finished;
+            wakeJoiners(slice.tid + 1);
+        } else if (slice.event == 1) {
+            current = slice.tid;
+            dispatchTrap();
+            if (bg.wait != Thread::ready) slice.budget = 0;
+            current = fgTid;
+        } else if (slice.event == nldyn::rescheduleEvent) slice.budget = 0;
+        else if (slice.event != 0 && slice.event != 3) throw std::runtime_error("unexpected worker event");
+    }
+
+    int Host::runPrimary(nldyn::State& regs, uint64_t& budget, bool switched) noexcept {
+        if (pgo && pgo->sampler && current == 1 && graphics && graphics->measuring)
+            return pgo->sampler->run(cpu.get(), regs, budget, switched);
+        if (hotspots && current == 1 && graphics && graphics->measuring)
+            return hotspots->run(cpu.get(), regs, budget, switched);
+        return nl_dyn_run(cpu.get(), &regs, &budget, switched);
+    }
+
+    void Host::reportHotspots() const {
+        if (!hotspots) return;
+        std::cout << "profile=jit primary_samples=" << hotspots->pcs.size() << " dropped=" << hotspots->dropped
+                  << " (instrumented run; not a performance baseline)\n";
+        using Hit = std::pair<uint64_t, Addr>;
+        std::vector<Hit> hits;
+        auto             print = [&](std::string_view label, bool imports) {
+            const auto n = std::min<size_t>(hits.size(), 16);
+            std::partial_sort(hits.begin(), hits.begin() + n, hits.end(), std::greater<Hit>{});
+            for (size_t i = 0; i < n; ++i) {
+                const auto [count, at] = hits[i];
+                if (imports) std::cout << label << '=' << names.at(at) << " calls=" << count << '\n';
+                else std::cout << std::format("{}={:#x} samples={}\n", label, at, count);
+            }
+            hits.clear();
+        };
+        for (Addr mask : {~Addr(0), ~(page - 1)}) {
+            std::unordered_map<Addr, uint64_t> counts;
+            for (Addr pc : hotspots->pcs) ++counts[pc & mask];
+            for (auto [pc, count] : counts) hits.emplace_back(count, pc);
+            print(mask == ~Addr(0) ? "guest_pc" : "guest_page", false);
+        }
+        for (size_t i = 0; i < names.size(); ++i)
+            if (slots[i].calls) hits.emplace_back(slots[i].calls, i);
+        print("fast_import", true);
+    }
+
+    int Host::runParallel(uint64_t& budget, Slice& second, Slice& third, bool switched) {
+        const size_t fgTid      = current;
+        auto&        foreground = state();
+        auto&        primary    = worker->executor;
+        const bool   triple     = extra && third.tid && third.budget && threads[third.tid].canPair();
+        const auto   initial    = second.budget;
+        const auto   initial3   = third.budget;
+        const bool   measure    = graphics && graphics->measuring;
+        const auto   before     = FrameMeter::Clock::now();
+        worker->tid             = second.tid;
+        if (triple) extra->tid = third.tid;
         ++runs;
-        worker->start(bg.state, workerBudget, switched);
-        // Only register-only GL calls may continue while the peer runs.
-        // Never enter general host dispatch or mutate mappings until it stops.
+        primary.start(threads[second.tid].state, second.budget, switched);
+        if (triple) {
+            ++runs;
+            extra->executor.start(threads[third.tid].state, third.budget, switched);
+        }
         const auto begin = FrameMeter::Clock::now();
-        int        event = nl_dyn_run(cpu.get(), &foreground, &budget, switched);
+        int        event = runPrimary(foreground, budget, switched);
         try {
-            while (event == 1 && budget && worker->busy() && foreground.pc >= traps + 4 && foreground.pc <= stop) {
+            while (fgTid == 1 && event == 1 && budget && (primary.busy() || (triple && extra->executor.busy()))
+                   && foreground.pc >= traps + 4 && foreground.pc <= stop) {
                 const auto& name = names.at((foreground.pc - traps - 4) / 8);
                 if (!graphics->registerCommand(name, foreground)) break;
                 foreground.x[0] = 0;
                 ++runs;
-                event = nl_dyn_run(cpu.get(), &foreground, &budget, false);
+                event = runPrimary(foreground, budget, false);
             }
         } catch (...) {
-            // Publish the exception, but still join before unwinding the host.
             std::lock_guard lock(callbackMutex);
             fastError = std::current_exception();
         }
         const auto                  mainEnd = FrameMeter::Clock::now();
         FrameMeter::Clock::duration overlap{};
-        int                         secondary = worker->finish(workerBudget, begin, mainEnd, overlap, true);
-        pairedThread                          = 0;
+        if (triple) extra->executor.requestYield();
+        second.event = primary.finish(second.budget, begin, mainEnd, overlap, true);
+        if (triple) {
+            FrameMeter::Clock::duration ignored{};
+            third.event = extra->executor.finish(third.budget, begin, mainEnd, ignored, true);
+            extra->tid  = 0;
+        }
+        worker->tid = 0;
         if (measure) {
-            graphics->cpuTime     += FrameMeter::Clock::now() - before;
+            const auto joined      = FrameMeter::Clock::now();
+            graphics->cpuTime     += joined - before;
+            graphics->joinTime    += joined - mainEnd;
             graphics->overlapTime += overlap;
             ++graphics->pairedRuns;
-            graphics->workerInsns += initial - workerBudget;
+            graphics->workerInsns += initial - second.budget;
+            if (triple) {
+                ++graphics->tripleRuns;
+                graphics->thirdInsns += initial3 - third.budget;
+            }
         }
         if (fastError) std::rethrow_exception(fastError);
         check(event);
-        if (secondary < 0) throw std::runtime_error(nl_dyn_error(worker->cpu));
-        if (bg.state.pc == stop) bg.wait = Thread::finished;
-        else if (secondary == 1) {
-            current = other;
-            dispatchTrap();
-            if (bg.wait != Thread::ready) workerBudget = 0;
-            current = 1;
-        } else if (secondary == nldyn::rescheduleEvent) workerBudget = 0;
-        else if (secondary != 0 && secondary != 3) throw std::runtime_error("unexpected worker event");
+        completeSlice(*worker, second, fgTid);
+        if (triple) completeSlice(*extra, third, fgTid);
         return event;
     }
 
@@ -655,28 +1139,63 @@ namespace apk {
         paused = false;
         for (unsigned slice = 0; slice < 32768; ++slice) {
             if (graphics) graphics->checkWindow();
-            const auto scheduled = current;
-            const auto other     = partner();
-            if (other) current = 1;
-            // Use idle foreground time up to a full slice, but request a
-            // yield at the next safe block edge whenever the foreground stops.
-            uint64_t workerBudget = 500000;
-            uint64_t budget       = 500000;
-            // If a worker is running alone, revisit foreground deadlines
-            // promptly in play. Preserve long bulk-load slices at startup.
-            if (current > 1 && ticks >= 180) budget = worker ? 120000 : 8000000;
+            const auto scheduled      = current;
+            const bool isRealtime     = gameTime.realtime();
+            const bool parallelActive = parallelGameplay();
+            const bool allowRelock    = pairRelock && isRealtime;
+            const auto other          = partner(allowRelock);
+            if (other && threads[1].canPair()) current = 1;
+            const bool inBoostWindow  = isRealtime && (gameTime.read() < interactionBoostUntilNs_);
+            const bool renderSleeping = isRealtime && threads.size() > 1 && !threads[1].canPair();
+
+            // 多路并行实时态：使用 1,000,000 大配对切片并在 3 路模式下同时拉起第 3 条执行车道（例如渲染 + 服务端 + 区块）
+            const uint64_t pairedBudget = (other && isRealtime) ? (inBoostWindow ? 1'200'000ULL : 1'000'000ULL) : 500'000ULL;
+            uint64_t       budget       = (other && isRealtime) ? pairedBudget
+                                        : (current == 1 && isRealtime) ? (laneLimit == 1 ? 550'000ULL : 800'000ULL)
+                                                                       : 500'000ULL;
+            Slice          second{other, pairedBudget};
+            Slice          third{
+                (other && isRealtime && extra && parallelActive)
+                    ? backgroundPartner(current, other, allowRelock)
+                    : 0,
+                pairedBudget
+            };
+            if (third.tid == current || third.tid == other) third.tid = 0;
+
+            // 每次调度切片前绑定每条活跃车道的 ThreadQueries，供 thread_queries.inc 零退出内联读取
+            auto bind = [&](nldyn::Cpu* lane, size_t id) {
+                auto& t = threads[id];
+                nldyn::nl_dyn_bind_queries(lane, &t.state, &t.queries);
+            };
+            bind(cpu.get(), current);
+            if (other) bind(worker->executor.cpu, other);
+            if (third.tid) bind(extra->executor.cpu, third.tid);
+
+            // 非实时加载/退档态保持 8,000,000 批量大预算；实时游玩态服务端独跑给 600,000~1,000,000 充足连续片，
+            // 普通后台线程按单/多路合理分片，绝不在菜单界面退化回 8,000,000 卡死 UI
+            if (current > 1 && ticks >= 180) {
+                if (!isRealtime) {
+                    budget = 8'000'000ULL;
+                } else if (threads[current].isServer) {
+                    budget = renderSleeping ? 1'200'000ULL : (inBoostWindow ? 900'000ULL : 650'000ULL);
+                } else if (parallelActive) {
+                    budget = renderSleeping ? 1'000'000ULL : (inBoostWindow ? 800'000ULL : 450'000ULL);
+                } else {
+                    budget = renderSleeping ? 900'000ULL : (inBoostWindow ? 450'000ULL : 300'000ULL);
+                }
+            }
             gameTime.slice();
-            yield         = false;
+            yield.store(false, std::memory_order_relaxed);
             bool switched = true;
-            while (budget && !yield && thread().wait == Thread::ready) {
+            while (budget && !yield.load(std::memory_order_relaxed) && thread().wait == Thread::ready) {
                 ++runs;
                 int event;
-                if (other && workerBudget && threads[other].canPair()) {
-                    event = runPair(other, budget, workerBudget, switched);
+                if (other && second.budget && threads[other].canPair() && parallelGameplay()) {
+                    event = runParallel(budget, second, third, switched);
                 } else {
                     const bool measure = graphics && graphics->measuring;
                     auto       before  = measure ? FrameMeter::Clock::now() : FrameMeter::Clock::time_point{};
-                    event              = nl_dyn_run(cpu.get(), &state(), &budget, switched);
+                    event              = runPrimary(state(), budget, switched);
                     if (measure) graphics->cpuTime += FrameMeter::Clock::now() - before;
                 }
                 switched = false;
@@ -692,19 +1211,30 @@ namespace apk {
                         break;
                     }
                     thread().wait = Thread::finished;
+                    wakeJoiners(current + 1);
                     break;
                 }
                 if (event == 3) continue;
                 if (!event) break;
                 if (event != 1) throw std::runtime_error("unknown guest event");
                 dispatchTrap();
+                if (current > 1 && !other && isRealtime && threads.size() > 1) {
+                    if (threads[1].wait == Thread::sleeping && threads[1].deadline
+                        && gameTime.read() >= threads[1].deadline) {
+                        break;
+                    }
+                    if (framePacerSleep_ && graphics && graphics->nativeWindow()
+                        && graphics->nativeWindow()->input.hasPending()) {
+                        break;
+                    }
+                }
             }
+            if (other) current = scheduled;
             if (paused) {
                 cursor  = current;
                 current = 0;
                 return;
             }
-            if (other) current = scheduled;
             schedule();
         }
         throw std::runtime_error("guest scheduling budget reached");
@@ -721,8 +1251,6 @@ namespace apk {
         state().sp    = 0x1800000 - 256;
         state().pc    = address;
         state().x[30] = stop;
-        // AAPCS64 assigns separate register banks for GP and FP arguments.
-        // Remaining GP arguments use eight-byte stack slots at the incoming SP.
         std::copy_n(args.begin(), std::min<size_t>(8, args.size()), state().x.begin());
         if (args.size() > 8) write(state().sp, args.begin() + 8, (args.size() - 8) * sizeof(Addr));
         unsigned i = 0;
@@ -732,19 +1260,24 @@ namespace apk {
     }
     Addr Host::pthreadCall(const string& name) {
         auto& x = state().x;
-        Addr  a = x[0], b = x[1];
+        Addr  a = x[0], b = x[1], c = x[2];
         if (name == "pthread_self" || name == "gettid") return current + 1;
         if (name == "pthread_equal") return a == b;
         if (name == "pthread_gettid_np") return a;
-        if (name == "pthread_attr_destroy" || name == "pthread_attr_setstacksize" || name == "pthread_setname_np")
+        if (name == "pthread_setname_np") {
+            if (a >= 1 && a <= threads.size() && b) {
+                tagGuestThreadName(size_t(a - 1), text(b, 64));
+            }
             return 0;
+        }
+        if (name == "pthread_attr_destroy" || name == "pthread_attr_setstacksize") return 0;
         if (name == "pthread_key_delete") {
             for (auto& t : threads) t.setSpecific(a, 0);
             return 0;
         }
         if (name == "pthread_create") {
-            spawn(x[2], x[3]);
-            put<Addr>(a, threads.size());
+            const size_t tid1Based = spawn(x[2], x[3]);
+            put<Addr>(a, tid1Based);
             return 0;
         }
         if (name == "pthread_once") {
@@ -783,8 +1316,35 @@ namespace apk {
             unlock(a, current);
             return 0;
         }
+        if (name == "pthread_join") {
+            if (a == 0 || a > threads.size() || a == current + 1) return 22;
+            if (b) put<Addr>(b, 0);
+            if (threads[a - 1].wait != Thread::finished) {
+                thread().wait = Thread::joining;
+                thread().key  = a;
+            }
+            return 0;
+        }
+        if (name == "pthread_getschedparam") {
+            if (b) put<int32_t>(b, 0);
+            if (c) put<int32_t>(c, 0);
+            return 0;
+        }
+        if (name == "pthread_attr_getschedpolicy" || name == "pthread_attr_getschedparam") {
+            if (b) put<int32_t>(b, 0);
+            return 0;
+        }
+        if (name == "pthread_attr_getstack") {
+            const Addr base = thread().stackBase ? thread().stackBase : 0x1000000ull;
+            if (b) put<Addr>(b, base);
+            if (c) put<Addr>(c, 4ull << 20);
+            return 0;
+        }
         if (name == "pthread_detach" || name == "pthread_condattr_init" || name == "pthread_condattr_destroy"
-            || name == "pthread_condattr_setclock" || name == "pthread_cond_destroy")
+            || name == "pthread_condattr_setclock" || name == "pthread_cond_destroy"
+            || name == "pthread_setschedparam" || name == "pthread_setschedprio"
+            || name == "pthread_attr_setschedpolicy" || name == "pthread_attr_setschedparam"
+            || name == "pthread_attr_setinheritsched" || name == "pthread_getattr_np")
             return 0;
         if (name == "pthread_cond_wait" || name == "pthread_cond_timedwait") {
             if (name == "pthread_cond_timedwait") {
@@ -806,16 +1366,26 @@ namespace apk {
             || name == "pthread_mutexattr_init" || name == "pthread_mutexattr_settype"
             || name == "pthread_mutexattr_destroy" || name == "pthread_attr_init"
             || name == "pthread_attr_setdetachstate" || name == "pthread_rwlock_init" || name == "pthread_rwlock_rdlock"
-            || name == "pthread_rwlock_wrlock" || name == "pthread_rwlock_unlock" || name == "pthread_rwlock_destroy")
+            || name == "pthread_rwlock_wrlock" || name == "pthread_rwlock_tryrdlock"
+            || name == "pthread_rwlock_trywrlock" || name == "pthread_rwlock_unlock"
+            || name == "pthread_rwlock_destroy")
             return 0;
         throw std::runtime_error("unsupported pthread call");
     }
     Addr Host::dispatch(const string& n) {
         auto& x = state().x;
         Addr  a = x[0], b = x[1], c = x[2], d = x[3];
-        if (n.starts_with("gl") || n.starts_with("egl") || n == "dlsym") {
+        if (AudioEngine::isAAudioSymbol(n)) {
+            return audio ? audio->dispatch(*this, n) : Addr(-890);
+        }
+        if (n == "dlsym") {
+            const auto sym = b ? text(b) : string{};
+            if (AudioEngine::isAAudioSymbol(sym)) return trap(sym);
+            if (!graphics || a) return 0;
+            return graphics->dispatch(*this, n);
+        }
+        if (n.starts_with("gl") || n.starts_with("egl")) {
             if (!graphics) throw std::runtime_error("missing graphics backend");
-            // An import from the second lane was deferred to the EGL owner.
             if (auto it = graphicsImports.find(n); it != graphicsImports.end()) {
                 graphics->scalar(it->second, x.data());
                 return 0;
@@ -824,6 +1394,17 @@ namespace apk {
             return graphics->dispatch(*this, n);
         }
         if (n.starts_with("jni:") || n.starts_with("vm:")) return java(n);
+        if (n == "ndk:weak_lock" && guestWeakLock) {
+            state().pc = guestWeakLock;
+            return a;
+        }
+        if (n == "ndk:read_lock" || n == "ndk:read_unlock") {
+            const Addr target = n == "ndk:read_lock" ? readers.lock : readers.unlock;
+            if (!target) throw std::runtime_error("unbound NDK reader adapter");
+            state().pc = target;
+            return a;
+        }
+        if (n == "ndk:try_lock") return lock(a, false);
         if (n.starts_with("pthread_") || n == "gettid") return pthreadCall(n);
         if (n == "memalign") return allocate(b, a);
         if (n == "malloc") return allocate(a);
@@ -874,8 +1455,6 @@ namespace apk {
         }
         if (n == "dl_iterate_phdr" || n == "phdr_next") return iterateHeaders(n == "dl_iterate_phdr");
         if (n == "syscall" && a == 270) {
-            // The bionic unwinder reads its own stack through one local/remote
-            // iovec pair. Resolve only the simulated PID and guest mappings.
             if (b != 1) return error(3);
             if (d != 1 || x[5] != 1 || x[6]) return error(22);
             std::vector<std::array<Addr, 3>> regions(nl_dyn_regions(cpu.get(), nullptr, 0));
@@ -904,7 +1483,7 @@ namespace apk {
             if (a == 172 || a == 173) return 1;                                  // SYS_getpid / SYS_getppid
             if (a >= 174 && a <= 177) return 10000;                              // SYS_getuid/euid/gid/egid
             if (a == 124) {                                                      // SYS_sched_yield
-                yield = true;
+                yield.store(true, std::memory_order_relaxed);
                 return 0;
             }
             if (a == 101) {                                                      // SYS_nanosleep(req, rem)
@@ -936,7 +1515,11 @@ namespace apk {
                 if (c) put<Addr>(c, 0);
                 return 0;
             }
-            if (a == 130 || a == 131 || a == 167) return 0;                      // SYS_tkill / tgkill / prctl
+            if (a == 167) {                                                      // SYS_prctl
+                if (b == 15 && c) tagGuestThreadName(current, text(c, 64));      // PR_SET_NAME
+                return 0;
+            }
+            if (a == 130 || a == 131) return 0;                                  // SYS_tkill / tgkill
             if (a == 278) {                                                      // SYS_getrandom(buf, len, flags)
                 if (d & ~3ull) return error(22);
                 Bytes buf(std::min<Addr>(c, 65536));
@@ -946,17 +1529,25 @@ namespace apk {
                 write(b, buf.data(), buf.size());
                 return buf.size();
             }
-            // 其他沙盒不支持的系统调用遵循 Linux libc syscall() 标准契约置 errno = ENOSYS (38) 并返回 -1，禁止直接抛异常终止进程
             return error(38);
         }
         if (n == "getpagesize") return page;
         if (n == "getpid") return 1;
         if (n == "dlopen") {
-            linkError = cstring("dynamic loading unavailable");
+            if (!a) return 0xAA0D1000ull;
+            const auto raw   = text(a);
+            const auto slash = raw.rfind('/');
+            const auto base  = slash == string::npos ? string_view(raw) : string_view(raw).substr(slash + 1);
+            if (base == "libaaudio.so") return 0xAA0D1001ull;
+            if (base == "libandroid.so" || base == "libc.so" || base == "libm.so" || base == "libdl.so"
+                || base == "liblog.so" || base == "libEGL.so" || base == "libGLESv2.so" || base == "libGLESv3.so")
+                return 0xAA0D1002ull;
+            linkError = cstring("dynamic loading unavailable: " + string(base));
             return 0;
         }
+        if (n == "dlclose") return 0;
         if (n == "dlerror") return std::exchange(linkError, 0);
-        if (n == "__errno") return thread().error;
+        if (n == "__errno") return thread().queries.error;
         if (n == "clock_gettime") {
             Addr stamp = gameTime.read() + (a ? 0 : epoch);
             put<Addr>(b, stamp / 1000000000);
@@ -1022,6 +1613,18 @@ namespace apk {
                 }
             }
             return 1;
+        }
+        if (n == "sincos") {
+            auto dval = std::bit_cast<double>(state().v[0][0]);
+            if (a) put<double>(a, std::sin(dval));
+            if (b) put<double>(b, std::cos(dval));
+            return 0;
+        }
+        if (n == "nextafter") {
+            auto p          = std::bit_cast<double>(state().v[0][0]);
+            auto q          = std::bit_cast<double>(state().v[1][0]);
+            state().v[0][0] = std::bit_cast<uint64_t>(std::nextafter(p, q));
+            return 0;
         }
         if (n == "sinf" || n == "cosf" || n == "sincosf" || n == "nextafterf") {
             auto f = std::bit_cast<float>(uint32_t(state().v[0][0]));
@@ -1193,25 +1796,53 @@ namespace apk {
         if (startPos > 0) buf.erase(0, startPos);
     }
 
+    bool Host::queryNativeIsInGame() {
+        if (!nativeIsInGameEntry) return true;
+        if (current != 0 || threads.empty() || threads[0].wait != Thread::parked || uiCaller || pendingUi) {
+            return true;
+        }
+        return call(nativeIsInGameEntry, {env, activity}) != 0;
+    }
+
     void Host::updateTopScreen(string_view topUi) {
         const auto   dotPos = topUi.rfind('.');
         const string leaf(dotPos == string_view::npos ? topUi : topUi.substr(dotPos + 1));
-        if (leaf.empty() || leaf == screen) return;
-        screen = leaf;
-        // 若引擎此前主动调用过 lockCursor 进入了锁定准星态，在打开背包/暂停等非 HUD 界面时自动释放鼠标光标
-        if (controls.inGame && screen != "hud_screen" && screen != "in_game_play_screen") {
+        if (leaf.empty()) return;
+        const bool isHud = (leaf == "hud_screen" || leaf == "in_game_play_screen");
+        if (leaf != screen) {
+            screen = leaf;
+        }
+        if (isHud) {
+            if (!controls.inGame && gameTime.realtime() && !editor.visible) {
+                setGameplay(true);
+            }
+        } else if (controls.inGame) {
             setGameplay(false);
         }
     }
 
     void Host::enterRealtimeMode() {
-        stage = Stage::frame;
+        stage          = Stage::frame;
+        pairingPaused_ = false;
         if (!gameTime.realtime()) {
             gameTime.startRealtime();
-            nl_dyn_realtime(cpu.get());
-            if (dualRequested) enableWorker();
+            if (!realtimeInitialized_) {
+                realtimeInitialized_ = true;
+                nl_dyn_realtime(cpu.get());
+            }
+            if (laneLimit > 1 && !worker) enableWorkers();
             if (graphics) graphics->beginHud();
         }
+        if ((screen == "hud_screen" || screen == "in_game_play_screen") && !editor.visible) {
+            setGameplay(true);
+        }
+    }
+
+    void Host::leaveRealtimeMode() {
+        stage          = Stage::startWorld;
+        pairingPaused_ = true;
+        setGameplay(false);
+        gameTime.pauseRealtime();
     }
 
     Addr Host::beginJsCall(const string& payloadJson, Addr& outCallback) {
@@ -1240,7 +1871,6 @@ namespace apk {
             return true;
         }
         if (m.name == "Result" && m.signature == "(ILjava/lang/String;)V") {
-            // 读取第二个参数（jstring）
             int curOff = off;
             Addr stackPtr = get<Addr>(va);
             Addr gpPtr = get<Addr>(va + 8);

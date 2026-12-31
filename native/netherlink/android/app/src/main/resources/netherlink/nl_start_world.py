@@ -13,6 +13,7 @@
 import json
 import os
 import struct
+import sys
 import traceback
 
 _GENERATOR = {'old': 0, 'infinite': 1, 'flat': 2}
@@ -151,10 +152,13 @@ try:
     import application
     import engine_notify_handler
 
+    _allow_retry = bool(globals().get('ALLOW_PLAY_RETRY', False))
+    _is_retry_attempt = bool(globals().get('IS_PLAY_RETRY_ATTEMPT', False))
+
     _cfg = NL_CONFIG
     _level_id = str(_cfg['world_id'])
     _world = _load_world_config(_level_id)
-    _force_recreate = bool(globals().get('FORCE_RECREATE_WORLD', False))
+    _force_recreate = bool(globals().get('FORCE_RECREATE_WORLD', False)) and not _is_retry_attempt
 
     def _opt(key, default):
         value = _world.get(key)
@@ -187,20 +191,20 @@ try:
 
     _want_type = _utf8(_opt('type', 'flat'))
     _want_gen = _GENERATOR.get(_want_type, 2)
-    _pending_reset = bool(_world.get('_pending_reset', False))
+    _pending_reset = bool(_world.get('_pending_reset', False)) and not _is_retry_attempt
     _created_type = _world.get('_created_type')
-    _meta_mismatch = (_created_type is not None and _utf8(_created_type) != _want_type)
+    _meta_mismatch = (_created_type is not None and _utf8(_created_type) != _want_type) and not _is_retry_attempt
 
-    # 启动前检查各候选存档目录下的同名世界：
-    # 若要求强制重建、收到重置标记、配置的地形生成器类型与现有 level.dat 不一致、或 LevelDB 元数据已损坏，先清理以便干净重建
-    for _wbase in _cand_world_bases:
-        _wdir = os.path.join(_wbase, _level_id)
-        if not os.path.exists(_wdir):
-            continue
-        _disk_gen = _read_level_generator(_wdir)
-        _gen_mismatch = (_disk_gen is not None and _disk_gen != _want_gen)
-        if _force_recreate or _pending_reset or _meta_mismatch or _gen_mismatch or not _is_world_healthy(_wdir):
-            _remove_tree(_wdir)
+    # 启动前检查各候选存档目录下的同名世界（重试轮次跳过磁盘清理与 level.dat 改写，防止与引擎异步卸载冲突）
+    if not _is_retry_attempt:
+        for _wbase in _cand_world_bases:
+            _wdir = os.path.join(_wbase, _level_id)
+            if not os.path.exists(_wdir):
+                continue
+            _disk_gen = _read_level_generator(_wdir)
+            _gen_mismatch = (_disk_gen is not None and _disk_gen != _want_gen)
+            if _force_recreate or _pending_reset or _meta_mismatch or _gen_mismatch or not _is_world_healthy(_wdir):
+                _remove_tree(_wdir)
 
     # 若引擎暴露了精确的 get_worlds_path()，以该目录下是否存在健康存档为准，避免其他子目录同名存档导致 play_world 找不到存档
     if _engine_worlds_dir:
@@ -230,16 +234,20 @@ try:
         },
     }
     if not _exists:
-        # 种子与地形类型只在生成存档时生效
+        # 种子与地形类型只在生成存档时生效；若首轮因旧世界尚未释放锁导致 create_world 失败，重试轮次仍允许继续建图且不提前清除 pending_reset
         if world.create_world(_level_id, _want_gen, False, False,
                               _utf8(_opt('seed', '20261216'))):
             world.set_world_info(_level_id, _rules)
-    elif _world:
-        # 有存档配置时每次进入都写入游戏规则（与 MCDevTool 每次启动更新 level.dat 相同）；
-        # set_world_info 只改给出的字段，其他设置保留
-        world.set_world_info(_level_id, _rules)
-    _save_world_config_state(_level_id, _world, _want_type)
-    application.instance.InitOfflinePlayer(0, 'NetherLink')
+            _exists = True
+            _save_world_config_state(_level_id, _world, _want_type)
+    elif not _is_retry_attempt:
+        if _world:
+            # 有存档配置时每次进入都写入游戏规则（与 MCDevTool 每次启动更新 level.dat 相同）；
+            # set_world_info 只改给出的字段，其他设置保留
+            world.set_world_info(_level_id, _rules)
+        _save_world_config_state(_level_id, _world, _want_type)
+    _player_name = _utf8(_opt('user_name', None) or _cfg.get('user_name') or 'developer') or 'developer'
+    application.instance.InitOfflinePlayer(0, _player_name)
     engine_notify_handler.instance.set_offline_start('1')
     # 启用的包：NL_CONFIG 里固定的 + 这个存档配置里的（按包名在 games/com.netease 的行为包 / 资源包目录里找）
     _bps = [_utf8(p) for p in list(_cfg['behavior_packs']) + list(_opt('behavior_packs', []))]
@@ -259,9 +267,12 @@ try:
                     except OSError:
                         pass
     _played = world.play_world(_level_id, _level_name, _rps, _bps,
-                               {'user_name': 'NetherLink', 'user_id': '0'}, None, {'multiplayer_game_type': 0}, None)
-    if not _played:
+                               {'user_name': _player_name, 'user_id': '0'}, None, {'multiplayer_game_type': 0}, None)
+    sys._nl_last_play_world_ok = bool(_played)
+    if not _played and not _allow_retry:
         raise RuntimeError('world.play_world returned %r (existing=%r)' % (_played, _exists))
+except StopIteration:
+    pass
 except BaseException:
     with open(os.path.join(SESSION_DIR, 'start_world.error.txt'), 'w') as _f:
         _f.write(traceback.format_exc())

@@ -266,7 +266,7 @@ void WakeAllBionicSync(ThunkTable& thunks) {
     auto ep = bionic::detail::GetOrCreateEpollHub(thunks);
     ep->RequestShutdown();
     auto socks = bionic::detail::GetOrCreateSocketTable(thunks);
-    socks->ShutdownAll();
+    socks->RequestShutdown();
 }
 
 void FlushBionicThreadHeapCache(ThunkTable& thunks, GuestAddr tpidr_el0) noexcept {
@@ -279,6 +279,17 @@ void FlushBionicThreadHeapCache(ThunkTable& thunks, GuestAddr tpidr_el0) noexcep
     }
     if (ctx && tpidr_el0 != 0) bionic::detail::FlushGuestTlsHeapCache(*ctx, tpidr_el0);
     bionic::detail::FlushCurrentThreadHeapCache();
+}
+
+std::size_t GetBionicActiveMutexCount(const ThunkTable& thunks) noexcept {
+    std::shared_ptr<bionic::BionicContext> ctx;
+    {
+        std::lock_guard<std::mutex> lock(g_context_registry_mu);
+        if (auto it = g_context_registry.find(&thunks); it != g_context_registry.end()) {
+            ctx = it->second.lock();
+        }
+    }
+    return ctx ? ctx->mutexes.Count() : 0U;
 }
 
 void SetBionicMockCaCertPath(ThunkTable& thunks, const std::filesystem::path& pem_path) {

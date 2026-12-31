@@ -795,21 +795,57 @@ export const NETHERLINK_PAIR_URI_PREFIX = 'mcdevbench://pair?v=1';
 /** 定制版桌面守护进程独立默认监听端口（与官方原版 47100 隔离） */
 export const NETHERLINK_DEFAULT_PORT = 47120;
 
-/** 插件随附定制版连接器 APK 文件名 */
-export const BUNDLED_NETHERLINK_APK_NAME = 'MCDevBench-1.5.0.apk';
+/** 跨端实时流编码选项顺序（默认 Auto） */
+export const VALID_STREAM_CODEC_MODES = ['auto', 'mjpeg', 'h264', 'h265'] as const;
 
-/** 插件随附定制版 MCDevBench 连接器 APK 的 Android versionCode（1.5.0 支持桌面端一键推送与手机端双通道拉取连接器更新 -> 35） */
-export const BUNDLED_NETHERLINK_VERSION_CODE = 35;
+/** 跨端实时流帧率选项顺序（0 表示 Auto） */
+export const VALID_STREAM_FPS_VALUES = [0, 15, 24, 30, 60] as const;
 
-/** 当前桌面端配套的最新手机端连接器语义化版本号（低于此版本时提示更新至新版 MCDevBench 连接器） */
-export const BUNDLED_NETHERLINK_MIN_AGENT_VERSION = '1.5.0';
+/** 跨端实时流分辨率长边选项顺序（0 表示 Auto，640=360P .. 3840=2160P-4K） */
+export const VALID_STREAM_MAX_EDGE_VALUES = [0, 640, 960, 1280, 1920, 2560, 3840] as const;
 
 /**
- * 判断设备上报的 agent_version 是否为旧版连接器（例如 v0.2.4 NetherLink MCDK）。
+ * 按设备原生最高分辨率钳制目标长边：当所选分辨率高于设备自身分辨率时，默认以设备最高分辨率为准（只缩不放）。
+ */
+export function clampStreamMaxEdgeToDevice(
+    requestedMaxEdge: number,
+    deviceFullWidth?: number,
+    deviceFullHeight?: number
+): number {
+    const safeReq = Math.max(256, Math.min(3840, Math.round(requestedMaxEdge || 1920)));
+    if (
+        typeof deviceFullWidth === 'number' &&
+        typeof deviceFullHeight === 'number' &&
+        Number.isFinite(deviceFullWidth) &&
+        Number.isFinite(deviceFullHeight) &&
+        deviceFullWidth > 0 &&
+        deviceFullHeight > 0
+    ) {
+        const deviceMaxEdge = Math.max(Math.round(deviceFullWidth), Math.round(deviceFullHeight));
+        return Math.max(256, Math.min(safeReq, deviceMaxEdge));
+    }
+    return safeReq;
+}
+
+/** 插件随附定制版连接器 APK 文件名 */
+export const BUNDLED_NETHERLINK_APK_NAME = 'MCDevBench-1.6.0.apk';
+
+/** 插件随附定制版 MCDevBench 连接器 APK 的 Android versionCode（1.6.0 加固真机音频 OpenSL/AudioDevice 与建图重试 -> 44） */
+export const BUNDLED_NETHERLINK_VERSION_CODE = 44;
+
+/** 当前桌面端配套的最新手机端连接器语义化版本号（低于此版本时提示更新至新版 MCDevBench 连接器） */
+export const BUNDLED_NETHERLINK_MIN_AGENT_VERSION = '1.6.0';
+
+/**
+ * 判断设备上报的 agent_version（及可选的 agent_version_code）是否为旧版连接器：
+ * - 语义化版本低于 minVersion（如 < 1.6.0）时判定为过期；
+ * - 语义化版本相同时，若上报了正整数 agentVersionCode 且低于 minVersionCode，同样判定为过期。
  */
 export function isConnectorAgentOutdated(
     agentVersion: string | undefined | null,
-    minVersion = BUNDLED_NETHERLINK_MIN_AGENT_VERSION
+    minVersion = BUNDLED_NETHERLINK_MIN_AGENT_VERSION,
+    agentVersionCode?: number | null,
+    minVersionCode = BUNDLED_NETHERLINK_VERSION_CODE
 ): boolean {
     if (typeof agentVersion !== 'string') {
         return false;
@@ -819,7 +855,70 @@ export function isConnectorAgentOutdated(
         return false;
     }
     const cmp = compareSemver(cleaned, minVersion);
-    return cmp !== null && cmp < 0;
+    if (cmp === null) {
+        return false;
+    }
+    if (cmp < 0) {
+        return true;
+    }
+    if (
+        cmp === 0 &&
+        typeof agentVersionCode === 'number' &&
+        Number.isFinite(agentVersionCode) &&
+        agentVersionCode > 0 &&
+        agentVersionCode < minVersionCode
+    ) {
+        return true;
+    }
+    return false;
+}
+
+/**
+ * 解析删除设备时应通过 ADB 卸载的连接器 Android 包名：
+ * 仅对旧版前身（< 0.3.0）卸载旧包名 dev.netherlink.mcdk，其余一律卸载当前包名 dev.mcdevbench.app。
+ */
+export function resolveUninstallConnectorPackage(agentVersion?: string | null): string {
+    if (typeof agentVersion === 'string') {
+        const cleaned = agentVersion.trim().replace(/^v/i, '');
+        if (cleaned) {
+            const cmp = compareSemver(cleaned, '0.3.0');
+            if (cmp !== null && cmp < 0) {
+                return LEGACY_MCDK_ANDROID_PACKAGE;
+            }
+        }
+    }
+    return NETHERLINK_ANDROID_PACKAGE;
+}
+
+export interface NlkDaemonOutdatedCheckOptions {
+    readonly runningVersion?: string | null;
+    readonly expectedVersion: string;
+    readonly daemonStartedAtMs?: number | null;
+    readonly binaryMtimeMs?: number | null;
+}
+
+/**
+ * 判断后台常驻 nlk 进程（主 daemon 或 pc-agent）是否落后于当前扩展版本或本地重编二进制。
+ */
+export function isNlkDaemonOutdated(options: NlkDaemonOutdatedCheckOptions): boolean {
+    const running = (options.runningVersion || '').trim().replace(/^v/i, '');
+    const expected = (options.expectedVersion || '').trim().replace(/^v/i, '');
+    if (running && expected) {
+        const cmp = compareSemver(running, expected);
+        if (cmp !== null) {
+            if (cmp !== 0) {
+                return true;
+            }
+        } else if (running !== expected) {
+            return true;
+        }
+    }
+    const startedAt = typeof options.daemonStartedAtMs === 'number' ? options.daemonStartedAtMs : 0;
+    const binaryMtime = typeof options.binaryMtimeMs === 'number' ? options.binaryMtimeMs : 0;
+    if (startedAt > 0 && binaryMtime > startedAt + 1000) {
+        return true;
+    }
+    return false;
 }
 
 /**
@@ -1054,6 +1153,7 @@ export function parseDumpsysPackageVersionCode(dumpsysOutput: string): number | 
 export interface EvaluateGameLeftWorldOptions {
     readonly deviceOnline: boolean;
     readonly gamePhase: string | undefined | null;
+    readonly bootStage?: string | null;
     readonly worldEpoch: number | undefined | null;
     readonly enteredWorldObserved: boolean;
     readonly pendingLaunch: boolean;
@@ -1071,6 +1171,9 @@ export interface EvaluateGameLeftWorldOptions {
  */
 export function hasCrossPlatformGameLeftWorld(options: EvaluateGameLeftWorldOptions): boolean {
     if (!options.deviceOnline || options.stopping || options.gamePhase !== 'loading') {
+        return false;
+    }
+    if (options.bootStage === 'reloading_world') {
         return false;
     }
     const op = options.busyOperation || '';
@@ -1100,4 +1203,237 @@ export function shouldShowDeviceStreamDropdowns(options: {
         return true;
     }
     return !(options.isManagedApkTranslator || options.isManagedBuiltinEmulator);
+}
+
+/**
+ * 判断设备原始名称与平台是否属于本机唯一受管安卓模拟器（sdk_gphone / mcdk_android_*）。
+ */
+export function isManagedBuiltinSdkEmulatorName(rawName: string | undefined, platform?: string): boolean {
+    if (platform === 'win64_apk' || platform === 'windows_pc' || platform === 'win32_pc') {
+        return false;
+    }
+    const trimmed = (rawName || '').trim();
+    if (!trimmed) {
+        return false;
+    }
+    return /\bsdk_gphone/i.test(trimmed) || /^mcdk_android_\d+$/i.test(trimmed);
+}
+
+/**
+ * 对已配对设备列表中的本机受管安卓模拟器（sdk_gphone）进行单例去重：
+ * - 普通手机、远程 PC 与动态转译器保持原样不合并；
+ * - 若存在多条受管安卓模拟器记录：
+ *   1. 至少有 1 条在线时，保留全部在线模拟器（不隐藏多开在线实例），并移除全部离线冗余项；
+ *   2. 全部离线且携带 `paired_at` 时，按 `paired_at` 最大值保留最新配对项，并移除其余较早离线项；
+ *   3. 全部离线且均缺少 `paired_at`（例如尚未重启的旧版 daemon 按 device_id 字典序返回）时，
+ *      不凭随机 ID 顺序盲目删新留旧，保留全部项等待上线或新版 daemon 接管后再精确清理。
+ */
+export function deduplicateManagedBuiltinEmulatorDevices<
+    T extends {
+        readonly id: string;
+        readonly name: string;
+        readonly online: boolean;
+        readonly paired_at?: number;
+        readonly platform?: string;
+        readonly isRemotePc?: boolean;
+        readonly isApkTranslator?: boolean;
+    }
+>(
+    devices: readonly T[],
+    rawNamesById?: ReadonlyMap<string, string>,
+    preferredDeviceId?: string
+): {
+    readonly devices: T[];
+    readonly keptEmulatorId?: string;
+    readonly duplicateIdsToRemove: string[];
+} {
+    const emuIndices: number[] = [];
+    for (let i = 0; i < devices.length; i++) {
+        const dev = devices[i];
+        if (dev.isRemotePc || dev.isApkTranslator) {
+            continue;
+        }
+        const rawName = rawNamesById?.get(dev.id) ?? dev.name;
+        if (isManagedBuiltinSdkEmulatorName(rawName, dev.platform)) {
+            emuIndices.push(i);
+        }
+    }
+    if (emuIndices.length <= 1) {
+        return {
+            devices: [...devices],
+            keptEmulatorId: emuIndices.length === 1 ? devices[emuIndices[0]].id : undefined,
+            duplicateIdsToRemove: [],
+        };
+    }
+
+    const getPairedAt = (dev: T): number =>
+        typeof dev.paired_at === 'number' && Number.isFinite(dev.paired_at) && dev.paired_at > 0 ? dev.paired_at : 0;
+
+    const pickBestIndex = (candidates: readonly number[]): number => {
+        let bestIdx = candidates[0];
+        let bestPairedAt = getPairedAt(devices[bestIdx]);
+        for (let k = 1; k < candidates.length; k++) {
+            const idx = candidates[k];
+            const curPairedAt = getPairedAt(devices[idx]);
+            if (curPairedAt > bestPairedAt) {
+                bestIdx = idx;
+                bestPairedAt = curPairedAt;
+            } else if (curPairedAt === bestPairedAt) {
+                const bestPreferred = Boolean(preferredDeviceId && devices[bestIdx].id === preferredDeviceId);
+                if (!bestPreferred) {
+                    bestIdx = idx;
+                }
+            }
+        }
+        return bestIdx;
+    };
+
+    const onlineIndices = emuIndices.filter(idx => devices[idx].online);
+    if (onlineIndices.length > 0) {
+        const keepIdx = pickBestIndex(onlineIndices);
+        const keptId = devices[keepIdx].id;
+        const duplicateIdsToRemove: string[] = [];
+        const filtered: T[] = [];
+        const emuIndexSet = new Set(emuIndices);
+        for (let i = 0; i < devices.length; i++) {
+            if (emuIndexSet.has(i) && !devices[i].online) {
+                duplicateIdsToRemove.push(devices[i].id);
+                continue;
+            }
+            filtered.push(devices[i]);
+        }
+        return {
+            devices: filtered,
+            keptEmulatorId: keptId,
+            duplicateIdsToRemove,
+        };
+    }
+
+    const hasTimestamp = emuIndices.some(idx => getPairedAt(devices[idx]) > 0);
+    if (!hasTimestamp) {
+        const preferredIdx = preferredDeviceId
+            ? emuIndices.find(idx => devices[idx].id === preferredDeviceId)
+            : undefined;
+        return {
+            devices: [...devices],
+            keptEmulatorId:
+                preferredIdx !== undefined ? devices[preferredIdx].id : devices[emuIndices[emuIndices.length - 1]].id,
+            duplicateIdsToRemove: [],
+        };
+    }
+
+    const keepIdx = pickBestIndex(emuIndices);
+    const keptId = devices[keepIdx].id;
+    const duplicateIdsToRemove: string[] = [];
+    const filtered: T[] = [];
+    const emuIndexSet = new Set(emuIndices);
+    for (let i = 0; i < devices.length; i++) {
+        if (emuIndexSet.has(i) && i !== keepIdx) {
+            duplicateIdsToRemove.push(devices[i].id);
+            continue;
+        }
+        filtered.push(devices[i]);
+    }
+    return {
+        devices: filtered,
+        keptEmulatorId: keptId,
+        duplicateIdsToRemove,
+    };
+}
+
+function sanitizeSerialMap(raw: unknown): Record<string, string> {
+    const out: Record<string, string> = {};
+    if (!raw || typeof raw !== 'object') {
+        return out;
+    }
+    for (const [devId, serial] of Object.entries(raw as Record<string, unknown>)) {
+        if (devId && typeof serial === 'string' && serial.trim()) {
+            out[devId] = serial.trim();
+        }
+    }
+    return out;
+}
+
+/**
+ * 初始化 `deviceAdbSerials` 映射：
+ * - 以 `globalState` 为全局唯一真源；
+ * - 若当前工作区 `workspaceState` 仍残留旧版未迁移条目，将全局尚缺失的键一次性合并进全局并通知清除该工作区旧键，
+ *   配合 `pruneStaleDeviceAdbSerials()` 既保证多工作区升级零丢数据，又避免已删设备永久复活。
+ */
+export function reconcileDeviceAdbSerialMapOnInit(
+    globalRaw: unknown,
+    workspaceRaw: unknown
+): {
+    readonly serials: Record<string, string>;
+    readonly shouldUpdateGlobal: boolean;
+    readonly shouldClearWorkspace: boolean;
+} {
+    const globalClean = sanitizeSerialMap(globalRaw);
+    const workspaceClean = sanitizeSerialMap(workspaceRaw);
+    const serials: Record<string, string> = { ...globalClean };
+    let addedFromWorkspace = false;
+    for (const [devId, serial] of Object.entries(workspaceClean)) {
+        if (serials[devId] === undefined) {
+            serials[devId] = serial;
+            addedFromWorkspace = true;
+        }
+    }
+    const shouldClearWorkspace = workspaceRaw !== undefined;
+    const shouldUpdateGlobal = addedFromWorkspace || (globalRaw === undefined && Object.keys(serials).length > 0);
+    return {
+        serials,
+        shouldUpdateGlobal,
+        shouldClearWorkspace,
+    };
+}
+
+/**
+ * 为指定设备记录 ADB 序列号，同时排他性清除指向同一物理序列号的旧设备 ID 映射，避免重装/重配对后旧 ID 占坑。
+ */
+export function assignDeviceAdbSerial(
+    current: Readonly<Record<string, string>>,
+    deviceId: string,
+    serial: string
+): {
+    readonly serials: Record<string, string>;
+    readonly changed: boolean;
+} {
+    const trimmedId = (deviceId || '').trim();
+    const trimmedSerial = (serial || '').trim();
+    if (!trimmedId || !trimmedSerial) {
+        return { serials: { ...current }, changed: false };
+    }
+    let changed = current[trimmedId] !== trimmedSerial;
+    const next: Record<string, string> = {};
+    for (const [id, existingSerial] of Object.entries(current)) {
+        if (id !== trimmedId && existingSerial === trimmedSerial) {
+            changed = true;
+            continue;
+        }
+        next[id] = existingSerial;
+    }
+    next[trimmedId] = trimmedSerial;
+    return { serials: next, changed };
+}
+
+/**
+ * 根据 `daemon` 返回的权威已配对设备 ID 集合，清理已不存在（如被 `daemon` 自动去重或外部 CLI 删除）的幽灵 ADB 序列号映射。
+ */
+export function pruneStaleDeviceAdbSerials(
+    current: Readonly<Record<string, string>>,
+    activeDeviceIds: ReadonlySet<string>
+): {
+    readonly serials: Record<string, string>;
+    readonly changed: boolean;
+} {
+    let changed = false;
+    const next: Record<string, string> = {};
+    for (const [id, serial] of Object.entries(current)) {
+        if (!activeDeviceIds.has(id)) {
+            changed = true;
+            continue;
+        }
+        next[id] = serial;
+    }
+    return { serials: next, changed };
 }

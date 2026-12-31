@@ -16,6 +16,12 @@ namespace apk {
         void startRealtime(Clock::time_point stamp = Clock::now()) {
             if (!anchor) anchor = stamp;
         }
+        void pauseRealtime(Clock::time_point stamp = Clock::now()) {
+            if (anchor) {
+                base = at(stamp);
+                anchor.reset();
+            }
+        }
         uint64_t read() const { return anchor ? at(Clock::now()) : base; }
         uint64_t at(Clock::time_point stamp) const {
             if (!anchor) return base;

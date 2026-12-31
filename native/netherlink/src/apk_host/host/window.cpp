@@ -11,7 +11,7 @@ namespace apk {
         constexpr wchar_t loadingClassName[] = L"NetherLink.ApkHost.LoadingOverlay";
         constexpr UINT    updateTitle = WM_APP + 1, releaseWindow = WM_APP + 2, setGameplay = WM_APP + 3,
                           setEditing  = WM_APP + 4, setParkedMsg = WM_APP + 5, setParkedSizeMsg = WM_APP + 6,
-                          refreshLoadingMsg = WM_APP + 7;
+                          refreshLoadingMsg = WM_APP + 7, toggleAltTouchMsg = WM_APP + 8;
         constexpr UINT_PTR loadingTimerId   = 0x4D43;
         constexpr DWORD   normalStyle = WS_OVERLAPPEDWINDOW | WS_CLIPSIBLINGS | WS_CLIPCHILDREN;
 
@@ -102,6 +102,17 @@ namespace apk {
     void Window::markInWorld() {
         if (!inWorldState.exchange(true, std::memory_order_acq_rel) && hwnd) {
             PostMessageW(hwnd, refreshLoadingMsg, 0, 0);
+        }
+    }
+    void Window::markOutOfWorld() {
+        altTouchMode_.store(false, std::memory_order_release);
+        if (inWorldState.exchange(false, std::memory_order_acq_rel) && hwnd) {
+            PostMessageW(hwnd, refreshLoadingMsg, 0, 0);
+        }
+    }
+    void Window::toggleAltTouchMode() {
+        if (hwnd) {
+            PostMessageW(hwnd, toggleAltTouchMsg, 0, 0);
         }
     }
     void Window::syncLoadingOverlayGeometry(HWND h) {
@@ -260,9 +271,9 @@ namespace apk {
         SetTextColor(memDc, RGB(79, 193, 255));
         RECT topLeftRc{cardLeft + padX, curY, cardLeft + cardW - padX, curY + S(20)};
         const bool isZhLocale = (PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_CHINESE);
-        const bool isDualLane = dualLaneMode_.load(std::memory_order_acquire);
-        const wchar_t* engineBadge = isDualLane
-            ? (isZhLocale ? L"APK Translator \xB7 \x53cc\x8def\x5e76\x884c" : L"APK Translator \xB7 Dual-Lane Parallel")
+        const bool isParallelLane = laneCount_.load(std::memory_order_acquire) >= 2u;
+        const wchar_t* engineBadge = isParallelLane
+            ? (isZhLocale ? L"APK Translator \xB7 \x591a\x8def\x5e76\x884c" : L"APK Translator \xB7 Multi-Lane Parallel")
             : (isZhLocale ? L"APK Translator \xB7 \x5355\x8def\x517c\x5bb9" : L"APK Translator \xB7 Single-Lane Compatible");
         DrawTextW(memDc, engineBadge, -1, &topLeftRc, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
@@ -547,6 +558,11 @@ namespace apk {
             return 113;
         case VK_RCONTROL:
             return 114;
+        case VK_MENU:
+        case VK_LMENU:
+            return 57;
+        case VK_RMENU:
+            return 58;
         case VK_DELETE:
             return 112;
         case VK_HOME:
@@ -597,10 +613,17 @@ namespace apk {
         if (!ClipCursor(&rect)) releaseMouse(h);
     }
     void Window::grab(HWND h) {
-        if (captured || !inGame || GetForegroundWindow() != h || GetFocus() != h) return;
+        if (captured || !inGame || altTouchMode_.load(std::memory_order_acquire) || isOffscreen()
+            || !IsWindowVisible(h) || GetForegroundWindow() != h)
+            return;
         captured = true;
+        capturedState_.store(true, std::memory_order_release);
         clip(h);
         if (!captured) return;
+        if (!cursorHidden_) {
+            ShowCursor(FALSE);
+            cursorHidden_ = true;
+        }
         SetCursor(nullptr);
         if (!rawMouse) {
             RECT r{};
@@ -609,21 +632,50 @@ namespace apk {
             ClientToScreen(h, &center);
             SetCursorPos(center.x, center.y);
         }
+        PostMessageW(h, updateTitle, lastFrames_, lastFpsTenths_);
     }
-    void Window::releaseMouse(HWND) {
-        resumeOnHud    = false;
-        hasLastRawAbs  = false;
+    void Window::releaseMouse(HWND h) {
+        resumeOnHud   = false;
+        hasLastRawAbs = false;
         if (touchDragging) {
             touchDragging = false;
             ReleaseCapture();
         }
+        const bool wasCaptured = captured;
         if (captured) {
             captured = false;
+            capturedState_.store(false, std::memory_order_release);
             ClipCursor(nullptr);
-            SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)));
         }
-        eatClick = false;
+        if (cursorHidden_) {
+            ShowCursor(TRUE);
+            cursorHidden_ = false;
+        }
+        if (wasCaptured) {
+            SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)));
+            if (h && IsWindow(h)) {
+                PostMessageW(h, updateTitle, lastFrames_, lastFpsTenths_);
+            }
+        }
         input.push({Input::release});
+    }
+    void Window::applyAltTouchToggle(HWND h) {
+        if (!inWorldState.load(std::memory_order_acquire) || editing || composing) return;
+        const bool nextTouch = !altTouchMode_.load(std::memory_order_acquire);
+        altTouchMode_.store(nextTouch, std::memory_order_release);
+        if (nextTouch) {
+            releaseMouse(h);
+        } else {
+            if (touchDragging) {
+                touchDragging = false;
+                ReleaseCapture();
+                input.push({Input::touch, 3, 0, false, false, 0.f, 0.f});
+            }
+            if (inGame && !isOffscreen() && IsWindowVisible(h) && GetForegroundWindow() == h) {
+                grab(h);
+            }
+        }
+        PostMessageW(h, updateTitle, lastFrames_, lastFpsTenths_);
     }
     void Window::toggleFullscreen(HWND h) {
         if (!fullscreen) {
@@ -661,8 +713,8 @@ namespace apk {
     }
 
     void Window::onInput(HWND h, UINT msg, WPARAM w, LPARAM l) {
-        if (msg == WM_KEYDOWN || msg == WM_KEYUP) {
-            const bool down = msg == WM_KEYDOWN;
+        if (msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) {
+            const bool down = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
             auto       scan = int((l >> 16) & 0xff);
             // 还原开启中文输入法（TSF/IME）时被改写为 VK_PROCESSKEY (0xE5) 的真实物理按键
             if (w == VK_PROCESSKEY) {
@@ -674,14 +726,28 @@ namespace apk {
                     w = recovered;
                 }
             }
-            if (down && (l & (1ll << 30))) {
-                if (!editing || (w != VK_BACK && w != VK_DELETE && w != VK_LEFT && w != VK_RIGHT)) return;
-            }
-            if (w == VK_ESCAPE && down && captured) releaseMouse(h);
-            if (!scan) scan = int(MapVirtualKeyW(UINT(w), MAPVK_VK_TO_VSC) & 0xff);
+            const bool isRepeat = down && ((l & (1ll << 30)) != 0);
             const bool extended = (l & 0x01000000) != 0;
             if (w == VK_SHIFT && scan == 54) w = VK_RSHIFT;
             if (w == VK_CONTROL && extended) w = VK_RCONTROL;
+            if (w == VK_MENU) w = extended ? VK_RMENU : VK_LMENU;
+
+            // 世界内按 Alt（或 F8 兜底快捷键）立即切换「键鼠模式 ↔ 触控模式」，并吞掉裸 Alt 防止干扰游戏内部状态
+            if ((w == VK_LMENU || w == VK_RMENU || w == VK_F8) && inWorldState.load(std::memory_order_acquire)
+                && !editing && !composing) {
+                if (down && !isRepeat) {
+                    applyAltTouchToggle(h);
+                }
+                return;
+            }
+
+            if (isRepeat) {
+                if (!editing || (w != VK_BACK && w != VK_DELETE && w != VK_LEFT && w != VK_RIGHT)) return;
+            }
+            if (w == VK_ESCAPE && down) {
+                if (captured) releaseMouse(h);
+            }
+            if (!scan) scan = int(MapVirtualKeyW(UINT(w), MAPVK_VK_TO_VSC) & 0xff);
             if (auto key = keyCode(unsigned(w))) {
                 // Set 1 and Linux evdev coincide for the ordinary letter/number rows.
                 if (extended) switch (w) {
@@ -699,6 +765,9 @@ namespace apk {
                         break;
                     case VK_RCONTROL:
                         scan = 97;
+                        break;
+                    case VK_RMENU:
+                        scan = 100;
                         break;
                     case VK_DELETE:
                         scan = 111;
@@ -756,15 +825,24 @@ namespace apk {
         POINT pos{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
         if (msg == WM_MOUSEWHEEL) ScreenToClient(h, &pos);
 
-        // 未捕获光标时（PE 触屏 UI 默认态）：左键点击与拖拽直接映射为原生 Android 触摸屏手势（指哪点哪 + 按住拖动 360° 转视角）
-        if (!captured) {
+        if ((msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN) && !isOffscreen()
+            && IsWindowVisible(h)) {
+            if (GetForegroundWindow() != h) {
+                SetForegroundWindow(h);
+            }
+            if (GetFocus() != h) {
+                SetFocus(h);
+            }
+        }
+
+        // 三态指针路由：
+        // 1) 未进入世界（大厅态）或用户已按 Alt 开启触控模式 -> 发送原生 Android 触摸屏手势（SOURCE_TOUCHSCREEN）；
+        // 2) 世界内键鼠模式 -> HUD 下自动锁定准星走相对鼠标（SOURCE_MOUSE_RELATIVE，首击不吞直接触发挖方块），
+        //    打开背包/箱子/暂停/模组 UI 时保持自由桌面鼠标（SOURCE_MOUSE，支持悬停高亮与零延迟点击，避免 Mouse<->Touch UI 重排卡顿）。
+        const bool useTouchProtocol =
+            !inWorldState.load(std::memory_order_acquire) || altTouchMode_.load(std::memory_order_acquire);
+        if (useTouchProtocol) {
             if (msg == WM_LBUTTONDOWN) {
-                if (inGame && !isOffscreen() && GetForegroundWindow() == h
-                    && GetFocus() == h) {
-                    grab(h);
-                    eatClick = captured;
-                    return;
-                }
                 touchDragging = true;
                 SetCapture(h);
                 input.push({Input::touch, 0, 0, true, false, float(pos.x), float(pos.y)});
@@ -783,10 +861,6 @@ namespace apk {
                 return;
             }
             if (msg == WM_LBUTTONUP) {
-                if (eatClick) {
-                    eatClick = false;
-                    return;
-                }
                 if (touchDragging) {
                     touchDragging = false;
                     ReleaseCapture();
@@ -794,6 +868,12 @@ namespace apk {
                 input.push({Input::touch, 1, 0, false, false, float(pos.x), float(pos.y)});
                 return;
             }
+            return;
+        }
+
+        if (!captured && msg == WM_LBUTTONDOWN && inGame && !isOffscreen() && IsWindowVisible(h)
+            && GetForegroundWindow() == h) {
+            grab(h);
         }
 
         Input e{Input::move, 0, 0, false, captured, float(pos.x), float(pos.y)};
@@ -842,6 +922,18 @@ namespace apk {
         case refreshLoadingMsg:
             self->refreshLoadingPresentation(h);
             return 0;
+        case toggleAltTouchMsg:
+            self->applyAltTouchToggle(h);
+            return 0;
+        case WM_SYSCOMMAND:
+            if ((w & 0xFFF0u) == SC_KEYMENU) {
+                if (l == LPARAM(VK_SPACE)) {
+                    self->releaseMouse(h);
+                    break;
+                }
+                return 0;
+            }
+            break;
         case WM_TIMER:
             if (w == loadingTimerId) {
                 self->refreshLoadingPresentation(h);
@@ -864,21 +956,31 @@ namespace apk {
         case WM_IME_ENDCOMPOSITION:
             self->composing = false;
             break;
-        case setGameplay:
+        case setGameplay: {
             self->inGame = w != 0;
-            if (!self->inGame && self->captured) {
-                self->releaseMouse(h);
-                self->resumeOnHud = true;
-            } else if (self->inGame && self->resumeOnHud) {
-                self->resumeOnHud = false;
-                self->grab(h);
+            if (!self->inGame) {
+                if (self->captured) {
+                    self->releaseMouse(h);
+                    self->resumeOnHud = true;
+                }
+            } else if (!self->altTouchMode_.load(std::memory_order_acquire)) {
+                if (self->resumeOnHud || (!self->isOffscreen() && IsWindowVisible(h) && GetForegroundWindow() == h)) {
+                    self->resumeOnHud = false;
+                    self->grab(h);
+                }
             }
             return 0;
+        }
         case WM_SETFOCUS:
             self->input.push({Input::focus, 1});
+            if (self->inGame && !self->captured && !self->altTouchMode_.load(std::memory_order_acquire)
+                && !self->isOffscreen() && IsWindowVisible(h) && GetForegroundWindow() == h) {
+                self->grab(h);
+            }
             break;
         case WM_KILLFOCUS:
-            self->composing = false;
+            self->composing          = false;
+            self->swallowAltEnterUp_ = false;
             self->releaseMouse(h);
             self->input.push({Input::focus, 0});
             break;
@@ -937,6 +1039,27 @@ namespace apk {
             if (self->editing && w >= 32 && w <= 0xffff && w != 127)
                 self->input.push({Input::character, int(w)});
             return 0;
+        case WM_SYSCHAR:
+            if (w == VK_RETURN && ((l & (1ll << 29)) != 0)) return 0;
+            break;
+        case WM_SYSKEYDOWN:
+            if (self->composing) break;
+            if (w == VK_RETURN && ((l & (1ll << 29)) != 0)) {
+                if (!(l & (1ll << 30))) self->toggleFullscreen(h);
+                self->swallowAltEnterUp_ = true;
+                return 0;
+            }
+            if (w == VK_F4 || w == VK_TAB || w == VK_SPACE) break;
+            self->onInput(h, msg, w, l);
+            return 0;
+        case WM_SYSKEYUP:
+            if (w == VK_RETURN && self->swallowAltEnterUp_) {
+                self->swallowAltEnterUp_ = false;
+                return 0;
+            }
+            if (w == VK_F4 || w == VK_TAB || w == VK_SPACE) break;
+            self->onInput(h, msg, w, l);
+            return 0;
         case WM_KEYDOWN:
             if (self->composing) break; // Enter/Esc select or cancel the IME candidate first.
             // Host-only shortcut: never synthesize a game key for F11.
@@ -946,6 +1069,10 @@ namespace apk {
             }
             [[fallthrough]];
         case WM_KEYUP:
+            if (w == VK_RETURN && self->swallowAltEnterUp_) {
+                self->swallowAltEnterUp_ = false;
+                return 0;
+            }
             if (w == VK_F11) return 0;
             [[fallthrough]];
         case WM_LBUTTONDOWN:
@@ -1014,22 +1141,25 @@ namespace apk {
             return 0;
         }
         case updateTitle: {
+            self->lastFrames_    = unsigned(w);
+            self->lastFpsTenths_ = unsigned(l);
             if (!self->inWorldState.load(std::memory_order_acquire)) {
                 self->refreshLoadingPresentation(h);
                 return 0;
             }
             RECT area{};
             GetClientRect(h, &area);
-            wchar_t title[180]{};
+            const bool altTouch = self->altTouchMode_.load(std::memory_order_acquire);
+            wchar_t title[200]{};
             swprintf_s(
                 title,
                 L"Minecraft (APK Translator)  |  %ld x %ld  |  %s  |  %u.%u FPS  |  frame %u",
                 area.right,
                 area.bottom,
                 self->editing    ? L"Editing text"
-                : self->captured ? L"Esc: release mouse"
-                : self->inGame   ? L"Click to capture"
-                                 : L"Drag to look \xB7 WASD move \xB7 F11 fullscreen",
+                : altTouch       ? L"[Touch | Alt: KB+Mouse]"
+                : self->captured ? L"[KB+Mouse | Alt: Touch \xB7 Esc: release]"
+                                 : L"[KB+Mouse | Click or Alt: Touch]",
                 unsigned(l) / 10,
                 unsigned(l) % 10,
                 unsigned(w)

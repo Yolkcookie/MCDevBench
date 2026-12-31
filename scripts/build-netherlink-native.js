@@ -114,13 +114,12 @@ function ensureApkTranslatorBuildDeps() {
 
     const dynNemcDir = path.join(DEPS_DIR, 'dyn_nemc');
     const nemcSharedCacheHeader = path.join(dynNemcDir, 'src', 'dynarmic', 'interface', 'A64', 'shared_code_cache.h');
-    if (!fs.existsSync(nemcSharedCacheHeader)) {
-        console.log('[nlk:build] 正在为 NEMC-Dev-Runner 准备独立 Dynarmic 构建副本 (_deps/dyn_nemc)...');
+    const nemcGitDir = path.join(dynNemcDir, '.git');
+    if (!fs.existsSync(nemcSharedCacheHeader) || !fs.existsSync(nemcGitDir)) {
+        console.log('[nlk:build] 正在为 NEMC-Dev-Runner 准备独立 Dynarmic Git 构建副本 (_deps/dyn_nemc)...');
         fs.rmSync(dynNemcDir, { recursive: true, force: true });
-        fs.cpSync(dynDir, dynNemcDir, {
-            recursive: true,
-            filter: (srcPath) => path.basename(srcPath) !== '.git',
-        });
+        fs.cpSync(dynDir, dynNemcDir, { recursive: true });
+        runCmdLine(`git -C "${dynNemcDir}" checkout -f -- .`, DEPS_DIR);
     }
 
     return {

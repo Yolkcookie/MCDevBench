@@ -11,6 +11,7 @@ import {
 import { BUNDLED_NETHERLINK_APK_NAME, NetherLinkManager, hasPairedNlkDevices } from '../netherlink';
 import { getNonce } from '../utils';
 import { openChangelogPanel } from './changelogPanel';
+import { downloadAndInstallExtensionUpdate } from './extensionUpdateManager';
 import { openVisualSettingsPanel } from './settingsPanel';
 import {
     MCDEVBENCH_GITHUB_URL,
@@ -139,14 +140,18 @@ export async function runInteractiveCheckForUpdates(): Promise<UpdateCheckResult
     );
 
     if (result.status === 'update_available' && result.latestVersion) {
-        const downloadBtn = isZh ? '前往 GitHub 下载更新' : 'Download on GitHub';
+        const autoInstallBtn = isZh ? '拉取并自动安装' : 'Download & Install';
+        const downloadBtn = isZh ? '前往 GitHub 下载' : 'Open GitHub Release';
         const picked = await vscode.window.showInformationMessage(
             isZh
                 ? `发现新版本 MCDevBench v${result.latestVersion}（当前版本 v${result.currentVersion}）！`
                 : `New version MCDevBench v${result.latestVersion} is available (current: v${result.currentVersion})!`,
+            autoInstallBtn,
             downloadBtn
         );
-        if (picked === downloadBtn) {
+        if (picked === autoInstallBtn) {
+            await downloadAndInstallExtensionUpdate(result);
+        } else if (picked === downloadBtn) {
             void vscode.env.openExternal(vscode.Uri.parse(result.htmlUrl));
         }
     } else if (result.status === 'up_to_date') {
@@ -404,6 +409,12 @@ export function openAboutAndLicensesPanel(
                 void panel.webview.postMessage({ type: 'updateChecking' });
                 const res = await checkLatestGithubRelease();
                 void panel.webview.postMessage({ type: 'updateResult', result: res });
+                break;
+            }
+            case 'autoInstallUpdate': {
+                if (msg.result && typeof msg.result === 'object') {
+                    await downloadAndInstallExtensionUpdate(msg.result as UpdateCheckResult);
+                }
                 break;
             }
             case 'openChangelog':
@@ -665,10 +676,15 @@ function buildSimpleAboutAndLicenseHtml(params: {
         span.className = 'update-box-text';
         if (res.status === 'update_available') {
           span.textContent = '发现新版本 v' + res.latestVersion + '（当前 v' + res.currentVersion + '）';
+          const autoBtn = document.createElement('button');
+          autoBtn.textContent = '拉取并自动安装';
+          autoBtn.onclick = () => vscode.postMessage({ action: 'autoInstallUpdate', result: res });
           const btn = document.createElement('button');
+          btn.className = 'secondary';
           btn.textContent = '前往下载';
           btn.onclick = () => vscode.postMessage({ action: 'openUrl', url: res.htmlUrl });
           updateBox.appendChild(span);
+          updateBox.appendChild(autoBtn);
           updateBox.appendChild(btn);
         } else if (res.status === 'up_to_date') {
           span.textContent = '当前已是最新版本（v' + res.currentVersion + '）。';

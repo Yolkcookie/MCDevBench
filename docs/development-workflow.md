@@ -55,6 +55,13 @@ Windows PowerShell 5.1 环境下统一调用 `npm.cmd`（避免 `.ps1` 执行策
    - 全局 `settings.json` 采用 `"mcdev-bench": { "<mcfp2指纹>": { ... } }`（迁移旧 `"mcdev-tools"` 前须先校验内部存在本分支合法 `mcfp2` 指纹，原样保护无指纹原生 MCDK 配置，直接清理 `<= v0.2.4` / `mcfp1` / `version_fingerprint` / `_old` 旧数据）；项目 `.mcdev.json` 保持 `{ "<mcfp2指纹>": { ... } }`，遇到临时 JSON 语法错误时原样保留文件不得物理删除。
    - 跨版本升级时必须**先将升级后的数据写入新指纹键并校验落位后，才可删除同分支旧指纹键**，同时完整保留其他衍生魔改分支的独立指纹块。
    - 任何衍生魔改（Fork）或更改发布者/仓库归属，必须同步更新 `src/config/forkIdentity.ts` 与 C++ `kCurrentEditionSegment`。
+5. **跨架构钩子隔离、模拟器静音与全引擎热重进存档逐项检查表（每次涉及跨端/转译器/模拟器/音频修改时必检）**：
+   - [ ] **检查项 1（跨架构二进制转译钩子隔离）**：Android 连接器中的原生 ELF GOT/PLT 或符号劫持钩子（如 FMOD 音频镜像）必须同时检测模拟器属性与跨架构转译库（`libndk_translation.so` / `libhoudini.so`），在安卓模拟器中强制跳过，严禁破坏跨架构回调跳板。
+   - [ ] **检查项 2（连接器 `versionCode` 热升级联动）**：凡修改 `native/netherlink/android/`（含 Java、JNI `game_bridge` 或打包进连接器的 `nl_start_world.py` 等资源），必须同步递增 `BUNDLED_NETHERLINK_VERSION_CODE` 与 `build.gradle.kts` 的 `versionCode` 并重编签名 APK，确保已部署的安卓模拟器与真机自动触发热覆盖安装。
+   - [ ] **检查项 3（安卓模拟器非游戏音轨静音与静默通知）**：模拟器内必须通过连接器 `AudioManager` 静音非游戏系统音轨（`STREAM_SYSTEM / STREAM_RING / STREAM_NOTIFICATION / STREAM_ALARM`）、保持 `STREAM_MUSIC` 非静音可用，所有后台常驻/更新通知渠道必须显式 `setSound(null, null)`（替换旧渠道时须迁移新 `channelId` 并删除旧渠道），且不得对 `STREAM_ALARM(4)` 执行非法 `--set 0`。
+   - [ ] **检查项 4（加载态 ↔ 实时游玩态对称切换）**：转译宿主进入世界时开启的一切实时态开关（如 `enterRealtimeMode` 的实时时钟、双核并行 `worker` 配对、帧优先 `120,000` 小指令预算及鼠标锁定），在触发热重进存档（`quitWorld`）时必须对称执行逆操作（如 `leaveRealtimeMode` 暂停双核配对、切回加速时钟并恢复 `8,000,000` 批量加载预算），且在 `serve` 会话中开启 `setIgnoreActivityQuit(true)` 拦截离线启动器退档时误调 `MainActivity.quit()`/`finish()`。
+   - [ ] **检查项 5（世界重进脚本幂等与 UI 浮层兼容）**：`quit_local_game()` 异步保存收尾期间，`play_world` 必须走无抛错状态机重试且重试轮次严禁清理存档目录或改写 `level.dat`；进世界完成态须检查 `_gui.get_all_screen_fullnames()` 屏幕栈内含 `hud_screen` / `in_game_play_screen`（兼容顶层叠加透明 `toast_screen`）。
+   - [ ] **检查项 6（三套转译引擎 + 模拟器全生命周期实测，严禁以偏概全）**：涉及引导、热重载、重进存档或音频改动时，严禁只测冷启动或只测单一引擎，必须逐一实测 `nemc`（虚拟内存映射）、`multi`（多路并行）、`single`（单路兼容）三套引擎的「首次进世界 → `reload world` 原地重进存档（断言 `PID` 不变、`world_epoch` 递增、错误日志为 `0`）」及安卓模拟器音轨状态（同步由 `translatorCore.test.ts` 自动化门禁守卫）。
 
 ---
 

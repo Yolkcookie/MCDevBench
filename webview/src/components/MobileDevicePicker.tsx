@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { I18nText } from '../i18n';
-import { NetherLinkStateSnapshot, NlkDeviceSummary } from '../types';
+import { ApkTranslatorJitMode, NetherLinkStateSnapshot, NlkDeviceSummary } from '../types';
 import { formatNlkDeviceRouteLabel } from '../utils/netherlinkDeviceStatus';
 import { EmulatorMobileIcon, PowerOffIcon, TranslatorMobileIcon } from './PlatformIcons';
 
@@ -10,6 +10,7 @@ interface Props {
   onSelectDevice: (deviceId: string) => void;
   onAddDevice: () => void;
   onStopTranslator?: () => void;
+  onChangeTranslatorJit?: (mode: ApkTranslatorJitMode) => void;
   onStopEmulator?: () => void;
 }
 
@@ -39,22 +40,27 @@ export const MobileDevicePicker: React.FC<Props> = ({
   onSelectDevice,
   onAddDevice,
   onStopTranslator,
+  onChangeTranslatorJit,
   onStopEmulator,
 }) => {
   const pickerRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const [isOpen, setIsOpen] = useState(false);
+  const [confirmStopEmulator, setConfirmStopEmulator] = useState(false);
 
   const devices = snapshot?.devices ?? [];
   const activeDevice = pickActiveDevice(snapshot);
 
   const trans = snapshot?.apkTranslator;
   const isStoppingTranslator = trans?.busyAction === 'disconnect';
+  const isSwitchingTranslator =
+    trans?.busyAction === 'switchJit' || trans?.busyAction === 'connect';
   const isTranslatorRunning = Boolean(
     trans
-      ? trans.daemonRunning || trans.online || isStoppingTranslator
+      ? trans.daemonRunning || trans.online || isStoppingTranslator || isSwitchingTranslator
       : devices.some((d) => d.isApkTranslator && d.online),
   );
+  const activeJitMode: ApkTranslatorJitMode = trans?.jitMode ?? 'nemc';
 
   const emu = snapshot?.builtinEmulator;
   const isStoppingEmulator = Boolean(
@@ -64,6 +70,9 @@ export const MobileDevicePicker: React.FC<Props> = ({
     emu
       ? emu.vmState === 'running' || emu.vmState === 'starting' || isStoppingEmulator
       : devices.some((d) => d.isEmulator && (d.online || d.emulatorRunning)),
+  );
+  const hasBottomRuntimeControls = Boolean(
+    (isTranslatorRunning && onStopTranslator) || (isEmulatorRunning && onStopEmulator),
   );
 
   useEffect(() => {
@@ -75,6 +84,20 @@ export const MobileDevicePicker: React.FC<Props> = ({
     document.addEventListener('mousedown', handlePointerDown);
     return () => document.removeEventListener('mousedown', handlePointerDown);
   }, []);
+
+  useEffect(() => {
+    if (!isOpen || !isEmulatorRunning || isStoppingEmulator) {
+      setConfirmStopEmulator(false);
+      return;
+    }
+    if (!confirmStopEmulator) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setConfirmStopEmulator(false);
+    }, 3500);
+    return () => window.clearTimeout(timer);
+  }, [isOpen, isEmulatorRunning, isStoppingEmulator, confirmStopEmulator]);
 
   const handleTriggerKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>) => {
     if (event.key === 'Escape' && isOpen) {
@@ -198,27 +221,74 @@ export const MobileDevicePicker: React.FC<Props> = ({
               </span>
             </button>
 
+            {hasBottomRuntimeControls && <div className="game-path-divider" role="separator" />}
+
             {isTranslatorRunning && onStopTranslator && (
-              <button
-                type="button"
-                role="option"
-                aria-selected={false}
-                disabled={Boolean(trans?.busyAction)}
-                className="game-path-option is-compact is-action is-stop-action"
-                onClick={() => {
-                  setIsOpen(false);
-                  onStopTranslator();
-                }}
-              >
-                {isStoppingTranslator ? (
-                  <span className="codicon codicon-loading codicon-modifier-spin" />
-                ) : (
-                  <PowerOffIcon size={13} className="game-path-power-icon" />
+              <div className="game-path-translator-row">
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={false}
+                  disabled={Boolean(trans?.busyAction)}
+                  className="game-path-option is-compact is-action is-stop-action game-path-stop-translator-btn"
+                  title={t.apkTranslatorDisableBtn}
+                  onClick={() => {
+                    setIsOpen(false);
+                    onStopTranslator();
+                  }}
+                >
+                  {isStoppingTranslator || isSwitchingTranslator ? (
+                    <span className="codicon codicon-loading codicon-modifier-spin" />
+                  ) : (
+                    <PowerOffIcon size={13} className="game-path-power-icon" />
+                  )}
+                  <span className="game-path-option-content">
+                    <span className="game-path-option-title">{t.apkTranslatorDisableBtn}</span>
+                  </span>
+                </button>
+
+                {onChangeTranslatorJit && (
+                  <div
+                    className="game-path-jit-tabs"
+                    role="tablist"
+                    aria-label={t.apkTranslatorJitLabel}
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    {(
+                      [
+                        { value: 'nemc' as const, shortLabel: t.apkTranslatorJitNemc, fullTitle: `${t.apkTranslatorJitNemc} · ${t.apkTranslatorJitNemcTag}` },
+                        { value: 'multi' as const, shortLabel: t.apkTranslatorJitMulti, fullTitle: `${t.apkTranslatorJitMulti} · ${t.apkTranslatorJitMultiTag}` },
+                        { value: 'single' as const, shortLabel: t.apkTranslatorJitSingle, fullTitle: `${t.apkTranslatorJitSingle} · ${t.apkTranslatorJitSingleTag}` },
+                      ]
+                    ).map((opt) => {
+                      const active = activeJitMode === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          role="tab"
+                          aria-selected={active}
+                          disabled={Boolean(trans?.busyAction)}
+                          className={`game-path-jit-tab${active ? ' is-active' : ''}`}
+                          title={opt.fullTitle}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            const transDev = devices.find((d) => d.isApkTranslator);
+                            if (transDev && snapshot?.selectedDeviceId !== transDev.id) {
+                              onSelectDevice(transDev.id);
+                            }
+                            if (!active) {
+                              onChangeTranslatorJit(opt.value);
+                            }
+                          }}
+                        >
+                          {opt.shortLabel}
+                        </button>
+                      );
+                    })}
+                  </div>
                 )}
-                <span className="game-path-option-content">
-                  <span className="game-path-option-title">{t.apkTranslatorDisableBtn}</span>
-                </span>
-              </button>
+              </div>
             )}
 
             {isEmulatorRunning && onStopEmulator && (
@@ -227,8 +297,16 @@ export const MobileDevicePicker: React.FC<Props> = ({
                 role="option"
                 aria-selected={false}
                 disabled={Boolean(emu?.busyAction) || isStoppingEmulator}
-                className="game-path-option is-compact is-action is-stop-action"
-                onClick={() => {
+                className={`game-path-option is-compact is-action is-stop-action${
+                  confirmStopEmulator ? ' is-confirming' : ''
+                }`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (!confirmStopEmulator) {
+                    setConfirmStopEmulator(true);
+                    return;
+                  }
+                  setConfirmStopEmulator(false);
                   setIsOpen(false);
                   onStopEmulator();
                 }}
@@ -239,7 +317,9 @@ export const MobileDevicePicker: React.FC<Props> = ({
                   <PowerOffIcon size={13} className="game-path-power-icon" />
                 )}
                 <span className="game-path-option-content">
-                  <span className="game-path-option-title">{t.builtinEmuStopBtn}</span>
+                  <span className="game-path-option-title">
+                    {confirmStopEmulator ? t.builtinEmuConfirmActionBtn : t.builtinEmuStopBtn}
+                  </span>
                 </span>
               </button>
             )}

@@ -32,12 +32,30 @@ namespace apk {
         static bool               isStream(string_view name);
         bool                      registerCommand(string_view, const nldyn::State&);
         Addr                      stream(Host&, const string& name, const uint64_t* args);
-        enum class Scalar : uint32_t { texture = 256, buffer, parameter, uniform, active, program, enable, disable };
+        enum class Scalar : uint32_t {
+            texture = 256,
+            buffer,
+            parameter,
+            uniform,
+            active,
+            program,
+            enable,
+            disable,
+            vao,
+            enableAttrib,
+            disableAttrib,
+            blendFunc,
+            blendEqSeparate,
+            frontFace,
+            bindRenderbuffer,
+            stencilMaskSeparate
+        };
         void                                scalar(Scalar op, const uint64_t* args);
         FrameMeter                          meter;
         bool                                measuring = false;
-        std::chrono::steady_clock::duration cpuTime{}, overlapTime{};
-        uint64_t                            pairedRuns{}, workerInsns{};
+        std::chrono::steady_clock::duration cpuTime{}, overlapTime{}, joinTime{};
+        uint64_t                            pairedRuns{}, workerInsns{}, pairedRelocks{};
+        uint64_t                            tripleRuns{}, thirdInsns{};
         bool                                capture;
         std::array<uint64_t, 4>             firstCounters{}, measuredCounters{};
         uint64_t                            firstRuns{}, measuredRuns{}, firstGuestNs{}, measuredGuestNs{};
@@ -53,6 +71,7 @@ namespace apk {
             Bytes    rgbaBottomUp;
         };
         bool                                requestLiveFrame(RawGlFrame& out, uint64_t afterSeq, uint32_t timeoutMs);
+        void                                invalidateLiveFrame();
         Presentation                        layout;
         int                                 capturedWidth{}, capturedHeight{};
         ~Graphics();

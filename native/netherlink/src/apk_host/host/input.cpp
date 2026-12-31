@@ -60,7 +60,7 @@ namespace apk {
     void Host::setGameplay(bool active) {
         if (active && editor.visible) editing(false);
         if (controls.inGame == active) return;
-        controls.inGame = active;
+        controls.gameplay(active);
         if (graphics && graphics->nativeWindow()) graphics->nativeWindow()->gameplay(active);
     }
 
@@ -157,12 +157,18 @@ namespace apk {
             return;
         }
         if (event.kind == Input::focus) {
-            call(entry("onWindowFocusChangedNative", "(JZ)V"), {env, activity, handle, Addr(event.code)});
+            if (!event.code) {
+                // 内嵌在 VS Code 标签页时焦点常切往代码编辑器或侧边栏：仅释放残留按键，不向 Guest 报失焦以免触发引擎 13 FPS 后台省电锁帧
+                sendInput(handle, {Input::release});
+                return;
+            }
+            call(entry("onWindowFocusChangedNative", "(JZ)V"), {env, activity, handle, Addr(1)});
             return;
         }
         if (event.kind == Input::resize) {
             if (event.code == graphics->layout.width && event.scan == graphics->layout.height) return;
             graphics->layout.resize(event.code, event.scan);
+            graphics->invalidateLiveFrame();
             call(
                 entry("onSurfaceChangedNative", "(JLandroid/view/Surface;III)V"),
                 {env, activity, handle, window, 1, Addr(event.code), Addr(event.scan)}
@@ -171,6 +177,15 @@ namespace apk {
                 entry("onContentRectChangedNative", "(JIIII)V"),
                 {env, activity, handle, 0, 0, Addr(event.code), Addr(event.scan)}
             );
+            if (nativeResizeEntry) {
+                call(nativeResizeEntry, {env, activity, Addr(event.code), Addr(event.scan)});
+            }
+            if (auto redrawIt = natives.find(
+                    {"com/google/androidgamesdk/GameActivity", "onSurfaceRedrawNeededNative", "(JLandroid/view/Surface;)V"}
+                );
+                redrawIt != natives.end()) {
+                call(redrawIt->second, {env, activity, handle, window});
+            }
             std::cout << "surface resized " << event.code << "x" << event.scan << std::endl;
             return;
         }
@@ -221,6 +236,7 @@ namespace apk {
         if (event.kind == Input::key) {
             if (event.down && !controls.keys.emplace(event.code, GameInput::Press{event.scan, controls.when}).second)
                 return;
+            if (event.down && graphics) controls.beginKey(event.code, graphics->swaps);
             auto it = controls.keys.find(event.code);
             if (it == controls.keys.end()) return;
             controls.downTime = it->second.time;
@@ -237,6 +253,18 @@ namespace apk {
                 {env, activity, handle, controls.keyObject}
             );
         } else if (event.kind == Input::touch) {
+            if (controls.buttons) {
+                for (int mask : {1, 2, 4}) {
+                    if (controls.buttons & mask) {
+                        sendInput(
+                            handle,
+                            {Input::button, mask, 0, false, controls.mouseRelative, controls.current.x, controls.current.y}
+                        );
+                    }
+                }
+                controls.when    = gameTime.read() / 1000000;
+                controls.current = event;
+            }
             const int act = event.code; // 0: DOWN, 1: UP, 2: MOVE, 3: CANCEL
             if (act == 0) {
                 if (controls.touchActive) {
@@ -286,6 +314,11 @@ namespace apk {
                 {1.f, 1.f}
             );
         } else {
+            if (controls.touchActive) {
+                sendInput(handle, {Input::touch, 3, 0, false, false, controls.touchX, controls.touchY});
+                controls.when    = gameTime.read() / 1000000;
+                controls.current = event;
+            }
             if (!controls.motionObject) controls.motionObject = object(motionEvent);
             controls.source        = event.relative ? relativeMouse : mouse;
             controls.mouseRelative = event.relative;
@@ -370,13 +403,30 @@ namespace apk {
         }
 
         std::array<bool, 256> guestKeyDownThisFrame{};
-        for (auto e : batch) {
+        unsigned              guestButtonsDownThisFrame = 0;
+        bool                  guestTouchDownThisFrame   = false;
+        bool                  sawInteractiveInput       = false;
+        for (size_t idx = 0; idx < batch.size(); ++idx) {
+            auto e = batch[idx];
             if (e.kind != Input::resize && stage != Stage::frame && stage != Stage::done) continue;
+            if (e.kind == Input::button || e.kind == Input::touch || e.kind == Input::key || e.kind == Input::wheel) {
+                sawInteractiveInput = true;
+            }
             if (e.kind == Input::key && e.code > 0 && static_cast<size_t>(e.code) < guestKeyDownThisFrame.size()) {
                 if (!e.down && guestKeyDownThisFrame[static_cast<size_t>(e.code)]) {
                     // 避免同帧 KeyDown+KeyUp（如 action="press"）被游戏引擎同帧采样抵消，推迟到下一帧释放
                     deferredNextFrame_.push_back(e);
                     continue;
+                }
+            } else if (e.kind == Input::button) {
+                if (!e.down && (guestButtonsDownThisFrame & unsigned(e.code))) {
+                    deferredNextFrame_.insert(deferredNextFrame_.end(), batch.begin() + idx, batch.end());
+                    break;
+                }
+            } else if (e.kind == Input::touch) {
+                if ((e.code == 1 || e.code == 3) && guestTouchDownThisFrame) {
+                    deferredNextFrame_.insert(deferredNextFrame_.end(), batch.begin() + idx, batch.end());
+                    break;
                 }
             }
             if (e.kind == Input::touch) {
@@ -394,10 +444,21 @@ namespace apk {
             const bool willGoToGuestKeyDown =
                 (e.kind == Input::key && e.down && !editor.visible && e.code > 0
                  && static_cast<size_t>(e.code) < guestKeyDownThisFrame.size());
+            const bool willGoToGuestButtonDown = (e.kind == Input::button && e.down);
+            const bool willGoToGuestTouchDown  = (e.kind == Input::touch && e.code == 0);
             sendInput(handle, e);
             if (willGoToGuestKeyDown) {
                 guestKeyDownThisFrame[static_cast<size_t>(e.code)] = true;
             }
+            if (willGoToGuestButtonDown) {
+                guestButtonsDownThisFrame |= unsigned(e.code);
+            }
+            if (willGoToGuestTouchDown) {
+                guestTouchDownThisFrame = true;
+            }
+        }
+        if (sawInteractiveInput) {
+            noteInteractiveInput();
         }
     }
 } // namespace apk

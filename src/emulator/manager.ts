@@ -46,12 +46,17 @@ import {
     setExt4EncryptFlag,
 } from './userdataExt4';
 import {
+    EmulatorPhysicalQuadrant,
     buildAndroidBootRepairShellCommand,
     buildAndroidProvisionSettingsCommand,
+    buildEmulatorLaunchArgs,
     buildPostBootAppRepairShellCommand,
+    computeEmulatorRotateSteps,
     detectZygoteCrashProgress,
     diagnoseAndroidBootCrashLog,
     diagnosePostBootAppCrashLog,
+    needsEmulatorChineseLocaleSetup,
+    parseEmulatorAccelerationQuadrant,
 } from './bootRepair';
 
 const RUNTIME_DIR_STATE_KEY = 'emulator.runtimeDir';
@@ -60,6 +65,7 @@ const GPU_MODE_STATE_KEY = 'emulator.gpuMode';
 const WINDOW_VISIBLE_STATE_KEY = 'emulator.windowVisible';
 const PORT_STATE_KEY = 'emulator.lastPort';
 const CONNECTOR_UNINSTALLED_BY_USER_KEY = 'emulator.connectorUninstalledByUser';
+const MCTEST_INSTALLED_CACHE_KEY = 'emulator.cachedMcTestInstalled';
 const PREFLIGHT_CACHE_STATE_KEY = 'emulator.cachedPreflight';
 const EMU_VERSION_CACHE_STATE_KEY = 'emulator.cachedEmulatorVersion';
 const AVD_NAME = 'android_15';
@@ -153,6 +159,7 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
     private readonly bootReadyEmitter = new vscode.EventEmitter<{ serial: string; adbPath: string }>();
     private readonly connectorInstalledEmitter = new vscode.EventEmitter<{ serial: string; adbPath: string }>();
     private readonly windowVisibleEmitter = new vscode.EventEmitter<boolean>();
+    private readonly reloadWorldEmitter = new vscode.EventEmitter<void>();
     private readonly configDisposable: vscode.Disposable;
 
     private provisionAbort?: AbortController;
@@ -194,6 +201,7 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
     public readonly onDidBootReady = this.bootReadyEmitter.event;
     public readonly onDidInstallConnector = this.connectorInstalledEmitter.event;
     public readonly onDidChangeWindowVisible = this.windowVisibleEmitter.event;
+    public readonly onDidRequestReloadWorld = this.reloadWorldEmitter.event;
 
     constructor(private readonly context: vscode.ExtensionContext) {
         this.runtimeDir = this.resolveInitialRuntimeDir();
@@ -221,6 +229,7 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
         if (savedEmuVer) {
             this.cachedEmulatorVersion = savedEmuVer;
         }
+        this.mcTestInstalled = context.globalState.get<boolean>(MCTEST_INSTALLED_CACHE_KEY, false);
 
         // 启动同步阶段先用纯文件检查立刻确定就绪态，避免侧边栏长期显示 checking 且零子进程开销
         if (this.isSupported) {
@@ -517,10 +526,37 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
         return this.qemuPid;
     }
 
+    private async queryPhysicalQuadrant(adbExe: string): Promise<EmulatorPhysicalQuadrant | null> {
+        const res = await this.execCommand(
+            adbExe,
+            ['-s', this.serial, 'emu', 'sensor', 'get', 'acceleration'],
+            3000
+        ).catch(() => null);
+        if (!res || res.exitCode !== 0) {
+            return null;
+        }
+        return parseEmulatorAccelerationQuadrant(res.stdout);
+    }
+
     /**
-     * 在安卓模拟器进入/退出 Minecraft 时自动同步 QEMU 物理窗口横竖屏方向：
-     * - 进入游戏（wantLandscape = true）：若窗口仍为竖屏则旋转 1 次至正立横屏 16:9；
-     * - 退出游戏（wantLandscape = false）：若此前由游戏旋为横屏则顺次旋转 3 次恢复至正立竖屏 9:16 桌面。
+     * 实时切换安卓模拟器的媒体游戏音轨（STREAM_MUSIC）静音状态，供跨端视口工具栏喇叭按钮直接联动控制。
+     */
+    public async setGameAudioMuted(muted: boolean): Promise<void> {
+        if (!this.isSupported || this.disposed || this.vmState !== 'running') {
+            return;
+        }
+        const adbExe = this.getResolvedAdbPath();
+        if (!adbExe) {
+            return;
+        }
+        const cmd = `am broadcast -a dev.netherlink.agent.ADB_AUDIO -n ${NETHERLINK_ADB_CONTROL_RECEIVER_COMPONENT} --include-stopped-packages --ez muted ${muted ? 'true' : 'false'}`;
+        await this.execCommand(adbExe, ['-s', this.serial, 'shell', cmd], 5000).catch(() => undefined);
+    }
+
+    /**
+     * 在安卓模拟器进入/退出 Minecraft 及开机/存快照时，基于 QEMU 物理重力加速度传感器 4 象限真值同步窗口方向：
+     * - 进入游戏（wantLandscape = true）：精确旋转至正立横屏象限（1 或 3），绝不因内嵌 SetWindowPos 宽高变化而误触发重复旋转；
+     * - 退出游戏或桌面归位（wantLandscape = false）：精确计算 (4 - quadrant) % 4 步归位至 0° 标准正立竖屏（自动纠正 180° 倒立状态）。
      */
     public async ensureGameLandscapeWindow(wantLandscape: boolean): Promise<void> {
         if (!this.isSupported || this.disposed || this.vmState !== 'running') {
@@ -529,45 +565,82 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
             }
             return;
         }
-        if (this.orientationSyncInFlight) {
+        while (this.orientationSyncInFlight) {
             await this.orientationSyncInFlight.catch(() => undefined);
         }
         const task = (async () => {
             if (this.disposed || this.vmState !== 'running') {
                 return;
             }
-            const res = await manageEmulatorWindowsNative(
-                this.context.extensionPath,
-                this.runtimeDir,
-                !this.windowVisible
-            );
-            if (res && res.qemuPid > 0) {
-                this.qemuPid = res.qemuPid;
-            }
-            if (!res || res.emuWidth <= 0 || res.emuHeight <= 0) {
-                return;
-            }
             const adbExe = this.getResolvedAdbPath();
             if (!adbExe) {
                 return;
             }
-            if (wantLandscape) {
-                if (res.emuHeight > res.emuWidth + 16) {
+            const initialWin = await manageEmulatorWindowsNative(
+                this.context.extensionPath,
+                this.runtimeDir,
+                !this.windowVisible
+            );
+            if (initialWin && initialWin.qemuPid > 0) {
+                this.qemuPid = initialWin.qemuPid;
+            }
+
+            const quadrant = await this.queryPhysicalQuadrant(adbExe);
+            let steps = 0;
+            if (quadrant !== null) {
+                steps = computeEmulatorRotateSteps(quadrant, wantLandscape);
+            } else if (initialWin && initialWin.emuWidth > 0 && initialWin.emuHeight > 0) {
+                // 极端旧版无传感器查询能力时的单次宽高兜底
+                if (wantLandscape && !this.rotatedToLandscapeByGame && initialWin.emuHeight > initialWin.emuWidth + 16) {
+                    steps = 1;
+                } else if (!wantLandscape && this.rotatedToLandscapeByGame && initialWin.emuWidth > initialWin.emuHeight + 16) {
+                    steps = 3;
+                }
+            }
+
+            if (steps > 0) {
+                for (let i = 0; i < steps; i++) {
                     await this.execCommand(adbExe, ['-s', this.serial, 'emu', 'rotate'], 4000).catch(
                         () => null
                     );
-                    this.rotatedToLandscapeByGame = true;
-                }
-            } else if (this.rotatedToLandscapeByGame) {
-                if (res.emuWidth > res.emuHeight + 16) {
-                    for (let i = 0; i < 3; i++) {
-                        await this.execCommand(adbExe, ['-s', this.serial, 'emu', 'rotate'], 4000).catch(
-                            () => null
-                        );
+                    if (i + 1 < steps) {
+                        await sleep(130);
                     }
                 }
-                this.rotatedToLandscapeByGame = false;
+                // 等待 QEMU Qt6 主窗口异步完成物理姿态与窗口几何更新，防止未旋转完即被视口接管采样旧尺寸
+                for (let poll = 0; poll < 12; poll++) {
+                    await sleep(80);
+                    if (this.disposed || this.vmState !== 'running') {
+                        break;
+                    }
+                    const [curQ, curWin] = await Promise.all([
+                        this.queryPhysicalQuadrant(adbExe),
+                        manageEmulatorWindowsNative(
+                            this.context.extensionPath,
+                            this.runtimeDir,
+                            !this.windowVisible
+                        ),
+                    ]);
+                    if (curWin && curWin.qemuPid > 0) {
+                        this.qemuPid = curWin.qemuPid;
+                    }
+                    const sensorMatches =
+                        curQ === null ||
+                        (wantLandscape ? curQ === 1 || curQ === 3 : curQ === 0);
+                    const winGeomMatches =
+                        !curWin ||
+                        curWin.emuWidth <= 0 ||
+                        curWin.emuHeight <= 0 ||
+                        (wantLandscape
+                            ? curWin.emuWidth > curWin.emuHeight
+                            : curWin.emuHeight > curWin.emuWidth);
+                    if (sensorMatches && winGeomMatches) {
+                        break;
+                    }
+                }
             }
+
+            this.rotatedToLandscapeByGame = wantLandscape;
         })();
         this.orientationSyncInFlight = task;
         try {
@@ -980,36 +1053,20 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
                     gpu: chosenGpu,
                 });
 
-                const hasValidSnap = this.hasValidSnapshot(avdDir);
-                const args = [
-                    '-avd',
-                    AVD_NAME,
-                    '-port',
-                    String(this.port),
-                    '-no-boot-anim',
-                    '-no-metrics',
-                    '-crash-report-mode',
-                    'disabled',
-                    '-gpu',
+                const hasValidSnap = this.hasValidSnapshot(avdDir, spec.lcdWidth, spec.lcdHeight);
+                const args = buildEmulatorLaunchArgs({
+                    avdName: AVD_NAME,
+                    port: this.port,
                     chosenGpu,
-                    ...(chosenGpu === 'host' && preflight.gpuVendor === 'amd' ? ['-feature', '-Vulkan'] : []),
-                    '-memory',
-                    String(spec.memoryMB),
-                    '-cores',
-                    String(spec.cores),
-                    '-skin',
-                    `${spec.lcdWidth}x${spec.lcdHeight}`,
-                    '-netdelay',
-                    'none',
-                    '-netspeed',
-                    'full',
-                    '-change-locale',
-                    'zh-CN',
-                    '-snapshot',
-                    SNAPSHOT_NAME,
-                    ...(hasValidSnap ? [] : ['-no-snapshot-load']),
-                    ...(preflight.accelReady ? [] : ['-accel', 'off']),
-                ];
+                    gpuVendor: preflight.gpuVendor,
+                    memoryMB: spec.memoryMB,
+                    cores: spec.cores,
+                    lcdWidth: spec.lcdWidth,
+                    lcdHeight: spec.lcdHeight,
+                    snapshotName: SNAPSHOT_NAME,
+                    hasValidSnap,
+                    accelReady: preflight.accelReady,
+                });
 
                 // 启动前开启高频窗口压制：拦截 conhost / netsimd 黑框与悬浮工具栏
                 this.startBootWindowSweep();
@@ -1103,16 +1160,54 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
         if (this.vmState === 'stopped' || this.vmState === 'stopping') {
             return;
         }
+        const wasStarting = this.vmState === 'starting';
+        if (wasStarting) {
+            // 启动过程中中止必须立起停机标志，阻止 doStartEmulator 继续轮询下一 GPU 候选并严禁固化半开机脏快照
+            this.bootStopRequested = true;
+        }
         this.vmState = 'stopping';
         this.busyAction = 'stop';
-        this.lastMessage = this.isZh ? '正在保存快速快照并关闭模拟器...' : 'Saving snapshot and stopping emulator...';
+        this.lastMessage = this.isZh
+            ? wasStarting
+                ? '正在中止启动并关闭模拟器...'
+                : '正在保存快速快照并关闭模拟器...'
+            : wasStarting
+              ? 'Aborting boot and stopping emulator...'
+              : 'Saving snapshot and stopping emulator...';
         this.emitState();
 
+        const avdDir = path.join(this.runtimeDir, 'avd', `${AVD_NAME}.avd`);
         try {
             const adbExe = this.getResolvedAdbPath();
+            if (wasStarting) {
+                await this.forceStopQemuProcesses(adbExe, avdDir, false);
+                if (this.bootInFlightPromise) {
+                    await this.bootInFlightPromise.catch(() => undefined);
+                }
+                return;
+            }
             if (adbExe) {
-                // 先将 Android 页缓存中的系统设置 XML 与权限缓存刷盘，防止快照保存或进程退出期间产生截断脏块
+                // 保存快照前先将物理姿态归位至 0° 标准正立竖屏，防止把横屏或 180° 倒立状态固化进快速启动快照
+                const curQ = await this.queryPhysicalQuadrant(adbExe);
+                if (curQ !== null && curQ !== 0) {
+                    const resetSteps = computeEmulatorRotateSteps(curQ, false);
+                    for (let i = 0; i < resetSteps; i++) {
+                        await this.execCommand(adbExe, ['-s', this.serial, 'emu', 'rotate'], 4000).catch(
+                            () => undefined
+                        );
+                        if (i + 1 < resetSteps) {
+                            await sleep(130);
+                        }
+                    }
+                    await sleep(250);
+                }
+                // 先将 Android 页缓存中的系统设置 XML 与权限缓存刷盘，再显式保存 mcdk_quickboot 快照（防止冷启动 -no-snapshot-load 后 emu kill 未自动创建自定义快照目录）
                 await this.execCommand(adbExe, ['-s', this.serial, 'shell', 'sync'], 3000).catch(() => undefined);
+                await this.execCommand(
+                    adbExe,
+                    ['-s', this.serial, 'emu', 'avd', 'snapshot', 'save', SNAPSHOT_NAME],
+                    22_000
+                ).catch(() => undefined);
                 await this.execCommand(adbExe, ['-s', this.serial, 'emu', 'kill'], 15_000).catch(() => undefined);
             }
 
@@ -1127,7 +1222,8 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
             }
 
             if (await isTcpPortOpen(this.port, 150)) {
-                await this.forceStopQemuProcesses(adbExe);
+                // 优雅关机超时进入强杀时，写盘中的快照可能已被腰斩，一并清理避免下次加载脏快照
+                await this.forceStopQemuProcesses(adbExe, avdDir, false);
             }
         } finally {
             this.stopWindowSweeps();
@@ -1270,6 +1366,7 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
         this.cancelProvision();
         this.stopWindowSweeps();
         this.configDisposable.dispose();
+        this.reloadWorldEmitter.dispose();
         this.windowVisibleEmitter.dispose();
         this.connectorInstalledEmitter.dispose();
         this.bootReadyEmitter.dispose();
@@ -1758,7 +1855,7 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
         }
     }
 
-    private hasValidSnapshot(avdDir: string): boolean {
+    private hasValidSnapshot(avdDir: string, expectedWidth?: number, expectedHeight?: number): boolean {
         const snapDir = path.join(avdDir, 'snapshots', SNAPSHOT_NAME);
         const fileSize = (p: string) => {
             try {
@@ -1773,6 +1870,25 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
             fileSize(path.join(snapDir, 'ram.img'))
         );
         if (pb > 1024 && ram > 1024 * 1024) {
+            if (expectedWidth && expectedHeight) {
+                try {
+                    const hwIniPath = path.join(snapDir, 'hardware.ini');
+                    if (fs.existsSync(hwIniPath)) {
+                        const hwIni = fs.readFileSync(hwIniPath, 'utf8');
+                        const wMatch = /^hw\.lcd\.width\s*=\s*(\d+)/m.exec(hwIni);
+                        const hMatch = /^hw\.lcd\.height\s*=\s*(\d+)/m.exec(hwIni);
+                        if (
+                            (wMatch && Number(wMatch[1]) !== expectedWidth) ||
+                            (hMatch && Number(hMatch[1]) !== expectedHeight)
+                        ) {
+                            fs.rmSync(snapDir, { recursive: true, force: true });
+                            return false;
+                        }
+                    }
+                } catch {
+                    // ignore
+                }
+            }
             return true;
         }
         if (pb > 0 || ram > 0) {
@@ -1873,9 +1989,9 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
                     '-s',
                     serial,
                     'shell',
-                    'getprop sys.boot_completed; getprop init.svc.zygote; pidof zygote64 zygote; getprop sys.user.0.ce_available',
+                    'getprop sys.boot_completed; getprop init.svc.zygote; pidof zygote64 zygote; getprop sys.user.0.ce_available; pm path android 2>&1',
                 ],
-                4500
+                5000
             ).catch(() => null);
 
             if (prop && prop.exitCode === 0) {
@@ -1884,7 +2000,12 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
                 const zygoteState = lines[1] || '';
                 const currentZygotePids = lines[2] || '';
                 const userCeAvailable = lines[3] || '';
-                if (bootCompleted === '1') {
+                const pmProbe = lines.slice(4).join(' ');
+                const pmServiceAlive = pmProbe.includes('package:');
+
+                // 即使 sys.boot_completed 为 1（例如从脏快照恢复或开机后 system_server 因 access.abx 损坏二次崩溃），
+                // 也必须同时确认 PackageManagerService 真正在线响应，否则继续留在自愈循环中自动修复并重引导
+                if (bootCompleted === '1' && pmServiceAlive) {
                     if (bootCompletedFirstSeenAt === 0) {
                         bootCompletedFirstSeenAt = Date.now();
                     }
@@ -1926,6 +2047,7 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
                         repairAttempts += 1;
                         zygoteCrashCount = 0;
                         lastZygotePids = '';
+                        bootCompletedFirstSeenAt = 0;
                         adbRespondedAt = Date.now();
                         fallbackInspectedAfterStall = false;
                         // 修复并触发重引导后给予充足的干净开机时间预算
@@ -2014,6 +2136,10 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
         // 巡检开机期是否存在因上次断电导致的应用层 SELinux 标签错位或截断 *-shm（例如 "android.process.acore 屡次停止运行"）
         await this.repairPostBootAppDataIfNeeded(adbExe, serial);
 
+        // 仅在全新英文镜像首次冷启动时一次性切换为简体中文并同步等待 zygote 重启就绪，
+        // 避免使用 `-change-locale` 强制冷启或在刚拉起游戏时异步杀掉 zygote 进程组
+        await this.ensureChineseLocaleOnce(adbExe, serial);
+
         await this.refreshInstalledPackages(adbExe, serial);
 
         // 自动安装或升级插件随附的增强版 NetherLink APK（若用户在设备列表主动删除并卸载过连接器，则尊重用户意愿不强行重装）
@@ -2078,6 +2204,12 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
                 this.handleOverlayHideRequest();
             }
         });
+        // 开机就绪后自动校验并将物理姿态扶正为 0° 标准正立竖屏桌面
+        await this.ensureGameLandscapeWindow(false);
+
+        // 清理遗留的 default_boot 快照目录，避免预设分辨率变化或冷启动时 QEMU 误回退到旧快照冲掉新安装的连接器或游戏包
+        const legacyDefaultSnap = path.join(this.runtimeDir, 'avd', `${AVD_NAME}.avd`, 'snapshots', 'default_boot');
+        await fs.promises.rm(legacyDefaultSnap, { recursive: true, force: true }).catch(() => undefined);
 
         this.lastMessage = this.mcTestInstalled
             ? this.isZh
@@ -2108,6 +2240,77 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
             }
         } finally {
             await fs.promises.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
+        }
+    }
+
+    /**
+     * 仅在全新英文 AVD 上一次性写入简体中文区域属性并同步等待 framework 重启就绪；
+     * 已应用 `zh-*` 的系统或快照直接跳过，零重启开销且不会与后续游戏启动竞态。
+     */
+    private async ensureChineseLocaleOnce(adbExe: string, serial: string): Promise<void> {
+        const curRes = await this.execCommand(
+            adbExe,
+            ['-s', serial, 'shell', 'getprop persist.sys.locale'],
+            4000
+        ).catch(() => null);
+        if (!curRes || curRes.exitCode !== 0 || !needsEmulatorChineseLocaleSetup(curRes.stdout)) {
+            return;
+        }
+
+        this.lastMessage = this.isZh
+            ? '正在首次初始化安卓模拟器中文环境...'
+            : 'Initializing Chinese locale on Android emulator...';
+        this.emitState();
+
+        const beforeZygoteRes = await this.execCommand(
+            adbExe,
+            ['-s', serial, 'shell', 'pidof zygote64 zygote'],
+            4000
+        ).catch(() => null);
+        const beforeZygote = (beforeZygoteRes?.stdout || '').trim();
+
+        try {
+            await this.execCommand(adbExe, ['-s', serial, 'root'], 8000).catch(() => null);
+            await sleep(700);
+            await this.execCommand(adbExe, ['-s', serial, 'wait-for-device'], 12_000).catch(() => null);
+            await this.execCommand(
+                adbExe,
+                [
+                    '-s',
+                    serial,
+                    'shell',
+                    'setprop persist.sys.locale zh-CN; setprop persist.sys.language zh; setprop persist.sys.country CN; setprop ctl.restart zygote',
+                ],
+                10_000
+            ).catch(() => null);
+        } finally {
+            await this.execCommand(adbExe, ['-s', serial, 'unroot'], 8000).catch(() => null);
+            await sleep(600);
+            await this.execCommand(adbExe, ['-s', serial, 'wait-for-device'], 12_000).catch(() => null);
+        }
+
+        // 同步等待新的 zygote 与 PackageManagerService 恢复就绪后再交出控制权
+        const deadline = Date.now() + 45_000;
+        let sawRestarted = !beforeZygote;
+        while (Date.now() < deadline && !this.disposed && !this.bootStopRequested) {
+            const probe = await this.execCommand(
+                adbExe,
+                ['-s', serial, 'shell', 'pidof zygote64 zygote; getprop sys.boot_completed; pm path android 2>&1'],
+                5000
+            ).catch(() => null);
+            if (probe && probe.exitCode === 0) {
+                const lines = probe.stdout.split(/\r?\n/).map(s => s.trim());
+                const curZygote = lines[0] || '';
+                const bootDone = lines[1] || '';
+                const pmAlive = lines.slice(2).join(' ').includes('package:');
+                if (curZygote && curZygote !== beforeZygote) {
+                    sawRestarted = true;
+                }
+                if (sawRestarted && bootDone === '1' && pmAlive) {
+                    break;
+                }
+            }
+            await sleep(1000);
         }
     }
 
@@ -2164,6 +2367,14 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
     private async configureAndWakeConnectorInEmulator(adbExe: string, serial: string): Promise<void> {
         const shellCmd = [
             `wm dismiss-keyguard 2>/dev/null || true`,
+            `cmd audio set-ringer-mode NORMAL >/dev/null 2>&1 || true`,
+            `cmd media_session volume --stream 2 --adj unmute >/dev/null 2>&1 || true`,
+            `cmd media_session volume --stream 2 --set 1 >/dev/null 2>&1 || true`,
+            `cmd media_session volume --stream 1 --adj unmute >/dev/null 2>&1 || true`,
+            `cmd media_session volume --stream 5 --adj unmute >/dev/null 2>&1 || true`,
+            `cmd media_session volume --stream 4 --adj mute >/dev/null 2>&1 || true`,
+            `cmd media_session volume --stream 3 --adj unmute >/dev/null 2>&1 || true`,
+            `cmd media_session volume --stream 3 --set 15 >/dev/null 2>&1 || true`,
             `appops set ${NETHERLINK_PACKAGE} SYSTEM_ALERT_WINDOW allow`,
             `pm grant ${NETHERLINK_PACKAGE} android.permission.POST_NOTIFICATIONS 2>/dev/null || true`,
             `appops set ${NETHERLINK_PACKAGE} RUN_ANY_IN_BACKGROUND allow`,
@@ -2174,21 +2385,88 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
         await this.execCommand(adbExe, ['-s', serial, 'shell', shellCmd], 10_000).catch(() => undefined);
     }
 
-    private async refreshInstalledPackages(adbExe: string, serial: string): Promise<void> {
-        const res = await this.execCommand(adbExe, ['-s', serial, 'shell', 'pm', 'list', 'packages'], 10_000).catch(
-            () => null
-        );
-        if (!res || res.exitCode !== 0) {
-            return;
+    /**
+     * 在模拟器运行态下实时重查已安装的游戏与连接器包（若连接器缺失且未被用户手动卸载则自动静默补装并唤醒），
+     * 防止冷启动初期 PackageManager 尚未扫描完毕导致的瞬态“未安装游戏”假阴性永久卡住启动入口。
+     */
+    public async recheckInstalledPackages(): Promise<BuiltinEmulatorSnapshot> {
+        const adbExe = this.getResolvedAdbPath();
+        if (adbExe && this.vmState === 'running') {
+            await this.refreshInstalledPackages(adbExe, this.serial);
+            const uninstalledByUser = this.context.globalState.get<boolean>(CONNECTOR_UNINSTALLED_BY_USER_KEY, false);
+            const bundledApk = path.join(this.context.extensionPath, 'bin', 'android', BUNDLED_APK_NAME);
+            if (!this.netherLinkInstalled && !uninstalledByUser && fs.existsSync(bundledApk)) {
+                const res = await this.execCommand(adbExe, ['-s', this.serial, 'install', '-r', bundledApk], 90_000).catch(
+                    () => null
+                );
+                if (res && res.exitCode === 0) {
+                    this.netherLinkInstalled = true;
+                    await this.configureAndWakeConnectorInEmulator(adbExe, this.serial);
+                }
+            }
+            this.emitState();
         }
-        const lines = new Set(
-            res.stdout
-                .split(/\r?\n/)
-                .map(l => l.trim().replace(/^package:/, ''))
-                .filter(Boolean)
-        );
-        this.netherLinkInstalled = lines.has(NETHERLINK_PACKAGE);
-        this.mcTestInstalled = lines.has(MCTEST_PACKAGE);
+        return this.getSnapshot();
+    }
+
+    private async refreshInstalledPackages(adbExe: string, serial: string): Promise<void> {
+        let lines = new Set<string>();
+        for (let attempt = 0; attempt < 6; attempt++) {
+            const res = await this.execCommand(adbExe, ['-s', serial, 'shell', 'pm', 'list', 'packages'], 10_000).catch(
+                () => null
+            );
+            if (res && res.exitCode === 0) {
+                lines = new Set(
+                    res.stdout
+                        .split(/\r?\n/)
+                        .map(l => l.trim().replace(/^package:/, ''))
+                        .filter(Boolean)
+                );
+                // 正常 Android 系统至少包含数十个系统包；少于 20 个说明冷启动初期 PackageManager 尚未就绪
+                if (lines.size >= 20) {
+                    break;
+                }
+            }
+            if (attempt < 5) {
+                await sleep(1200);
+            }
+        }
+
+        let hasConnector = lines.has(NETHERLINK_PACKAGE);
+        let hasMcTest = lines.has(MCTEST_PACKAGE);
+
+        // 二次精确路径确认：防止多用户解锁过渡期 pm list packages 漏报已落盘在 /data/app 的应用包
+        if (!hasMcTest) {
+            const mcPathRes = await this.execCommand(
+                adbExe,
+                ['-s', serial, 'shell', 'pm', 'path', MCTEST_PACKAGE],
+                5000
+            ).catch(() => null);
+            if (mcPathRes && mcPathRes.exitCode === 0 && mcPathRes.stdout.includes('package:')) {
+                hasMcTest = true;
+            }
+        }
+        if (!hasConnector) {
+            const nlPathRes = await this.execCommand(
+                adbExe,
+                ['-s', serial, 'shell', 'pm', 'path', NETHERLINK_PACKAGE],
+                5000
+            ).catch(() => null);
+            if (nlPathRes && nlPathRes.exitCode === 0 && nlPathRes.stdout.includes('package:')) {
+                hasConnector = true;
+            }
+        }
+
+        if (lines.size >= 20 || hasMcTest || hasConnector) {
+            const prevNl = this.netherLinkInstalled;
+            const prevMc = this.mcTestInstalled;
+            this.netherLinkInstalled = hasConnector;
+            this.mcTestInstalled = hasMcTest;
+            void this.context.globalState.update(MCTEST_INSTALLED_CACHE_KEY, hasMcTest);
+            if (prevNl !== hasConnector || prevMc !== hasMcTest) {
+                this.emitState();
+            }
+        }
     }
 
     private async verifyManagedAvdOnSerial(adbExe: string, serial: string): Promise<boolean> {
@@ -2292,8 +2570,15 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
         }
     }
 
-    private async forceStopQemuProcesses(adbExe?: string, avdDir?: string): Promise<void> {
-        const wasFullyBooted = this.vmState === 'running' || this.vmState === 'stopping';
+    private async forceStopQemuProcesses(
+        adbExe?: string,
+        avdDir?: string,
+        allowSnapshotOnKill?: boolean
+    ): Promise<void> {
+        const wasFullyBooted =
+            allowSnapshotOnKill !== undefined
+                ? allowSnapshotOnKill
+                : this.vmState === 'running' || this.vmState === 'stopping';
         if (adbExe) {
             await this.execCommand(adbExe, ['-s', this.serial, 'shell', 'sync'], 2500).catch(() => undefined);
             // 仅在已完成开机时发送 emu kill；未完成开机的半死状态严禁触发快照保存后又被 taskkill 腰斩写坏 qcow2/ext4
@@ -2354,6 +2639,8 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
                         this.handleOverlayStopRequest();
                     } else if (res?.hideRequested) {
                         this.handleOverlayHideRequest();
+                    } else if (res?.reloadWorldRequested) {
+                        this.reloadWorldEmitter.fire();
                     }
                 }
             );
@@ -2379,6 +2666,9 @@ export class BuiltinEmulatorManager implements vscode.Disposable {
                     if (res?.hideRequested) {
                         this.handleOverlayHideRequest();
                         return;
+                    }
+                    if (res?.reloadWorldRequested) {
+                        this.reloadWorldEmitter.fire();
                     }
                     if (res && res.qemuPid > 0) {
                         if (this.qemuPid !== res.qemuPid) {

@@ -19,7 +19,7 @@ struct MruRegionCache {
         GuestAddr end = 0;
         Prot prot = Prot::None;
     };
-    static constexpr std::size_t kSlots = 4;
+    static constexpr std::size_t kSlots = 16;
     std::array<Entry, kSlots> slots{};
     std::size_t next_evict = 0;
 };
@@ -209,38 +209,6 @@ inline bool IsRangeUniformProt(const std::vector<MappingRecord>& mappings,
         ++it;
     }
     return covered >= end;
-}
-
-inline void UpdateMappingsRange(std::vector<MappingRecord>& mappings,
-                                GuestAddr start,
-                                GuestAddr end,
-                                Prot prot) {
-    std::vector<MappingRecord> updated;
-    updated.reserve(mappings.size() + 2);
-    auto append_coalesced = [&updated](const MappingRecord& rec) {
-        if (rec.size == 0) return;
-        if (!updated.empty()) {
-            auto& back = updated.back();
-            if (back.prot == rec.prot && back.base + back.size == rec.base) {
-                back.size += rec.size;
-                return;
-            }
-        }
-        updated.push_back(rec);
-    };
-    for (const auto& rec : mappings) {
-        const GuestAddr rec_end = rec.base + rec.size;
-        if (rec_end <= start || rec.base >= end) {
-            append_coalesced(rec);
-            continue;
-        }
-        if (rec.base < start) append_coalesced(MappingRecord{rec.base, start - rec.base, rec.prot});
-        const GuestAddr ov_start = std::max(rec.base, start);
-        const GuestAddr ov_end = std::min(rec_end, end);
-        append_coalesced(MappingRecord{ov_start, ov_end - ov_start, prot});
-        if (rec_end > end) append_coalesced(MappingRecord{end, rec_end - end, rec.prot});
-    }
-    mappings = std::move(updated);
 }
 
 } // namespace nemc::mem::detail

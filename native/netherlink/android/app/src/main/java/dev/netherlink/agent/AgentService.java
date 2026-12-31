@@ -58,7 +58,8 @@ public final class AgentService extends Service {
     public static final String EXTRA_TOKEN = "token";
 
     private static final String TAG = "NetherLink";
-    private static final String CHANNEL_ID = "agent";
+    private static final String LEGACY_CHANNEL_ID = "agent";
+    private static final String CHANNEL_ID = "agent_silent";
     private static final int NOTIFICATION_ID = 1;
 
     private final ExecutorService requests = Executors.newCachedThreadPool();
@@ -308,10 +309,19 @@ public final class AgentService extends Service {
 
     private Notification buildNotification(String title, String text, boolean gameRunning) {
         NotificationManager manager = getSystemService(NotificationManager.class);
+        if (manager.getNotificationChannel(LEGACY_CHANNEL_ID) != null) {
+            try {
+                manager.deleteNotificationChannel(LEGACY_CHANNEL_ID);
+            } catch (Throwable ignored) {
+                // ignore if bound
+            }
+        }
         if (manager.getNotificationChannel(CHANNEL_ID) == null) {
             NotificationChannel channel = new NotificationChannel(CHANNEL_ID, "MCDevBench 后台服务", NotificationManager.IMPORTANCE_LOW);
             channel.setDescription("保持与电脑端 VS Code 的连接并管理测试游戏");
             channel.setShowBadge(false);
+            channel.setSound(null, null);
+            channel.enableVibration(false);
             manager.createNotificationChannel(channel);
         }
         PendingIntent open = PendingIntent.getActivity(this, 0,
@@ -323,6 +333,7 @@ public final class AgentService extends Service {
                 .setContentText(text != null ? text : "游戏未运行")
                 .setContentIntent(open)
                 .setOngoing(true)
+                .setOnlyAlertOnce(true)
                 .setShowWhen(false)
                 .setCategory(Notification.CATEGORY_SERVICE);
         if (gameRunning) {

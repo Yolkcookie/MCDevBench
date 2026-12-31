@@ -1,9 +1,11 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <map>
 #include <utility>
 
@@ -21,9 +23,12 @@ namespace apk {
     class InputQueue {
         std::mutex        mutex;
         std::deque<Input> pending;
+        std::atomic<bool> hasPending_{false};
 
     public:
         static constexpr size_t maxQueuedEvents = 2048;
+
+        bool hasPending() const noexcept { return hasPending_.load(std::memory_order_acquire); }
 
         void push(Input event) {
             std::lock_guard guard(mutex);
@@ -31,6 +36,7 @@ namespace apk {
                 auto& last = pending.back();
                 if (event.kind == Input::resize && last.kind == event.kind) {
                     last = event;
+                    hasPending_.store(true, std::memory_order_release);
                     return;
                 }
                 if (event.kind == Input::move && last.kind == event.kind && last.relative == event.relative) {
@@ -38,10 +44,12 @@ namespace apk {
                         last.x += event.x;
                         last.y += event.y;
                     } else last = event;
+                    hasPending_.store(true, std::memory_order_release);
                     return;
                 }
                 if (event.kind == Input::touch && event.code == 2 && last.kind == Input::touch && last.code == 2) {
                     last = event;
+                    hasPending_.store(true, std::memory_order_release);
                     return;
                 }
             }
@@ -51,6 +59,7 @@ namespace apk {
                 pending.push_back({Input::release});
             }
             pending.push_back(event);
+            hasPending_.store(true, std::memory_order_release);
         }
         std::deque<Input> take() {
             std::lock_guard   guard(mutex);
@@ -85,6 +94,7 @@ namespace apk {
                 batch.push_back(next);
                 pending.pop_front();
             }
+            hasPending_.store(!pending.empty(), std::memory_order_release);
             return batch;
         }
     };
@@ -101,5 +111,29 @@ namespace apk {
         Input                current{};
         unsigned             buttons{}, meta{}, action{}, source{};
         bool                 active{}, inGame{};
+
+        // 打开背包/聊天/暂停等全屏菜单的前几帧短时退回串行调度，防止顶层界面切换前触发并发竞态
+        static constexpr unsigned uiTransitionHoldSwaps = 24;
+        void beginKey(int key, unsigned swap) {
+            if (!inGame) return;
+            switch (key) {
+            case 33:  // E
+            case 48:  // T
+            case 76:  // /
+            case 111: // Escape
+                uiRequest = swap;
+                break;
+            }
+        }
+        void gameplay(bool activeState) {
+            inGame = activeState;
+            if (!activeState) uiRequest.reset();
+        }
+        bool canPair(unsigned swap) const {
+            return inGame && (!uiRequest || swap - *uiRequest >= uiTransitionHoldSwaps);
+        }
+
+    private:
+        std::optional<unsigned> uiRequest;
     };
 } // namespace apk

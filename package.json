@@ -2,7 +2,7 @@
     "name": "mcdevbench",
     "displayName": "MCDevBench",
     "description": "网易《我的世界》ModSDK 多平台一体化 VS Code 研发工作台：集成本地 PC 启动、PE 真机投屏、Win64 APK 动态转译器、安卓模拟器、远程 PC 联调、双端热重载、UI/Python/原生性能调试、低配机模拟与 AI MCP 调试桥。",
-    "version": "1.5.0",
+    "version": "1.6.0",
     "license": "MIT AND BSD-3-Clause",
     "author": "Yolkcookie",
     "publisher": "Yolkcookie",
@@ -267,6 +267,11 @@
                             "default": true,
                             "description": "运行或调试游戏时默认将 Minecraft 窗口无边框内嵌到 VS Code 编辑器标签页中（可在运行日志工具栏随时切换为独立窗口）"
                         },
+                        "lifecycle.autoStopRuntimesAfterExit": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "关闭所有 VS Code 窗口后，若 2 分钟内未重新打开或使用动态转译器与安卓模拟器，则自动停止运行中的动态转译器与安卓模拟器"
+                        },
                         "update.hideChangelogOnUpdate": {
                             "type": "boolean",
                             "default": false,
@@ -330,12 +335,12 @@
                         "apkTranslator.jitMode": {
                             "type": "string",
                             "enum": [
-                                "dual",
-                                "single",
-                                "nemc"
+                                "nemc",
+                                "multi",
+                                "single"
                             ],
-                            "default": "dual",
-                            "description": "APK 动态转译器执行引擎：dual 双路并行 JIT（推荐，高帧率）；single 单路兼容 JIT；nemc 零偏移直通 JIT（47 位 0-offset 直通内存寻址 + 共享 JIT 缓存 + ANGLE/WGL 双图形后端）"
+                            "default": "nemc",
+                            "description": "APK 动态转译器执行引擎：nemc 虚拟内存映射（默认推荐，47 位 0-offset 直通内存寻址 + 共享 JIT 缓存 + 高帧率）；multi 多路并行 JIT（最多 3 路并发 + 后台异步编译 + 服务端高优调度，不依赖大块连续虚拟内存）；single 单路兼容 JIT（旧配置 dual 自动兼容为 multi）"
                         },
                         "netherlink.remoteDeviceName": {
                             "type": "string",
@@ -586,6 +591,10 @@
                         {
                             "type": "keyword",
                             "pattern": "record_offline_login No JSON object could be decoded Error!"
+                        },
+                        {
+                            "type": "keyword",
+                            "pattern": "[MCPE] *** setCachedDeviceId("
                         }
                     ],
                     "items": {
@@ -692,7 +701,7 @@
         "native:build": "cmake --build native/tracy-bridge/build/x64-msvc-release",
         "native:test": "ctest --test-dir native/tracy-bridge/build/x64-msvc-release --output-on-failure",
         "native:install": "cmake --install native/tracy-bridge/build/x64-msvc-release",
-        "test:host-bridge": "npm run compile && node --test out/debugFunctions/parser.test.js out/hostBridge/protocol.test.js out/hostBridge/uiDebugger.test.js out/hostBridge/latestOperationQueue.test.js out/hostBridge/pythonProfiler.test.js out/hostBridge/pythonProfilerReport.test.js out/hostBridge/pythonMemoryProfiler.test.js out/hostBridge/pythonMemoryProfilerReport.test.js out/hostBridge/nativeProfilerPortDiscovery.test.js out/hostBridge/nativeProfilerCapture.test.js out/hostBridge/nativeProfilerReport.test.js out/debugger/ptvsd/buildIdentity.test.js out/debugger/ptvsd/processDetector.test.js out/utils/mcdevDirectory.test.js out/utils/tempCacheCleaner.test.js out/utils/remoteUri.test.js out/world/levelDatGameRules.test.js out/config/logFilterRules.test.js out/config/mcdevCompatibility.test.js out/config/versionFingerprint.test.js out/runtime/logParser.test.js out/netherlink/protocol.test.js out/netherlink/launchProgress.test.js out/netherlink/streamServer.test.js out/emulator/emulatorCore.test.js out/translator/translatorCore.test.js out/perfLimiter/perfLimiter.test.js out/update/updateChecker.test.js out/update/changelogCore.test.js out/update/pcDevpackUpdateChecker.test.js out/mcp/mcpDeployManager.test.js out/viewport/viewportGeometry.test.js",
+        "test:host-bridge": "npm run compile && node --test out/debugFunctions/parser.test.js out/hostBridge/protocol.test.js out/hostBridge/uiDebugger.test.js out/hostBridge/latestOperationQueue.test.js out/hostBridge/pythonProfiler.test.js out/hostBridge/pythonProfilerReport.test.js out/hostBridge/pythonMemoryProfiler.test.js out/hostBridge/pythonMemoryProfilerReport.test.js out/hostBridge/nativeProfilerPortDiscovery.test.js out/hostBridge/nativeProfilerCapture.test.js out/hostBridge/nativeProfilerReport.test.js out/debugger/ptvsd/buildIdentity.test.js out/debugger/ptvsd/processDetector.test.js out/utils/mcdevDirectory.test.js out/utils/tempCacheCleaner.test.js out/utils/idleRuntimeShutdown.test.js out/utils/remoteUri.test.js out/world/levelDatGameRules.test.js out/config/logFilterRules.test.js out/config/mcdevCompatibility.test.js out/config/versionFingerprint.test.js out/runtime/logParser.test.js out/netherlink/protocol.test.js out/netherlink/launchProgress.test.js out/netherlink/streamServer.test.js out/emulator/emulatorCore.test.js out/translator/translatorCore.test.js out/perfLimiter/perfLimiter.test.js out/update/updateChecker.test.js out/update/changelogCore.test.js out/update/pcDevpackUpdateChecker.test.js out/mcp/mcpDeployManager.test.js out/viewport/viewportGeometry.test.js",
         "lint": "eslint src --ext ts"
     },
     "dependencies": {

@@ -743,6 +743,9 @@ function App() {
             onStopTranslator={() =>
               vscode.postMessage({ type: 'translatorAction', action: 'disconnect' })
             }
+            onChangeTranslatorJit={(jitMode) =>
+              vscode.postMessage({ type: 'translatorAction', action: 'setJitMode', jitMode })
+            }
             onStopEmulator={() =>
               vscode.postMessage({ type: 'emulatorAction', action: 'stop' })
             }

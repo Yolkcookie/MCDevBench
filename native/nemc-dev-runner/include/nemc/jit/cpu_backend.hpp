@@ -14,8 +14,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
+#include <span>
 #include <string>
+#include <vector>
 
 namespace nemc::thunk {
 class IGraphicsBackend;
@@ -37,6 +40,7 @@ struct CpuBackendConfig {
     ExecutionPolicy policy = ExecutionPolicy::Auto;
     std::uint64_t code_cache_bytes = 64ULL * 1024 * 1024;
     std::uint64_t worker_code_cache_bytes = 64ULL * 1024 * 1024;
+    std::uint64_t render_code_cache_bytes = 128ULL * 1024 * 1024;
     std::uint64_t nested_code_cache_bytes = 8ULL * 1024 * 1024;
     std::size_t warm_jit_pool_capacity = 32;
     std::uint64_t max_ticks_per_call = 5'000'000ULL;
@@ -51,13 +55,14 @@ struct CpuBackendConfig {
     bool enable_llsc_lock_fusion = true;
     bool trace_thunks = false;
     bool enable_shared_code_cache = true;
-    std::uint64_t shared_code_cache_bytes = 384ULL * 1024 * 1024;
+    std::uint64_t shared_code_cache_bytes = 512ULL * 1024 * 1024;
     std::uint64_t shared_region_bytes = 8ULL * 1024 * 1024;
     std::size_t shared_max_blocks = 1048576U;
     std::size_t shared_worker_count = 0; // 0 = auto (3 boot-unthrottled workers -> EcoQoS post-HUD)
     std::filesystem::path jit_cache_dir;
+    std::filesystem::path crash_report_dir; // Optional override for last_crash_report.txt (defaults to cache_dir)
     GuestAddr gl_shadow_guest_va = 0; // Optional 4 KiB GlShadowState page bound to RenderThread TLS+0x180
-    const thunk::IGraphicsBackend* graphics_backend = nullptr; // Optional primary live GL context probe
+    thunk::IGraphicsBackend* graphics_backend = nullptr; // Optional primary live GL context probe & thread-exit release
 };
 
 struct SharedJitCacheStats {
@@ -84,6 +89,32 @@ struct ExecutionStats {
     bool exited_cleanly = false;
     std::string last_trapped_symbol;
 };
+
+struct DirectIrTierStats {
+    std::uint64_t post_hud_compiled_blocks = 0;
+    std::uint64_t prewarmed_blocks = 0;
+    std::uint64_t full_clears = 0;
+    std::uint64_t burst_fast_blocks = 0;
+    std::uint64_t burst_promoted_blocks = 0;
+    std::size_t manifest_entries_loaded = 0;
+    std::size_t manifest_entries_saved = 0;
+};
+
+struct CodeImageDescriptor {
+    std::string identity;
+    GuestAddr base_va = 0;
+    std::size_t size = 0;
+};
+
+struct DirectHotPcEntry {
+    std::uint64_t rva_offset = 0;  // 4-byte aligned offset from image base_va
+    std::uint32_t hit_count = 0;   // Observed heat (descending PGO sort order)
+    std::uint16_t image_index = 0; // Index into sorted CodeImageDescriptor table
+    std::uint16_t flags_hi = 0;    // Upper 8 bits of LocationDescriptor (FPCR bits, single-step masked off)
+};
+static_assert(sizeof(DirectHotPcEntry) == 16);
+
+inline constexpr std::size_t kMaxDirectHotPcEntries = 4096U; // ~64 KB on disk
 
 struct FastmemTelemetry {
     bool direct_fastmem_enabled = false;
@@ -125,9 +156,17 @@ public:
     }
     virtual void RestoreCodeCachePersistence() {}
     virtual void FlushCodeCachePersistence() {}
+    virtual void DisableShutdownPersistence() noexcept {}
     virtual void SetLoadingPhase(bool loading) noexcept { (void)loading; }
     virtual void NotifyHudScreenReached() noexcept { SetLoadingPhase(false); }
+    virtual void NotifyWorldExitedToLobby() noexcept {}
+    virtual void NotifyWorldLoadingStarted() noexcept {}
+    virtual void SetAdaptivePromotionSuppressed(bool suppressed) noexcept { (void)suppressed; }
+    using GuestThreadExitHook = std::function<void(GuestAddr)>;
+    virtual void SetThreadExitHook(GuestThreadExitHook hook) { (void)hook; }
+    virtual void TickIdlePrewarm(std::uint64_t budget_us) noexcept { (void)budget_us; }
     [[nodiscard]] virtual std::uint64_t DirectIrPostHudReoptCount() const noexcept { return 0; }
+    [[nodiscard]] virtual DirectIrTierStats GetDirectIrTierStats() const noexcept { return {}; }
     virtual void SetAddressSymbolizer(const IAddressSymbolizer* symbolizer) noexcept { (void)symbolizer; }
     virtual void SetPendingFloatArgs(float s0, float s1) noexcept { (void)s0; (void)s1; }
 };
@@ -141,6 +180,31 @@ public:
     }
     if (clean.filename() == "v3") return clean;
     return clean / "v3";
+}
+
+[[nodiscard]] inline std::filesystem::path ResolveCrashReportPath(
+    const std::filesystem::path& crash_report_dir,
+    const std::filesystem::path& jit_cache_dir) {
+    auto strip_trailing = [](std::filesystem::path p) {
+        p = p.lexically_normal();
+        while (!p.empty() && p.filename().empty() &&
+               p.has_parent_path() && p != p.parent_path()) {
+            p = p.parent_path();
+        }
+        return p;
+    };
+    if (!crash_report_dir.empty()) {
+        return strip_trailing(crash_report_dir) / "last_crash_report.txt";
+    }
+    if (jit_cache_dir.empty()) return {};
+    std::filesystem::path dir = strip_trailing(jit_cache_dir);
+    if (dir.filename() == "v3" && dir.has_parent_path()) {
+        dir = strip_trailing(dir.parent_path());
+    }
+    if (dir.filename() == "jit_cache" && dir.has_parent_path()) {
+        dir = strip_trailing(dir.parent_path());
+    }
+    return dir.empty() ? std::filesystem::path{} : (dir / "last_crash_report.txt");
 }
 
 [[nodiscard]] inline std::size_t ComputeSharedMaxPersistentFiles(std::size_t capacity_bytes,
@@ -160,6 +224,13 @@ public:
     const std::size_t headroom_cap = (capacity_bytes > reserve) ? (capacity_bytes - reserve) : 0U;
     return std::min(cap_pct, headroom_cap);
 }
+
+[[nodiscard]] std::uint64_t ComputeCodeImageFingerprint(std::span<const CodeImageDescriptor> images) noexcept;
+[[nodiscard]] Result<std::size_t> SaveDirectHotManifest(const std::filesystem::path& path,
+                                                        std::uint64_t fingerprint,
+                                                        std::vector<DirectHotPcEntry> entries);
+[[nodiscard]] std::vector<DirectHotPcEntry> LoadDirectHotManifest(const std::filesystem::path& path,
+                                                                  std::uint64_t expected_fingerprint) noexcept;
 
 [[nodiscard]] ExecutionPolicy SelectDefaultExecutionPolicy() noexcept;
 [[nodiscard]] const char* ExecutionPolicyName(ExecutionPolicy policy) noexcept;

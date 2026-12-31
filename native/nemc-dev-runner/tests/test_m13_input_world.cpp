@@ -40,7 +40,7 @@ void TestThreeStateInputAndAltTransitions() {
     EXPECT(!ctrl.ShouldCapturePointer());
     EXPECT(ctrl.PointerDispatchMode() == nemc::InputMode::TouchEmulation);
     EXPECT(ctrl.HardwareKeyboardMode() == nemc::InputMode::NativeKbMouse);
-    EXPECT(ctrl.TitleModeBadge() == "[CocosUI Touch]");
+    EXPECT(ctrl.TitleModeBadge() == "[Lobby Touch]");
 
     // 2. In-game 3D look (lockCursor == true): State A Captured3DLook.
     ctrl.SyncRuntimeContext(true, true, 10'000'000LL, "hud_screen");
@@ -71,7 +71,7 @@ void TestThreeStateInputAndAltTransitions() {
     EXPECT(!ctrl.ShouldCapturePointer());
     EXPECT(ctrl.PointerDispatchMode() == nemc::InputMode::TouchEmulation);
     EXPECT(ctrl.HardwareKeyboardMode() == nemc::InputMode::NativeKbMouse);
-    EXPECT(ctrl.TitleModeBadge() == "[Touch | Alt回视角]");
+    EXPECT(ctrl.TitleModeBadge() == "[Touch | Alt回鼠标]");
 
     // Spurious Guest lockCursor() while staying on hud_screen must NOT cancel Host Alt touch.
     ctrl.SyncRuntimeContext(true, false, 65'000'000LL, "hud_screen");
@@ -92,38 +92,41 @@ void TestThreeStateInputAndAltTransitions() {
     EXPECT(ctrl.CurrentState() == InputContextState::Captured3DLook);
     EXPECT(ctrl.ShouldCapturePointer());
 
-    // 5. Alt ON -> Esc key or Vanilla top_screen transition resets to State B FreeDesktopMouse.
+    // 5. Alt ON -> Esc key or UI top_screen transition keeps Host Alt touch pinned until explicit Alt toggle.
     nemc::DesktopInputEvent alt_r_down = alt_down;
     alt_r_down.key_code = kAndroidKeyCodeAltRight;
     ctrl.ObserveInputEvent(alt_r_down, 200'000'000LL);
-    ctrl.SyncRuntimeContext(true, false, 220'000'000LL, "hud_screen");
+    ctrl.SyncRuntimeContext(true, false, 220'000'000LL, "fallen_leaves_setting");
     EXPECT(ctrl.alt_simulate_touch_active());
 
     nemc::DesktopInputEvent esc_down{};
     esc_down.kind = nemc::DesktopInputKind::KeyDown;
     esc_down.key_code = kAndroidKeyCodeEscape;
     ctrl.ObserveInputEvent(esc_down, 250'000'000LL);
-    EXPECT(!ctrl.alt_simulate_touch_active());
-    EXPECT(ctrl.CurrentState() == InputContextState::FreeDesktopMouse);
-
-    // 6. Anti-trap: Alt+Tab (WindowFocus lost) clears Host Alt touch mode cleanly.
-    ctrl.SyncRuntimeContext(true, true, 300'000'000LL, "hud_screen");
-    ctrl.ObserveInputEvent(alt_down, 310'000'000LL);
     EXPECT(ctrl.alt_simulate_touch_active());
+    EXPECT(ctrl.CurrentState() == InputContextState::FreeTouchPointer);
+
+    // 6. WindowFocus lost (e.g. clicking VS Code editor) keeps Host Alt touch pinned until explicit Alt toggle.
+    ctrl.SyncRuntimeContext(true, true, 300'000'000LL, "hud_screen");
+    EXPECT(ctrl.alt_simulate_touch_active() && !ctrl.ShouldCapturePointer());
     nemc::DesktopInputEvent focus_lost{};
     focus_lost.kind = nemc::DesktopInputKind::WindowFocus;
     focus_lost.focused = false;
     ctrl.ObserveInputEvent(focus_lost, 315'000'000LL);
-    ctrl.SyncRuntimeContext(true, false, 320'000'000LL, "hud_screen");
-    EXPECT(!ctrl.alt_simulate_touch_active() && ctrl.CurrentState() == InputContextState::FreeDesktopMouse);
+    ctrl.SyncRuntimeContext(true, true, 320'000'000LL, "hud_screen");
+    EXPECT(ctrl.alt_simulate_touch_active() && ctrl.CurrentState() == InputContextState::FreeTouchPointer);
 
-    // 7. Cocos2d in-game modal (e.g. novice guide) forces FreeTouchPointer over both 3D look and Esc mouse.
+    // Explicit Alt toggle exits touch mode cleanly back to KB+Mouse.
+    ctrl.ObserveInputEvent(alt_down, 350'000'000LL);
+    EXPECT(!ctrl.alt_simulate_touch_active() && ctrl.CurrentState() == InputContextState::Captured3DLook);
+
+    // 7. Cocos2d in-game modal unlocks 3D capture to FreeDesktopMouse while preserving NativeKbMouse protocol.
     ctrl.SyncRuntimeContext(true, true, 400'000'000LL, "hud_screen", /*cocos_overlay_active=*/true);
-    EXPECT(ctrl.CurrentState() == InputContextState::FreeTouchPointer);
+    EXPECT(ctrl.CurrentState() == InputContextState::FreeDesktopMouse);
     EXPECT(!ctrl.ShouldCapturePointer());
-    EXPECT(ctrl.PointerDispatchMode() == nemc::InputMode::TouchEmulation);
+    EXPECT(ctrl.PointerDispatchMode() == nemc::InputMode::NativeKbMouse);
     ctrl.SyncRuntimeContext(true, false, 420'000'000LL, "pause_screen", /*cocos_overlay_active=*/true);
-    EXPECT(ctrl.CurrentState() == InputContextState::FreeTouchPointer);
+    EXPECT(ctrl.CurrentState() == InputContextState::FreeDesktopMouse);
     ctrl.SyncRuntimeContext(true, true, 440'000'000LL, "hud_screen", /*cocos_overlay_active=*/false);
     EXPECT(ctrl.CurrentState() == InputContextState::Captured3DLook);
 
@@ -141,7 +144,7 @@ void TestThreeStateInputAndAltTransitions() {
 
     EXPECT(ctrl.CycleOverrideMode() == InputOverrideMode::Auto);
     EXPECT(ctrl.CurrentState() == InputContextState::FreeTouchPointer);
-    EXPECT(ctrl.TitleModeBadge() == "[CocosUI Touch]");
+    EXPECT(ctrl.TitleModeBadge() == "[Lobby Touch]");
 }
 
 void TestFreeTouchPointerDispatchesTouchWhileKeepingKeyboardLive() {

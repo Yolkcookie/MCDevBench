@@ -48,9 +48,30 @@ public:
     void RegisterCodeImage(std::string identity, GuestAddr base_va, std::size_t size) override;
     void RestoreCodeCachePersistence() override;
     void FlushCodeCachePersistence() override;
+    void DisableShutdownPersistence() noexcept override;
     void SetLoadingPhase(bool loading) noexcept override;
+    [[nodiscard]] bool IsLoadingPhase() const noexcept;
+    [[nodiscard]] std::uint32_t AdaptiveDirectIrSlotCount() const noexcept;
+    [[nodiscard]] std::uint32_t DeferredPrimaryDirectIrCount() const noexcept;
+    [[nodiscard]] bool IsThreadUsingDirectIr(std::uint64_t thread_handle) const noexcept;
+    [[nodiscard]] bool IsRenderDirectIrPrewarmReady() const noexcept;
+    [[nodiscard]] std::uint64_t RenderDirectIrPrewarmHandoffCount() const noexcept;
+    void ShrinkSharedCodeCache(std::size_t target_bytes) noexcept;
+    [[nodiscard]] std::size_t MainSlotCacheUsedBytes() const noexcept;
+    [[nodiscard]] std::size_t MainSlotCacheCapacityBytes() const noexcept;
+    [[nodiscard]] std::size_t ThreadSlotCacheUsedBytes(std::uint64_t thread_handle) const noexcept;
+    [[nodiscard]] std::size_t ThreadSlotCacheCapacityBytes(std::uint64_t thread_handle) const noexcept;
     void NotifyHudScreenReached() noexcept override;
+    void NotifyWorldExitedToLobby() noexcept override;
+    void NotifyWorldLoadingStarted() noexcept override;
+    void SetAdaptivePromotionSuppressed(bool suppressed) noexcept override;
+    void SetThreadExitHook(GuestThreadExitHook hook) override;
+    [[nodiscard]] bool IsInWorldActive() const noexcept;
+    [[nodiscard]] bool IsAdaptivePromotionSuppressed() const noexcept;
+    void SetLobbyAdaptiveDemoteDelayMsForTest(std::uint64_t delay_ms) noexcept;
+    void TickIdlePrewarm(std::uint64_t budget_us) noexcept override;
     [[nodiscard]] std::uint64_t DirectIrPostHudReoptCount() const noexcept override;
+    [[nodiscard]] DirectIrTierStats GetDirectIrTierStats() const noexcept override;
     void SetAddressSymbolizer(const IAddressSymbolizer* symbolizer) noexcept override;
     void SetPendingFloatArgs(float s0, float s1) noexcept override;
 
@@ -63,6 +84,7 @@ public:
     [[nodiscard]] std::uint64_t GetGuestTid(std::uint64_t thread_handle = 0) const noexcept override;
     void RequestStopAllThreads() noexcept override;
     void JoinAllThreads() noexcept override;
+    void InvalidateGuestCodeRange(GuestAddr addr, std::size_t len) noexcept override;
     [[nodiscard]] bool IsStopRequested() const noexcept override;
     [[nodiscard]] std::string LastWorkerError() const override;
     [[nodiscard]] GuestThreadStats ThreadStats() const noexcept override;

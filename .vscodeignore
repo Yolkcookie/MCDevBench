@@ -21,4 +21,7 @@ temps/**
 WEBVIEW_REFACTOR.md
 AGENTS.md
 CLAUDE.md
+测试流程.md
+*检查报告.md
+*排查报告.md
 *.vsix

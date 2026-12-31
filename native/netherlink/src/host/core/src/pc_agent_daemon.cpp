@@ -375,8 +375,10 @@ SubprocOut runHiddenWinProcess(const fs::path& exe, const std::vector<std::strin
 // 动态加载同目录 mcdk-api.dll 以复用 WGC/DWM 无落盘后台截帧与静默 Post 输入投递
 class McdkApiDynamicBridge {
 public:
-    using CaptureFn = int (*)(unsigned int, unsigned int, unsigned char*, std::size_t, int*) noexcept;
-    using InputFn   = int (*)(unsigned int, const char*) noexcept;
+    using CaptureFn       = int (*)(unsigned int, unsigned int, unsigned char*, std::size_t, int*) noexcept;
+    using InputFn         = int (*)(unsigned int, const char*) noexcept;
+    using CaptureAudioFn  = int (*)(unsigned int, unsigned char*, std::size_t, int*) noexcept;
+    using AudioShutdownFn = void (*)() noexcept;
 
     explicit McdkApiDynamicBridge(const fs::path& dllPath) {
         if (dllPath.empty()) {
@@ -384,12 +386,22 @@ public:
         }
         module_ = LoadLibraryW(dllPath.c_str());
         if (module_) {
-            captureFn_ = reinterpret_cast<CaptureFn>(GetProcAddress(module_, "mcdk_api_pc_capture_jpeg"));
-            inputFn_   = reinterpret_cast<InputFn>(GetProcAddress(module_, "mcdk_api_pc_post_input_json"));
+            captureFn_      = reinterpret_cast<CaptureFn>(GetProcAddress(module_, "mcdk_api_pc_capture_jpeg"));
+            inputFn_        = reinterpret_cast<InputFn>(GetProcAddress(module_, "mcdk_api_pc_post_input_json"));
+            captureAudioFn_ = reinterpret_cast<CaptureAudioFn>(
+                GetProcAddress(module_, "mcdk_api_pc_capture_audio_adpcm")
+            );
+            audioShutdownFn_ = reinterpret_cast<AudioShutdownFn>(
+                GetProcAddress(module_, "mcdk_api_pc_audio_shutdown")
+            );
         }
     }
 
     ~McdkApiDynamicBridge() {
+        if (audioShutdownFn_) {
+            // 先回收 mcdk-api 内的 WASAPI 音频线程，再卸载 DLL，避免 DllMain 持有 Loader Lock 时 join 死锁
+            audioShutdownFn_();
+        }
         if (module_) {
             FreeLibrary(module_);
         }
@@ -412,7 +424,7 @@ public:
         if (!captureFn_ || pid == 0) {
             return std::nullopt;
         }
-        std::vector<unsigned char> buf(2U * 1024U * 1024U);
+        std::vector<unsigned char> buf(6U * 1024U * 1024U);
         int                        dims[4]{0, 0, 0, 0};
         const int                  len = captureFn_(pid, maxHeight, buf.data(), buf.size(), dims);
         if (len <= 0 || static_cast<std::size_t>(len) > buf.size()) {
@@ -435,10 +447,37 @@ public:
         return inputFn_(pid, dump.c_str()) == 1;
     }
 
+    struct CapturedAudioAdpcm {
+        Bytes adpcm;
+        int   sampleRate   = 48000;
+        int   channels     = 2;
+        int   sampleFrames = 0;
+    };
+
+    std::optional<CapturedAudioAdpcm> captureAudio(unsigned int pid) const {
+        if (!captureAudioFn_ || pid == 0) {
+            return std::nullopt;
+        }
+        unsigned char buf[2048]{};
+        int           meta[3]{0, 0, 0};
+        const int     len = captureAudioFn_(pid, buf, sizeof(buf), meta);
+        if (len <= 8 || static_cast<std::size_t>(len) > sizeof(buf)) {
+            return std::nullopt;
+        }
+        CapturedAudioAdpcm out;
+        out.adpcm.assign(buf, buf + len);
+        out.sampleRate   = meta[0] > 0 ? meta[0] : 48000;
+        out.channels     = meta[1] > 0 ? meta[1] : 2;
+        out.sampleFrames = meta[2] > 0 ? meta[2] : (len - 8);
+        return out;
+    }
+
 private:
-    HMODULE   module_    = nullptr;
-    CaptureFn captureFn_ = nullptr;
-    InputFn   inputFn_   = nullptr;
+    HMODULE         module_          = nullptr;
+    CaptureFn       captureFn_       = nullptr;
+    InputFn         inputFn_         = nullptr;
+    CaptureAudioFn  captureAudioFn_  = nullptr;
+    AudioShutdownFn audioShutdownFn_ = nullptr;
 };
 #endif
 
@@ -604,7 +643,7 @@ private:
             {"params",
              {{"protocolVersion", "2025-03-26"},
               {"capabilities", json::object()},
-              {"clientInfo", {{"name", "nlk-pc-agent"}, {"version", "1.5.0"}}}}}
+              {"clientInfo", {{"name", "nlk-pc-agent"}, {"version", "1.6.0"}}}}}
         };
         auto res = rawPostLocked(initReq.dump(), timeout);
         if (!res) {
@@ -740,7 +779,7 @@ public:
 
     link::ChannelHandlers handlers(const json& meta) {
         fps_.store(std::clamp(meta.value("fps", 24), 5, 35), std::memory_order_relaxed);
-        maxEdge_.store(std::clamp(meta.value("max_edge", 960), 256, 2560), std::memory_order_relaxed);
+        maxEdge_.store(std::clamp(meta.value("max_edge", 960), 256, 3840), std::memory_order_relaxed);
 
         auto self = shared_from_this();
         asio::post(io_, [self] { self->startWorker(); });
@@ -772,63 +811,108 @@ private:
         stopFlag_.store(false, std::memory_order_release);
         auto weak = weak_from_this();
         worker_   = std::thread([weak] {
-            const auto startedAt = Clock::now();
+            const auto startedAt       = Clock::now();
+            auto       nextVideoTickAt = startedAt;
             while (true) {
                 auto self = weak.lock();
                 if (!self || self->stopFlag_.load(std::memory_order_acquire)) {
                     break;
                 }
-                const int          fps        = std::clamp(self->fps_.load(std::memory_order_relaxed), 5, 35);
-                const auto         interval   = std::chrono::milliseconds(std::max(28, 1000 / fps));
-                const auto         tickStart  = Clock::now();
-                const unsigned int targetPid  = self->resolveGamePid_ ? self->resolveGamePid_() : 0U;
-                const int          maxEdge    = self->maxEdge_.load(std::memory_order_relaxed);
-                const unsigned int maxHeight  = static_cast<unsigned int>(std::clamp((maxEdge * 9) / 16, 180, 1440));
+                const int          fps       = std::clamp(self->fps_.load(std::memory_order_relaxed), 5, 35);
+                const auto         videoStep = std::chrono::milliseconds(std::max(28, 1000 / fps));
+                const auto         now       = Clock::now();
+                const unsigned int targetPid = self->resolveGamePid_ ? self->resolveGamePid_() : 0U;
 
                 if (targetPid > 0 && self->api_) {
-                    if (auto cap = self->api_->capture(targetPid, maxHeight)) {
+                    // 高优先级低延迟音频排空（每 ~12ms 轮询排空一次 WASAPI IMA-ADPCM 块）
+                    for (int burst = 0; burst < 4; ++burst) {
+                        auto aud = self->api_->captureAudio(targetPid);
+                        if (!aud) {
+                            break;
+                        }
                         const auto ptsUs = static_cast<std::uint64_t>(
                             std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - startedAt).count()
                         );
-                        Bytes nlsv;
-                        nlsv.reserve(24U + cap->jpeg.size());
-                        nlsv.push_back('N');
-                        nlsv.push_back('L');
-                        nlsv.push_back('S');
-                        nlsv.push_back('V');
-                        nlsv.push_back(3);    // CODEC_ID_MJPEG
-                        nlsv.push_back(0x01); // KEYFRAME
+                        Bytes audioNlsv;
+                        audioNlsv.reserve(24U + aud->adpcm.size());
+                        audioNlsv.push_back('N');
+                        audioNlsv.push_back('L');
+                        audioNlsv.push_back('S');
+                        audioNlsv.push_back('V');
+                        audioNlsv.push_back(4); // CODEC_ID_IMA_ADPCM
+                        audioNlsv.push_back(0);
                         auto pushU16 = [&](int v) {
                             const auto u = static_cast<std::uint16_t>(std::clamp(v, 1, 65535));
-                            nlsv.push_back(static_cast<std::uint8_t>((u >> 8) & 0xFF));
-                            nlsv.push_back(static_cast<std::uint8_t>(u & 0xFF));
+                            audioNlsv.push_back(static_cast<std::uint8_t>((u >> 8) & 0xFF));
+                            audioNlsv.push_back(static_cast<std::uint8_t>(u & 0xFF));
                         };
-                        pushU16(cap->width);
-                        pushU16(cap->height);
-                        pushU16(cap->fullWidth);
-                        pushU16(cap->fullHeight);
-                        nlsv.push_back(static_cast<std::uint8_t>((ptsUs >> 40) & 0xFF));
-                        nlsv.push_back(static_cast<std::uint8_t>((ptsUs >> 32) & 0xFF));
-                        appendU32BE(nlsv, static_cast<std::uint32_t>(ptsUs & 0xFFFF'FFFFULL));
-                        appendU32BE(nlsv, static_cast<std::uint32_t>(cap->jpeg.size()));
-                        nlsv.insert(nlsv.end(), cap->jpeg.begin(), cap->jpeg.end());
+                        pushU16(aud->sampleRate);
+                        pushU16(aud->channels);
+                        pushU16(aud->sampleFrames);
+                        pushU16(1);
+                        audioNlsv.push_back(static_cast<std::uint8_t>((ptsUs >> 40) & 0xFF));
+                        audioNlsv.push_back(static_cast<std::uint8_t>((ptsUs >> 32) & 0xFF));
+                        appendU32BE(audioNlsv, static_cast<std::uint32_t>(ptsUs & 0xFFFF'FFFFULL));
+                        appendU32BE(audioNlsv, static_cast<std::uint32_t>(aud->adpcm.size()));
+                        audioNlsv.insert(audioNlsv.end(), aud->adpcm.begin(), aud->adpcm.end());
 
-                        const int w  = cap->width;
-                        const int h  = cap->height;
-                        const int fw = cap->fullWidth;
-                        const int fh = cap->fullHeight;
-                        asio::post(self->io_, [weak, frame = std::move(nlsv), w, h, fw, fh, fps]() mutable {
+                        asio::post(self->io_, [weak, pkt = std::move(audioNlsv)]() mutable {
                             if (auto s = weak.lock()) {
-                                s->onCapturedFrameOnIo(std::move(frame), w, h, fw, fh, fps);
+                                s->onCapturedAudioOnIo(std::move(pkt));
                             }
                         });
                     }
+
+                    if (now >= nextVideoTickAt) {
+                        nextVideoTickAt = now + videoStep;
+                        const int          maxEdge   = self->maxEdge_.load(std::memory_order_relaxed);
+                        const unsigned int maxHeight = static_cast<unsigned int>(std::clamp((maxEdge * 9) / 16, 180, 2160));
+                        if (auto cap = self->api_->capture(targetPid, maxHeight)) {
+                            const auto ptsUs = static_cast<std::uint64_t>(
+                                std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - startedAt).count()
+                            );
+                            Bytes nlsv;
+                            nlsv.reserve(24U + cap->jpeg.size());
+                            nlsv.push_back('N');
+                            nlsv.push_back('L');
+                            nlsv.push_back('S');
+                            nlsv.push_back('V');
+                            nlsv.push_back(3);    // CODEC_ID_MJPEG
+                            nlsv.push_back(0x01); // KEYFRAME
+                            auto pushU16 = [&](int v) {
+                                const auto u = static_cast<std::uint16_t>(std::clamp(v, 1, 65535));
+                                nlsv.push_back(static_cast<std::uint8_t>((u >> 8) & 0xFF));
+                                nlsv.push_back(static_cast<std::uint8_t>(u & 0xFF));
+                            };
+                            pushU16(cap->width);
+                            pushU16(cap->height);
+                            pushU16(cap->fullWidth);
+                            pushU16(cap->fullHeight);
+                            nlsv.push_back(static_cast<std::uint8_t>((ptsUs >> 40) & 0xFF));
+                            nlsv.push_back(static_cast<std::uint8_t>((ptsUs >> 32) & 0xFF));
+                            appendU32BE(nlsv, static_cast<std::uint32_t>(ptsUs & 0xFFFF'FFFFULL));
+                            appendU32BE(nlsv, static_cast<std::uint32_t>(cap->jpeg.size()));
+                            nlsv.insert(nlsv.end(), cap->jpeg.begin(), cap->jpeg.end());
+
+                            const int w  = cap->width;
+                            const int h  = cap->height;
+                            const int fw = cap->fullWidth;
+                            const int fh = cap->fullHeight;
+                            asio::post(self->io_, [weak, frame = std::move(nlsv), w, h, fw, fh, fps]() mutable {
+                                if (auto s = weak.lock()) {
+                                    s->onCapturedFrameOnIo(std::move(frame), w, h, fw, fh, fps);
+                                }
+                            });
+                        }
+                    }
                 }
                 self.reset();
-                const auto elapsed = Clock::now() - tickStart;
-                if (elapsed < interval) {
-                    std::this_thread::sleep_for(interval - elapsed);
-                }
+                const auto afterWork  = Clock::now();
+                const auto audioSleep = std::chrono::milliseconds(12);
+                const auto untilVideo = nextVideoTickAt > afterWork
+                                          ? std::chrono::duration_cast<std::chrono::milliseconds>(nextVideoTickAt - afterWork)
+                                          : std::chrono::milliseconds(1);
+                std::this_thread::sleep_for(std::max(std::chrono::milliseconds(2), std::min(audioSleep, untilVideo)));
             }
         });
     }
@@ -877,6 +961,17 @@ private:
         pumpOnIo();
     }
 
+    void onCapturedAudioOnIo(Bytes audioNlsv) {
+        if (closed_) {
+            return;
+        }
+        while (queuedAudio_.size() >= 10) {
+            queuedAudio_.pop_front();
+        }
+        queuedAudio_.push_back(std::move(audioNlsv));
+        pumpOnIo();
+    }
+
     void pumpOnIo() {
         if (closed_) {
             return;
@@ -920,6 +1015,13 @@ private:
                 return;
             }
         }
+        while (!queuedAudio_.empty()) {
+            sendingPacket_ = std::move(queuedAudio_.front());
+            queuedAudio_.pop_front();
+            if (!sendPacket(sendingPacket_)) {
+                return;
+            }
+        }
         if (queuedFrame_) {
             sendingPacket_ = std::move(*queuedFrame_);
             queuedFrame_.reset();
@@ -942,7 +1044,7 @@ private:
             fps_.store(std::clamp(cmd["fps"].get<int>(), 5, 35), std::memory_order_relaxed);
         }
         if (op == "update" && cmd.contains("max_edge") && cmd["max_edge"].is_number_integer()) {
-            maxEdge_.store(std::clamp(cmd["max_edge"].get<int>(), 256, 2560), std::memory_order_relaxed);
+            maxEdge_.store(std::clamp(cmd["max_edge"].get<int>(), 256, 3840), std::memory_order_relaxed);
         } else if (op == "stop") {
             closed_ = true;
             releaseInput();
@@ -1004,6 +1106,7 @@ private:
     bool                                  closed_ = false;
     std::string                           lastMetaKey_;
     std::optional<Bytes>                  queuedMeta_;
+    std::deque<Bytes>                     queuedAudio_;
     std::optional<Bytes>                  queuedFrame_;
     Bytes                                 sendingPacket_;
     std::size_t                           sendOffset_ = 0;
@@ -1669,8 +1772,8 @@ private:
             reply(makeError(ErrorCode::game_not_running, "Game window is not available on remote PC"));
             return;
         }
-        const int          maxEdge   = std::clamp(params.value("max_edge", 960), 120, 1920);
-        const unsigned int maxHeight = static_cast<unsigned int>(std::clamp((maxEdge * 9) / 16, 180, 1080));
+        const int          maxEdge   = std::clamp(params.value("max_edge", 960), 120, 3840);
+        const unsigned int maxHeight = static_cast<unsigned int>(std::clamp((maxEdge * 9) / 16, 180, 2160));
         const fs::path     outboxDir = storeDir() / "nl" / "outbox";
         const std::string  fileName  = "shot-" + std::to_string(unixMillis()) + "-" + randomHex(4) + ".jpg";
         auto               api       = apiBridge_;

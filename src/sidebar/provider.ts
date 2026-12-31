@@ -1477,8 +1477,15 @@ export class McDevToolsSidebarProvider implements vscode.WebviewViewProvider, vs
                     await trans.browseAndSetRuntimeDir();
                     break;
                 case 'setJitMode':
-                    if (msg.jitMode === 'dual' || msg.jitMode === 'single' || msg.jitMode === 'nemc') {
-                        await trans.setJitMode(msg.jitMode as ApkTranslatorJitMode);
+                    if (
+                        msg.jitMode === 'multi' ||
+                        msg.jitMode === 'dual' ||
+                        msg.jitMode === 'single' ||
+                        msg.jitMode === 'nemc'
+                    ) {
+                        await trans.setJitMode(
+                            (msg.jitMode === 'dual' ? 'multi' : msg.jitMode) as ApkTranslatorJitMode
+                        );
                     }
                     break;
                 case 'connect':

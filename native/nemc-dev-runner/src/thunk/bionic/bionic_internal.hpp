@@ -8,6 +8,7 @@
 #include "nemc/thunk/thunk_table.hpp"
 #include "thunk/bionic/mem/bionic_heap_types.hpp"
 #include "thunk/bionic/sync/bionic_mutex_fast.hpp"
+#include "thunk/bionic/sync/bionic_rwlock_fast.hpp"
 
 #include <algorithm>
 #include <array>
@@ -28,21 +29,18 @@ struct SemaphoreState {
     std::mutex mu;
     std::condition_variable cv;
     std::uint32_t count = 0;
+    std::uint32_t sleeping_waiters = 0;
+    std::uint32_t handoff_tickets = 0;
 };
 
 struct CondState {
     std::mutex mu;
     std::condition_variable cv;
     std::uint64_t seq = 0;
+    std::atomic<int> clock_id{0};
 };
 
-struct RwlockState {
-    std::mutex mu;
-    std::condition_variable cv;
-    std::uint32_t readers = 0;
-    bool writer = false;
-    std::uint64_t writer_tid = 0;
-};
+using RwlockState = GuestRwlock;
 
 struct OnceState {
     std::mutex mu;
@@ -123,10 +121,19 @@ struct ShardedSyncTable {
         return GetOrCreate(addr, [](T&) noexcept {});
     }
 
-    void Erase(GuestAddr addr) {
+    bool Erase(GuestAddr addr) {
         auto& shard = ShardFor(addr);
         std::lock_guard<std::mutex> lock(shard.mu);
-        shard.map.erase(addr);
+        return shard.map.erase(addr) > 0U;
+    }
+
+    [[nodiscard]] std::size_t Count() {
+        std::size_t total = 0;
+        for (auto& shard : shards) {
+            std::lock_guard<std::mutex> lock(shard.mu);
+            total += shard.map.size();
+        }
+        return total;
     }
 
     template <typename Fn>
@@ -205,7 +212,6 @@ struct BionicContext : std::enable_shared_from_this<BionicContext> {
     std::mutex sync_mu;
     std::unordered_map<GuestAddr, int> mutexattr_types;
     std::unordered_map<GuestAddr, int> condattr_clocks;
-    std::unordered_map<GuestAddr, int> cond_clocks;
     std::unordered_map<GuestAddr, std::shared_ptr<OnceState>> once_controls;
     std::unordered_map<GuestAddr, ThreadAttrState> thread_attrs;
     std::unordered_map<std::uint64_t, std::string> thread_names;
@@ -229,9 +235,10 @@ struct BionicContext : std::enable_shared_from_this<BionicContext> {
     std::mutex wakers_mu;
     std::vector<std::function<void()>> extra_wakers;
 
-    // Recorded __cxa_atexit handlers (run LIFO on __cxa_finalize).
+    // Recorded __cxa_atexit and per-thread __cxa_thread_atexit_impl handlers (run LIFO).
     std::mutex atexit_mu;
     std::vector<AtexitEntry> atexit_handlers;
+    std::unordered_map<std::uint64_t, std::vector<AtexitEntry>> thread_atexit_handlers;
 
     // Environment variables and Guest string cache.
     std::mutex env_mu;

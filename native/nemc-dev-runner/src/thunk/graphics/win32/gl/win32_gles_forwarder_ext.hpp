@@ -99,6 +99,9 @@ struct Win32GlesExtProcs {
     void (__stdcall* glBufferStorage)(std::uint32_t, std::intptr_t, const void*, std::uint32_t) = nullptr;
     void* (__stdcall* glMapBufferRange)(std::uint32_t, std::intptr_t, std::intptr_t, std::uint32_t) = nullptr;
     std::uint8_t (__stdcall* glUnmapBuffer)(std::uint32_t) = nullptr;
+    void (__stdcall* glMaxShaderCompilerThreadsARB)(std::uint32_t) = nullptr;
+    void (__stdcall* glGetTexLevelParameteriv)(std::uint32_t, std::int32_t, std::uint32_t, std::int32_t*) = nullptr;
+    void (__stdcall* glGetTexImage)(std::uint32_t, std::int32_t, std::uint32_t, std::uint32_t, void*) = nullptr;
 
     template <typename Lookup>
     void ResolveExt(Lookup&& lookup) noexcept {
@@ -193,6 +196,10 @@ struct Win32GlesExtProcs {
         if (!glBufferStorage) bind(glBufferStorage, "glBufferStorageEXT");
         bind(glMapBufferRange, "glMapBufferRange");
         bind(glUnmapBuffer, "glUnmapBuffer");
+        bind(glMaxShaderCompilerThreadsARB, "glMaxShaderCompilerThreadsARB");
+        if (!glMaxShaderCompilerThreadsARB) bind(glMaxShaderCompilerThreadsARB, "glMaxShaderCompilerThreadsKHR");
+        bind(glGetTexLevelParameteriv, "glGetTexLevelParameteriv");
+        bind(glGetTexImage, "glGetTexImage");
     }
 };
 

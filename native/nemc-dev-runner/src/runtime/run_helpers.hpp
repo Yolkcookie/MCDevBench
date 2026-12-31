@@ -15,9 +15,13 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <ctime>
 #include <filesystem>
+#include <iomanip>
+#include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -39,6 +43,11 @@ inline void ComputeRunPerfTelemetry(RunSummary& summary, std::uint64_t boot_tick
     summary.ticks_per_sec = static_cast<double>(main_run_ticks + summary.thread_stats.total_worker_ticks) / elapsed_sec;
     summary.thunks_per_sec = static_cast<double>(main_run_thunks + summary.thread_stats.total_worker_thunks) / elapsed_sec;
     summary.p95_frame_ms = summary.graphics_stats.p95_frame_ms;
+    summary.p99_frame_ms = summary.graphics_stats.p99_frame_ms;
+    summary.max_frame_ms = summary.graphics_stats.max_frame_ms;
+    summary.spikes_gt_16ms = summary.graphics_stats.spikes_gt_16ms;
+    summary.spikes_gt_50ms = summary.graphics_stats.spikes_gt_50ms;
+    summary.spikes_gt_200ms = summary.graphics_stats.spikes_gt_200ms;
     if (summary.graphics_stats.egl_swap_buffers_calls > 0) {
         summary.avg_fps = static_cast<double>(summary.graphics_stats.egl_swap_buffers_calls) / elapsed_sec;
     } else if (summary.graphics_stats.avg_frame_ms > 0.0) {
@@ -46,12 +55,60 @@ inline void ComputeRunPerfTelemetry(RunSummary& summary, std::uint64_t boot_tick
     }
 }
 
+inline void WriteFallbackRunCrashReport(const std::filesystem::path& cache_root,
+                                        const RunSummary& summary,
+                                        std::filesystem::file_time_type run_fs_start) noexcept {
+    if (cache_root.empty() || summary.run_stop_reason.empty() || summary.interactive_closed_by_user) {
+        return;
+    }
+    try {
+        const std::filesystem::path dst = cache_root / "last_crash_report.txt";
+        std::error_code ec;
+        const auto mtime = std::filesystem::last_write_time(dst, ec);
+        if (!ec && mtime >= run_fs_start) return;
+
+        const auto now = std::chrono::system_clock::now();
+        const std::time_t tt = std::chrono::system_clock::to_time_t(now);
+        std::tm utc{};
+#ifdef _WIN32
+        (void)::gmtime_s(&utc, &tt);
+#else
+        (void)::gmtime_r(&tt, &utc);
+#endif
+        std::ostringstream oss;
+        oss << "timestamp_utc=" << std::put_time(&utc, "%Y-%m-%dT%H:%M:%SZ") << "\n"
+            << "source=runtime_run_stop\n"
+            << "run_stop_reason=" << summary.run_stop_reason << "\n"
+            << "engine_ready=" << (summary.engine_ready ? 1 : 0)
+            << " is_in_game=" << (summary.is_in_game ? 1 : 0)
+            << " reached_hud_screen=" << (summary.reached_hud_screen ? 1 : 0) << "\n"
+            << "top_screen=" << (summary.top_screen.empty() ? "<none>" : summary.top_screen) << "\n"
+            << "elapsed_ms=" << summary.run_elapsed_ms << "\n"
+            << "veh_faults=" << summary.fastmem_telemetry.veh_faults_observed
+            << " (arena=" << summary.fastmem_telemetry.veh_arena_faults
+            << ", write=" << summary.fastmem_telemetry.veh_write_faults
+            << ", last_va=0x" << std::hex << summary.fastmem_telemetry.last_veh_fault_va << std::dec << ")\n"
+            << "threads_spawned=" << summary.thread_stats.threads_spawned
+            << " (completed=" << summary.thread_stats.threads_completed
+            << ", detached_on_shutdown=" << summary.thread_stats.threads_detached_on_shutdown << ")\n";
+        if (auto wr = AtomicWriteFile(dst, oss.str()); wr) {
+            log::Info("Run", "Wrote crash report: " + HostPathToGenericUtf8(dst));
+        } else {
+            log::Warn("Run", "Failed to write last_crash_report.txt: " + wr.error());
+        }
+    } catch (...) {}
+}
+
 inline void FinalizeRunTelemetry(
     RunSummary& summary, thunk::IGraphicsBackend* graphics, jit::ICpuBackend* cpu,
     thunk::ThunkTable* thunks, byob::ApkAssetStore* asset_store, jni::FakeJvm* jvm,
+    LobbyMockBridge* lobby_bridge,
     std::uint64_t js_cb_handle, std::uint64_t boot_ticks_before_run,
-    std::uint64_t boot_thunks_before_run, std::chrono::steady_clock::time_point run_wall_start) {
+    std::uint64_t boot_thunks_before_run, std::chrono::steady_clock::time_point run_wall_start,
+    const std::filesystem::path& cache_root, std::filesystem::file_time_type run_fs_start) {
+    thunk::GraphicsStats pre_stop_gfx_stats{};
     if (graphics) {
+        pre_stop_gfx_stats = graphics->Stats();
         graphics->SetTextInputActive(false);
         graphics->SetPointerCapture(false);
         graphics->SetLoadingSwapPacing(false);
@@ -63,12 +120,14 @@ inline void FinalizeRunTelemetry(
             std::chrono::steady_clock::now() - run_wall_start);
         summary.run_elapsed_ms = static_cast<std::uint64_t>(std::max<std::int64_t>(1, elapsed.count()));
     }
+    if (lobby_bridge) lobby_bridge->RequestShutdown();
     if (cpu) {
         const std::string werr = cpu->LastWorkerError();
         if (!werr.empty() && summary.run_stop_reason.empty()) summary.run_stop_reason = werr;
         cpu->RequestStopAllThreads();
     }
     if (thunks) {
+        thunk::StopAllAndroidAudio(*thunks);
         thunk::WakeAllAndroidLoopers(*thunks);
         thunk::WakeAllBionicSync(*thunks);
         summary.asset_stats = thunk::GetAssetManagerStats(*thunks);
@@ -84,7 +143,13 @@ inline void FinalizeRunTelemetry(
         summary.fastmem_telemetry = cpu->GetFastmemTelemetry();
         summary.shared_jit_stats = cpu->GetSharedCacheStats();
     }
-    if (graphics) summary.graphics_stats = graphics->Stats();
+    if (graphics) {
+        summary.graphics_stats = graphics->Stats();
+        if (summary.graphics_stats.avg_frame_ms == 0.0 && pre_stop_gfx_stats.avg_frame_ms > 0.0) {
+            summary.graphics_stats.avg_frame_ms = pre_stop_gfx_stats.avg_frame_ms;
+            summary.graphics_stats.p95_frame_ms = pre_stop_gfx_stats.p95_frame_ms;
+        }
+    }
     if (jvm) {
         if (js_cb_handle != 0) summary.js_call_result = jvm->ReadJsCallbackResult(js_cb_handle);
         const auto cstats = jvm->GetCocosStats();
@@ -96,6 +161,7 @@ inline void FinalizeRunTelemetry(
         summary.registered_natives = jvm->registered_natives();
     }
     ComputeRunPerfTelemetry(summary, boot_ticks_before_run, boot_thunks_before_run);
+    WriteFallbackRunCrashReport(cache_root, summary, run_fs_start);
 }
 
 inline void CaptureScreenshotOnDemand(thunk::IGraphicsBackend& gfx,
@@ -360,14 +426,17 @@ inline bool DrainAndDispatchInputs(InputPumpContext& ctx,
 
 inline void MaybeUpdateLiveWindowTitle(thunk::IGraphicsBackend& gfx, bool engine_ready,
                                        std::chrono::steady_clock::time_point& last_tp,
-                                       std::uint64_t& last_swaps) {
+                                       std::uint64_t& last_swaps,
+                                       std::string_view mode_badge = {},
+                                       bool force = false) {
     const auto now = std::chrono::steady_clock::now();
     const auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_tp).count();
-    if (dt_ms < 500) return;
+    if (!force && dt_ms < 500) return;
     const auto gst = gfx.Stats();
-    const double fps = static_cast<double>(gst.egl_swap_buffers_calls - last_swaps) *
-                       1000.0 / static_cast<double>(dt_ms);
-    gfx.SetWindowTitle(FormatLiveWindowTitle(fps, gfx.WindowWidth(), gfx.WindowHeight(), engine_ready));
+    const double fps = dt_ms > 0
+        ? static_cast<double>(gst.egl_swap_buffers_calls - last_swaps) * 1000.0 / static_cast<double>(dt_ms)
+        : 0.0;
+    gfx.SetWindowTitle(FormatLiveWindowTitle(fps, gfx.WindowWidth(), gfx.WindowHeight(), engine_ready, mode_badge));
     last_swaps = gst.egl_swap_buffers_calls;
     last_tp = now;
 }

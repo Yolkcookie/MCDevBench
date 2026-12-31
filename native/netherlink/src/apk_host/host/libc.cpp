@@ -144,12 +144,20 @@ namespace apk {
             auto& t = *task;
             if (t.lo == t.hi) {
                 if (t.lo < t.index) {
-                    size_t span = (t.index - t.lo + 1) * t.size;
-                    Addr   pos  = t.base + t.lo * t.size;
-                    Bytes  data(span);
-                    read(pos, data.data(), span);
-                    std::rotate(data.begin(), data.end() - t.size, data.end());
-                    write(pos, data.data(), span);
+                    const size_t span = (t.index - t.lo + 1) * t.size;
+                    const Addr   pos  = t.base + t.lo * t.size;
+                    uint8_t      stackBuf[4096];
+                    if (span <= sizeof(stackBuf)) {
+                        read(pos, stackBuf, span);
+                        std::rotate(stackBuf, stackBuf + span - t.size, stackBuf + span);
+                        write(pos, stackBuf, span);
+                    } else {
+                        thread_local Bytes scratch;
+                        if (scratch.size() < span) scratch.resize(span);
+                        read(pos, scratch.data(), span);
+                        std::rotate(scratch.begin(), scratch.begin() + ptrdiff_t(span - t.size), scratch.begin() + ptrdiff_t(span));
+                        write(pos, scratch.data(), span);
+                    }
                 }
                 if (++t.index == t.count) {
                     x[30] = t.lr;
@@ -431,7 +439,25 @@ namespace apk {
             else if (op == "cbrt") y = std::cbrt(p);
             else if (op == "trunc") y = std::trunc(p);
             else if (op == "round") y = std::round(p);
-            else if (op == "copysign") y = std::copysign(p, q);
+            else if (op == "rint") y = std::rint(p);
+            else if (op == "nearbyint") y = std::nearbyint(p);
+            else if (op == "sinh") y = std::sinh(p);
+            else if (op == "cosh") y = std::cosh(p);
+            else if (op == "tanh") y = std::tanh(p);
+            else if (op == "asinh") y = std::asinh(p);
+            else if (op == "acosh") y = std::acosh(p);
+            else if (op == "atanh") y = std::atanh(p);
+            else if (op == "expm1") y = std::expm1(p);
+            else if (op == "log1p") y = std::log1p(p);
+            else if (op == "fabs") y = std::fabs(p);
+            else if (op == "fmax") y = std::fmax(p, q);
+            else if (op == "fmin") y = std::fmin(p, q);
+            else if (op == "fdim") y = std::fdim(p, q);
+            else if (op == "scalbn") y = std::scalbn(p, int32_t(a));
+            else if (op == "fma") {
+                Real r = std::bit_cast<Real>(Bits(state().v[2][0]));
+                y      = std::fma(p, q, r);
+            } else if (op == "copysign") y = std::copysign(p, q);
             else if (op == "remainder") y = std::remainder(p, q);
             else if (op == "floor") y = std::floor(p);
             else if (op == "ceil") y = std::ceil(p);
@@ -439,6 +465,14 @@ namespace apk {
             state().v[0][0] = std::bit_cast<Bits>(y);
             return true;
         };
+        if (n == "lrintf" || n == "llrintf")
+            return Addr(std::llrint(std::bit_cast<float>(uint32_t(state().v[0][0]))));
+        if (n == "lrint" || n == "llrint")
+            return Addr(std::llrint(std::bit_cast<double>(state().v[0][0])));
+        if (n == "lroundf" || n == "llroundf")
+            return Addr(std::llround(std::bit_cast<float>(uint32_t(state().v[0][0]))));
+        if (n == "lround" || n == "llround")
+            return Addr(std::llround(std::bit_cast<double>(state().v[0][0])));
         if (n.ends_with('f') && n != "modf") {
             if (math.operator()<float>(string_view(n).substr(0, n.size() - 1))) return 0;
         } else if (math.operator()<double>(n)) return 0;
@@ -652,13 +686,34 @@ namespace apk {
             if (b) put<Addr>(b, 0);
             return 0;
         }
-        if (n == "prctl" && a == 15) return 0;
-        if (n == "usleep" || n == "nanosleep") {
-            auto delay        = n == "usleep" ? a * 1000 : get<Addr>(a) * 1000000000 + get<Addr>(a + 8);
+        if (n == "prctl") {
+            if (a == 15 && b) { // PR_SET_NAME
+                tagGuestThreadName(current, text(b, 64));
+            }
+            return 0;
+        }
+        if (n == "usleep" || n == "nanosleep" || n == "clock_nanosleep") {
+            Addr delay = 0;
+            if (n == "usleep") delay = a * 1000;
+            else if (n == "nanosleep") delay = get<Addr>(a) * 1000000000 + get<Addr>(a + 8);
+            else {
+                const Addr ts = c ? get<Addr>(c) * 1000000000 + get<Addr>(c + 8) : 0;
+                if (b & 1) {
+                    const Addr base = gameTime.read() + (a ? 0 : epoch);
+                    delay           = ts > base ? (ts - base) : 0;
+                } else {
+                    delay = ts;
+                }
+            }
             thread().wait     = Thread::sleeping;
             thread().deadline = gameTime.read() + delay;
             return 0;
         }
+        if (n == "sched_get_priority_max") return 99;
+        if (n == "sched_get_priority_min") return 1;
+        if (n == "sched_setscheduler" || n == "sched_getscheduler" || n == "sched_setparam" || n == "sched_getparam"
+            || n == "sched_setaffinity" || n == "sched_getaffinity" || n == "setpriority" || n == "getpriority")
+            return 0;
         if (n == "signal" || n == "setvbuf") return 0;
         if (n == "sched_yield") {
             yield = true;
@@ -666,6 +721,31 @@ namespace apk {
         }
         if (n == "sysconf") return (a == 0x27 || a == 0x28) ? page : a == 0x60 || a == 0x61 ? 1 : UINT64_MAX;
         if (n == "socket") return error(100);
+        if (n == "accept" || n == "bind" || n == "connect" || n == "listen" || n == "recv" || n == "send"
+            || n == "getsockopt" || n == "setsockopt" || n == "shutdown")
+            return error(9);
+        if (n == "freeaddrinfo") return 0;
+        if (n == "__FD_SET_chk") {
+            if (b && a < 1024 && c >= (a / 8 + 1)) {
+                const Addr byteAddr = b + (a / 64) * 8;
+                put<Addr>(byteAddr, get<Addr>(byteAddr) | (1ULL << (a % 64)));
+            }
+            return 0;
+        }
+        if (n == "select") {
+            const Addr tv = x[4];
+            if (tv) {
+                const int64_t sec  = get<int64_t>(tv);
+                const int64_t usec = get<int64_t>(tv + 8);
+                if (sec > 0 || usec > 0) {
+                    const uint64_t delayNs =
+                        uint64_t(std::max<int64_t>(0, sec)) * 1'000'000'000ULL
+                        + uint64_t(std::max<int64_t>(0, usec)) * 1'000ULL;
+                    sleepCurrentThread(delayNs);
+                }
+            }
+            return 0;
+        }
         if (n == "gethostname") {
             if (b < 10) return error(36);
             write(a, "localhost", 10);

@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <array>
+#include <deque>
 #include <optional>
 #include <vector>
 #include <chrono>
@@ -128,11 +129,14 @@ public:
     }
 
 private:
-    static constexpr std::size_t kChunkBytes     = 64U * 1024U;
-    static constexpr std::size_t kMaxFrameBytes  = 16U * 1024U * 1024U;
-    static constexpr std::uint8_t kCodecMjpeg    = 3;
-    static constexpr std::uint8_t kFlagKeyframe  = 0x01;
-    static constexpr std::uint8_t kFlagConfig    = 0x02;
+    static constexpr std::size_t  kChunkBytes            = 64U * 1024U;
+    static constexpr std::size_t  kMaxFrameBytes         = 16U * 1024U * 1024U;
+    static constexpr std::size_t  kMaxQueuedAudioPackets = 12U;
+    static constexpr std::uint8_t kCodecMjpeg            = 3;
+    static constexpr std::uint8_t kCodecImaAdpcm         = 4;
+    static constexpr std::uint8_t kCodecPcmI16Le         = 5;
+    static constexpr std::uint8_t kFlagKeyframe          = 0x01;
+    static constexpr std::uint8_t kFlagConfig            = 0x02;
 
     void start(const json& meta) {
         if (closed_) {
@@ -231,6 +235,16 @@ private:
             return;
         }
 
+        if (codec == kCodecImaAdpcm || codec == kCodecPcmI16Le) {
+            // 音频包独立排队直发，不进入视频帧间依赖状态机，也不影响关键帧状态
+            while (queuedAudio_.size() >= kMaxQueuedAudioPackets) {
+                queuedAudio_.pop_front();
+            }
+            queuedAudio_.push_back(std::move(packet));
+            pump();
+            return;
+        }
+
         if (codec == kCodecMjpeg) {
             // MJPEG 帧间独立：只保留最新一帧，绝不排队积压旧帧
             queuedFrame_ = std::move(packet);
@@ -296,6 +310,11 @@ private:
                 queuedConfig_.reset();
                 continue;
             }
+            if (!queuedAudio_.empty()) {
+                activeOut_ = std::move(queuedAudio_.front());
+                queuedAudio_.pop_front();
+                continue;
+            }
             if (queuedFrame_) {
                 activeOut_   = std::move(*queuedFrame_);
                 queuedFrame_.reset();
@@ -354,6 +373,7 @@ private:
     }
 
     void closePipeOnly() {
+        queuedAudio_.clear();
         if (pipe_) {
             asio::error_code ignored;
             pipe_->close(ignored);
@@ -372,6 +392,7 @@ private:
     std::size_t                                   activeOutPos_ = 0;
     std::optional<nl::Bytes>                      queuedMeta_;
     std::optional<nl::Bytes>                      queuedConfig_;
+    std::deque<nl::Bytes>                         queuedAudio_;
     std::optional<nl::Bytes>                      queuedFrame_;
     bool                                          waitingKeyframe_ = false;
     bool                                          closed_          = false;
@@ -531,7 +552,14 @@ public:
 
     // 连接（或改连）PC。uri 可以是逗号分隔的多个端点，按优先顺序（USB 的回环端点在前）。
     // 返回 {"ok":true,"link":{...}} 或 {"ok":false,"error":{...}}。
-    std::string connectPc(const std::string& uri, std::string token, std::string deviceId, std::string deviceName, bool pairing) {
+    std::string connectPc(
+        const std::string& uri,
+        std::string        token,
+        std::string        deviceId,
+        std::string        deviceName,
+        bool               pairing,
+        int                agentVersionCode
+    ) {
         std::vector<nl::link::Endpoint> endpoints;
         std::size_t                     begin = 0;
         while (begin <= uri.size()) {
@@ -561,9 +589,10 @@ public:
             options.endpoints    = std::move(endpoints);
             options.token        = std::move(token);
             options.deviceId     = std::move(deviceId);
-            options.deviceName   = std::move(deviceName);
-            options.agentVersion = NETHERLINK_VERSION;
-            options.helloTimeout = std::chrono::seconds(4);
+            options.deviceName       = std::move(deviceName);
+            options.agentVersion     = NETHERLINK_VERSION;
+            options.agentVersionCode = agentVersionCode;
+            options.helloTimeout     = std::chrono::seconds(4);
             if (pairing) {
                 options.pairingTimeout = std::chrono::seconds(15);
             }
@@ -1047,13 +1076,30 @@ extern "C" JNIEXPORT jstring JNICALL Java_dev_netherlink_agent_NativeAgent_hashL
 }
 
 // 连接 PC（配对落地前以令牌认证）。返回 JSON：{"ok":true,"link":{...}} 或 {"ok":false,"error":{...}}。
-extern "C" JNIEXPORT jstring JNICALL Java_dev_netherlink_agent_NativeAgent_connectPc(
-    JNIEnv* env, jclass, jstring endpoint, jstring token, jstring deviceId, jstring deviceName, jboolean pairing) {
+extern "C" JNIEXPORT jstring JNICALL Java_dev_netherlink_agent_NativeAgent_nativeConnectPc(
+    JNIEnv* env,
+    jclass,
+    jstring  endpoint,
+    jstring  token,
+    jstring  deviceId,
+    jstring  deviceName,
+    jboolean pairing,
+    jint     agentVersionCode
+) {
     if (!Agent::instance().started()) {
         return notStarted(env);
     }
-    return toJava(env, Agent::instance().connectPc(toString(env, endpoint), toString(env, token),
-                                                   toString(env, deviceId), toString(env, deviceName), pairing == JNI_TRUE));
+    return toJava(
+        env,
+        Agent::instance().connectPc(
+            toString(env, endpoint),
+            toString(env, token),
+            toString(env, deviceId),
+            toString(env, deviceName),
+            pairing == JNI_TRUE,
+            static_cast<int>(agentVersionCode)
+        )
+    );
 }
 
 extern "C" JNIEXPORT void JNICALL Java_dev_netherlink_agent_NativeAgent_retryPcIfWaiting(JNIEnv*, jclass) {
