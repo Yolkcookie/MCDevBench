@@ -56,7 +56,7 @@
 ## 安装与构建
 
 ### 方式一：直接安装发布版（推荐）
-1. 前往 [GitHub Releases](https://github.com/Yolkcookie/MCDevBench/releases) 下载最新版本的 **`MCDevBench-<版本>.vsix`**（跨端真机调试可一并下载同版本的 **`MCDevBench-<版本>.apk`**，或在扩展侧边栏「设备配对管理」内直接导出连接器 APK）。
+1. 前往 [GitHub Releases](https://github.com/Yolkcookie/MCDevBench/releases) 或 [Gitee Releases](https://gitee.com/Yolkcookie/mcdev-bench/releases) 下载最新版本的 **`MCDevBench-<版本>.vsix`**（跨端真机调试可一并下载同版本的 **`MCDevBench-<版本>.apk`**，或在扩展侧边栏「设备配对管理」内直接导出连接器 APK）。
 2. 在 VS Code 扩展面板右上角点击 `...` → **从 VSIX 安装...**（`Extensions: Install from VSIX...`），选择 `.vsix` 文件安装后执行 `Developer: Reload Window` 重载窗口即可使用。
 
 ### 方式二：从源码编译构建
@@ -88,7 +88,7 @@ npm.cmd run build:install
 - `native/netherlink/`：跨端联机与远程 PC 调试桥 `nlk.exe`、Win64 APK 动态转译宿主 `nl_apk_host.exe`（C++20）及安卓连接器 `MCDevBench`（Android / JNI）源码
 - `native/nemc-dev-runner/`：动态转译器「虚拟内存映射」引擎 `nemc-dev-runner.exe`（C++20）源码
 - `native/tracy-bridge/`：Tracy 原生性能采样桥接组件源码
-- `bin/`：随 VSIX 打包分发的编译产物（`bin/native/windows/x64/` 原生组件与 `bin/android/MCDevBench-1.6.0.apk`）
+- `bin/`：随 VSIX 打包分发的编译产物（`bin/native/windows/x64/` 原生组件与 `bin/android/MCDevBench-1.6.1.apk`）
 
 ---
 

@@ -17,7 +17,7 @@ import {
     parseChangelogMarkdown,
     selectVisibleChangelogEntries,
 } from './changelogCore';
-import { MCDEVBENCH_RELEASES_URL } from './updateChecker';
+import { MCDEVBENCH_GITEE_RELEASES_URL, MCDEVBENCH_RELEASES_URL } from './updateChecker';
 import { getNonce } from '../utils';
 
 let activeChangelogPanel: vscode.WebviewPanel | undefined;
@@ -212,6 +212,10 @@ export function openChangelogPanel(
             }
             case 'openReleases': {
                 void vscode.env.openExternal(vscode.Uri.parse(MCDEVBENCH_RELEASES_URL));
+                break;
+            }
+            case 'openGiteeReleases': {
+                void vscode.env.openExternal(vscode.Uri.parse(MCDEVBENCH_GITEE_RELEASES_URL));
                 break;
             }
         }
@@ -517,6 +521,7 @@ function buildChangelogHtml(params: {
           <span>新版本更新后自动打开</span>
         </label>
         <button type="button" class="secondary" id="btnReleases">GitHub Releases</button>
+        <button type="button" class="secondary" id="btnGiteeReleases">Gitee Releases</button>
       </div>
     </div>
 
@@ -559,6 +564,9 @@ function buildChangelogHtml(params: {
 
     document.getElementById('btnReleases').addEventListener('click', () => {
       vscode.postMessage({ action: 'openReleases' });
+    });
+    document.getElementById('btnGiteeReleases').addEventListener('click', () => {
+      vscode.postMessage({ action: 'openGiteeReleases' });
     });
 
     window.addEventListener('message', event => {

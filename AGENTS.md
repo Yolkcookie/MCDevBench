@@ -16,7 +16,7 @@
 - `native/netherlink/`：跨端联机与远程 PC 调试桥 `nlk.exe`（C++20）、Win64 ARM64→x64 APK 动态转译器 `nl_apk_host.exe` / `nl_guest_dynarmic.dll` 及手机端连接器 `MCDevBench`（Android / JNI）源码。
 - `native/nemc-dev-runner/`：动态转译器「虚拟内存映射」引擎 `nemc-dev-runner.exe`（C++20）源码（修改该子目录时同步遵守 `native/nemc-dev-runner/AGENTS.md`）。
 - `native/tracy-bridge/`：Tracy 原生性能采样桥接组件源码。
-- `bin/`：随 VSIX 打包分发的编译后产物（`bin/native/windows/x64/mcdk.exe`、`mcdk-api.dll`、`gpu_hook.dll`、`nlk.exe`、`nl_apk_host.exe`、`nl_guest_dynarmic.dll`、`nemc-dev-runner.exe` 及 `bin/android/MCDevBench-1.6.0.apk` 等）。
+- `bin/`：随 VSIX 打包分发的编译后产物（`bin/native/windows/x64/mcdk.exe`、`mcdk-api.dll`、`gpu_hook.dll`、`nlk.exe`、`nl_apk_host.exe`、`nl_guest_dynarmic.dll`、`nemc-dev-runner.exe` 及 `bin/android/MCDevBench-1.6.1.apk` 等）。
 
 ## UI 与术语硬性约束（强制）
 

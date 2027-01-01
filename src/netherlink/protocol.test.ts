@@ -182,9 +182,9 @@ describe('NetherLink protocol helpers', () => {
         assert.equal(NETHERLINK_ANDROID_PACKAGE, 'dev.mcdevbench.app');
         assert.equal(NETHERLINK_DEFAULT_PORT, 47120);
         assert.equal(NETHERLINK_PAIR_URI_PREFIX, 'mcdevbench://pair?v=1');
-        assert.equal(BUNDLED_NETHERLINK_APK_NAME, 'MCDevBench-1.6.0.apk');
-        assert.equal(BUNDLED_NETHERLINK_VERSION_CODE, 44);
-        assert.equal(BUNDLED_NETHERLINK_MIN_AGENT_VERSION, '1.6.0');
+        assert.equal(BUNDLED_NETHERLINK_APK_NAME, 'MCDevBench-1.6.1.apk');
+        assert.equal(BUNDLED_NETHERLINK_VERSION_CODE, 45);
+        assert.equal(BUNDLED_NETHERLINK_MIN_AGENT_VERSION, '1.6.1');
         assert.equal(isConnectorAgentOutdated('0.2.4'), true);
         assert.equal(isConnectorAgentOutdated('v0.1.2'), true);
         assert.equal(isConnectorAgentOutdated('0.3.0'), true);
@@ -199,10 +199,11 @@ describe('NetherLink protocol helpers', () => {
         assert.equal(isConnectorAgentOutdated('1.4.1'), true);
         assert.equal(isConnectorAgentOutdated('1.5.0'), true);
         assert.equal(isConnectorAgentOutdated('1.5.1'), true);
-        assert.equal(isConnectorAgentOutdated('1.6.0'), false);
-        assert.equal(isConnectorAgentOutdated('1.6.0', BUNDLED_NETHERLINK_MIN_AGENT_VERSION, 41, 42), true);
-        assert.equal(isConnectorAgentOutdated('1.6.0', BUNDLED_NETHERLINK_MIN_AGENT_VERSION, 42, 42), false);
-        assert.equal(isConnectorAgentOutdated('1.6.0', BUNDLED_NETHERLINK_MIN_AGENT_VERSION, 43, 42), false);
+        assert.equal(isConnectorAgentOutdated('1.6.0'), true);
+        assert.equal(isConnectorAgentOutdated('1.6.1'), false);
+        assert.equal(isConnectorAgentOutdated('1.6.1', BUNDLED_NETHERLINK_MIN_AGENT_VERSION, 44, 45), true);
+        assert.equal(isConnectorAgentOutdated('1.6.1', BUNDLED_NETHERLINK_MIN_AGENT_VERSION, 45, 45), false);
+        assert.equal(isConnectorAgentOutdated('1.6.1', BUNDLED_NETHERLINK_MIN_AGENT_VERSION, 46, 45), false);
         assert.equal(isConnectorAgentOutdated('1.6.1'), false);
         assert.equal(isConnectorAgentOutdated(''), false);
 

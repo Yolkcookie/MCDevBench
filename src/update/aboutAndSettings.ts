@@ -14,11 +14,14 @@ import { openChangelogPanel } from './changelogPanel';
 import { downloadAndInstallExtensionUpdate } from './extensionUpdateManager';
 import { openVisualSettingsPanel } from './settingsPanel';
 import {
+    MCDEVBENCH_GITEE_RELEASES_URL,
+    MCDEVBENCH_GITEE_URL,
     MCDEVBENCH_GITHUB_URL,
     MCDEVBENCH_RELEASES_URL,
     SKIPPED_EXTENSION_UPDATE_VERSION_KEY,
     UpdateCheckResult,
-    checkLatestGithubRelease,
+    checkLatestRelease,
+    getUpdateSourceDisplayName,
 } from './updateChecker';
 
 export const BRAND_MIGRATION_NOTIFIED_KEY = 'mcdevbench.brandMigrationNotifiedVersion';
@@ -126,26 +129,29 @@ export async function checkAndNotifyLegacyUpgradeOnActivate(options: {
 }
 
 /**
- * 交互式检查 GitHub 最新版本并向用户反馈结果。
+ * 交互式并发检查 GitHub 与 Gitee 最新版本并向用户反馈结果。
  */
 export async function runInteractiveCheckForUpdates(): Promise<UpdateCheckResult> {
     const isZh = vscode.env.language.toLowerCase().startsWith('zh');
     const result = await vscode.window.withProgress(
         {
             location: vscode.ProgressLocation.Notification,
-            title: isZh ? 'MCDevBench: 正在检查更新…' : 'MCDevBench: Checking for updates…',
+            title: isZh
+                ? 'MCDevBench: 正在检查更新（GitHub / Gitee）…'
+                : 'MCDevBench: Checking for updates (GitHub / Gitee)…',
             cancellable: false,
         },
-        () => checkLatestGithubRelease()
+        () => checkLatestRelease()
     );
 
     if (result.status === 'update_available' && result.latestVersion) {
+        const sourceLabel = getUpdateSourceDisplayName(result.source);
         const autoInstallBtn = isZh ? '拉取并自动安装' : 'Download & Install';
-        const downloadBtn = isZh ? '前往 GitHub 下载' : 'Open GitHub Release';
+        const downloadBtn = isZh ? `前往 ${sourceLabel} 下载` : `Open ${sourceLabel} Release`;
         const picked = await vscode.window.showInformationMessage(
             isZh
-                ? `发现新版本 MCDevBench v${result.latestVersion}（当前版本 v${result.currentVersion}）！`
-                : `New version MCDevBench v${result.latestVersion} is available (current: v${result.currentVersion})!`,
+                ? `发现新版本 MCDevBench v${result.latestVersion}（当前版本 v${result.currentVersion}，来源：${sourceLabel}）！`
+                : `New version MCDevBench v${result.latestVersion} is available (current: v${result.currentVersion}, source: ${sourceLabel})!`,
             autoInstallBtn,
             downloadBtn
         );
@@ -161,26 +167,34 @@ export async function runInteractiveCheckForUpdates(): Promise<UpdateCheckResult
                 : `You are on the latest version (MCDevBench v${result.currentVersion}).`
         );
     } else if (result.status === 'no_release_published') {
-        const repoBtn = isZh ? '查看 GitHub 仓库' : 'Open GitHub';
+        const githubBtn = isZh ? '查看 GitHub 仓库' : 'Open GitHub';
+        const giteeBtn = isZh ? '查看 Gitee 仓库' : 'Open Gitee';
         const picked = await vscode.window.showInformationMessage(
             isZh
-                ? `当前运行版本为 MCDevBench v${result.currentVersion}（仓库暂无更高正式版 Release）。`
-                : `Running MCDevBench v${result.currentVersion} (no newer release published yet).`,
-            repoBtn
+                ? `当前运行版本为 MCDevBench v${result.currentVersion}（GitHub / Gitee 仓库暂无更高正式版 Release）。`
+                : `Running MCDevBench v${result.currentVersion} (no newer release published on GitHub / Gitee yet).`,
+            githubBtn,
+            giteeBtn
         );
-        if (picked === repoBtn) {
+        if (picked === githubBtn) {
             void vscode.env.openExternal(vscode.Uri.parse(MCDEVBENCH_GITHUB_URL));
+        } else if (picked === giteeBtn) {
+            void vscode.env.openExternal(vscode.Uri.parse(MCDEVBENCH_GITEE_URL));
         }
     } else {
-        const openBtn = isZh ? '打开 Releases 页面' : 'Open Releases';
+        const openGithubBtn = isZh ? '打开 GitHub Releases' : 'Open GitHub Releases';
+        const openGiteeBtn = isZh ? '打开 Gitee Releases' : 'Open Gitee Releases';
         const picked = await vscode.window.showWarningMessage(
             isZh
                 ? `检查更新失败：${result.errorMessage || '网络请求异常'}`
                 : `Update check failed: ${result.errorMessage || 'Network error'}`,
-            openBtn
+            openGithubBtn,
+            openGiteeBtn
         );
-        if (picked === openBtn) {
+        if (picked === openGithubBtn) {
             void vscode.env.openExternal(vscode.Uri.parse(MCDEVBENCH_RELEASES_URL));
+        } else if (picked === openGiteeBtn) {
+            void vscode.env.openExternal(vscode.Uri.parse(MCDEVBENCH_GITEE_RELEASES_URL));
         }
     }
 
@@ -287,8 +301,8 @@ export async function openGearMenuQuickPick(
             label: isZh ? '$(cloud-download) 检查更新' : '$(cloud-download) Check for Updates',
             description: `v${ver}`,
             detail: isZh
-                ? '连接 GitHub Releases 检查最新插件与手机端连接器版本'
-                : 'Check GitHub Releases for newer builds',
+                ? '同时检查 GitHub 与 Gitee Releases 最新插件与手机端连接器版本'
+                : 'Check GitHub & Gitee Releases for newer builds',
         },
         {
             actionId: 'changelog',
@@ -310,8 +324,8 @@ export async function openGearMenuQuickPick(
             label: isZh ? '$(info) 关于与开源许可' : '$(info) About & Open Source Licenses',
             description: `v${ver} · MIT & BSD-3-Clause`,
             detail: isZh
-                ? '查看版本信息、开源仓库及纯文字许可证声明'
-                : 'View version info, GitHub repository, and open-source licenses',
+                ? '查看版本信息、GitHub / Gitee 仓库及纯文字许可证声明'
+                : 'View version info, GitHub / Gitee repositories, and open-source licenses',
         },
     ];
 
@@ -407,7 +421,7 @@ export function openAboutAndLicensesPanel(
         switch (msg.action) {
             case 'checkUpdate': {
                 void panel.webview.postMessage({ type: 'updateChecking' });
-                const res = await checkLatestGithubRelease();
+                const res = await checkLatestRelease();
                 void panel.webview.postMessage({ type: 'updateResult', result: res });
                 break;
             }
@@ -422,6 +436,9 @@ export function openAboutAndLicensesPanel(
                 break;
             case 'openGithub':
                 void vscode.env.openExternal(vscode.Uri.parse(MCDEVBENCH_GITHUB_URL));
+                break;
+            case 'openGitee':
+                void vscode.env.openExternal(vscode.Uri.parse(MCDEVBENCH_GITEE_URL));
                 break;
             case 'openUrl':
                 if (typeof msg.url === 'string' && msg.url.startsWith('https://')) {
@@ -548,7 +565,7 @@ function buildSimpleAboutAndLicenseHtml(params: {
     color: var(--vscode-descriptionForeground);
     font-size: 12.5px;
   }
-  .actions { display: flex; gap: 8px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; }
   button {
     cursor: pointer;
     border-radius: 4px;
@@ -625,6 +642,7 @@ function buildSimpleAboutAndLicenseHtml(params: {
           <button id="btnCheckUpdate">检查更新</button>
           <button class="secondary" id="btnOpenChangelog">更新日志</button>
           <button class="secondary" id="btnOpenGithub">GitHub 仓库</button>
+          <button class="secondary" id="btnOpenGitee">Gitee 仓库</button>
         </div>
       </div>
     </div>
@@ -632,7 +650,7 @@ function buildSimpleAboutAndLicenseHtml(params: {
     <div id="updateBox" class="update-box"></div>
 
     <p class="meta-line" style="margin-top:16px;">
-      维护者：Yolkcookie &nbsp;·&nbsp; 开源地址：${escapeHtml(MCDEVBENCH_GITHUB_URL)}
+      维护者：Yolkcookie &nbsp;·&nbsp; GitHub：${escapeHtml(MCDEVBENCH_GITHUB_URL)} &nbsp;·&nbsp; Gitee：${escapeHtml(MCDEVBENCH_GITEE_URL)}
     </p>
 
     <h2 id="licensesAnchor">开源许可与第三方组件声明</h2>
@@ -654,6 +672,9 @@ function buildSimpleAboutAndLicenseHtml(params: {
     document.getElementById('btnOpenGithub').addEventListener('click', () => {
       vscode.postMessage({ action: 'openGithub' });
     });
+    document.getElementById('btnOpenGitee').addEventListener('click', () => {
+      vscode.postMessage({ action: 'openGitee' });
+    });
 
     const updateBox = document.getElementById('updateBox');
     window.addEventListener('message', event => {
@@ -666,22 +687,23 @@ function buildSimpleAboutAndLicenseHtml(params: {
         updateBox.innerHTML = '';
         const span = document.createElement('span');
         span.className = 'update-box-text';
-        span.textContent = '正在连接 GitHub 检查最新版本…';
+        span.textContent = '正在同时连接 GitHub 与 Gitee 检查最新版本…';
         updateBox.appendChild(span);
       } else if (msg.type === 'updateResult') {
         const res = msg.result;
-        updateBox.className = 'update-box visible';
+        const sourceLabel = res && res.source === 'gitee' ? 'Gitee' : 'GitHub';
+        updateBox.className = 'update-box visible is-dismissible';
         updateBox.innerHTML = '';
         const span = document.createElement('span');
         span.className = 'update-box-text';
         if (res.status === 'update_available') {
-          span.textContent = '发现新版本 v' + res.latestVersion + '（当前 v' + res.currentVersion + '）';
+          span.textContent = '发现新版本 v' + res.latestVersion + '（当前 v' + res.currentVersion + '，来源：' + sourceLabel + '）';
           const autoBtn = document.createElement('button');
           autoBtn.textContent = '拉取并自动安装';
           autoBtn.onclick = () => vscode.postMessage({ action: 'autoInstallUpdate', result: res });
           const btn = document.createElement('button');
           btn.className = 'secondary';
-          btn.textContent = '前往下载';
+          btn.textContent = '前往 ' + sourceLabel + ' 下载';
           btn.onclick = () => vscode.postMessage({ action: 'openUrl', url: res.htmlUrl });
           updateBox.appendChild(span);
           updateBox.appendChild(autoBtn);
@@ -690,7 +712,7 @@ function buildSimpleAboutAndLicenseHtml(params: {
           span.textContent = '当前已是最新版本（v' + res.currentVersion + '）。';
           updateBox.appendChild(span);
         } else if (res.status === 'no_release_published') {
-          span.textContent = '当前版本 v' + res.currentVersion + '（GitHub 暂无更高正式版 Release）。';
+          span.textContent = '当前版本 v' + res.currentVersion + '（GitHub / Gitee 仓库暂无更高正式版 Release）。';
           updateBox.appendChild(span);
         } else {
           span.textContent = '检查更新失败：' + (res.errorMessage || '网络请求异常');
@@ -698,7 +720,7 @@ function buildSimpleAboutAndLicenseHtml(params: {
         }
         const closeBtn = document.createElement('button');
         closeBtn.type = 'button';
-        closeBtn.className = 'update-box-close';
+        closeBtn.className = 'update-box-close nl-feedback-close';
         closeBtn.title = '关闭提示';
         closeBtn.setAttribute('aria-label', '关闭提示');
         closeBtn.textContent = '×';

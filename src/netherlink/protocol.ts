@@ -828,13 +828,13 @@ export function clampStreamMaxEdgeToDevice(
 }
 
 /** 插件随附定制版连接器 APK 文件名 */
-export const BUNDLED_NETHERLINK_APK_NAME = 'MCDevBench-1.6.0.apk';
+export const BUNDLED_NETHERLINK_APK_NAME = 'MCDevBench-1.6.1.apk';
 
-/** 插件随附定制版 MCDevBench 连接器 APK 的 Android versionCode（1.6.0 加固真机音频 OpenSL/AudioDevice 与建图重试 -> 44） */
-export const BUNDLED_NETHERLINK_VERSION_CODE = 44;
+/** 插件随附定制版 MCDevBench 连接器 APK 的 Android versionCode（1.6.1 新增 GitHub/Gitee 双平台检查更新与容灾拉取 -> 45） */
+export const BUNDLED_NETHERLINK_VERSION_CODE = 45;
 
 /** 当前桌面端配套的最新手机端连接器语义化版本号（低于此版本时提示更新至新版 MCDevBench 连接器） */
-export const BUNDLED_NETHERLINK_MIN_AGENT_VERSION = '1.6.0';
+export const BUNDLED_NETHERLINK_MIN_AGENT_VERSION = '1.6.1';
 
 /**
  * 判断设备上报的 agent_version（及可选的 agent_version_code）是否为旧版连接器：

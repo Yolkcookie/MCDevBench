@@ -8,16 +8,18 @@ import {
     EXTENSION_UPDATE_CHECK_INTERVAL_MS,
     SKIPPED_EXTENSION_UPDATE_VERSION_KEY,
     UpdateCheckResult,
-    checkLatestGithubRelease,
-    downloadGithubReleaseAssetToFile,
-    resolveReleaseVsixDownloadUrl,
+    UpdateSourcePlatform,
+    checkLatestRelease,
+    downloadReleaseAssetToFile,
+    getUpdateSourceDisplayName,
+    resolveReleaseVsixDownloadCandidates,
     shouldNotifyExtensionUpdate,
 } from './updateChecker';
 
 let activeExtensionInstallTask: Promise<boolean> | undefined;
 
 /**
- * 从 GitHub Releases 直接流式拉取最新 `.vsix` 安装包并调用 VS Code 内置扩展安装接口自动覆盖安装，
+ * 从 GitHub / Gitee Releases 直接流式拉取最新 `.vsix` 安装包（主源失败自动切换备用源）并调用 VS Code 内置扩展安装接口自动覆盖安装，
  * 安装完成后弹窗提示用户一键重启（重载）窗口生效。
  */
 export async function downloadAndInstallExtensionUpdate(result: UpdateCheckResult): Promise<boolean> {
@@ -38,17 +40,13 @@ export async function downloadAndInstallExtensionUpdate(result: UpdateCheckResul
 async function doDownloadAndInstallExtensionUpdate(result: UpdateCheckResult): Promise<boolean> {
     const isZh = vscode.env.language.toLowerCase().startsWith('zh');
     const latestVersion = result.latestVersion || '';
-    const downloadUrl = resolveReleaseVsixDownloadUrl(result);
-    if (!downloadUrl) {
+    const candidates = resolveReleaseVsixDownloadCandidates(result);
+    if (candidates.length === 0) {
         void vscode.env.openExternal(vscode.Uri.parse(result.htmlUrl));
         return false;
     }
 
     const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'mcdevbench-update-'));
-    const fileName = result.vsixAsset?.name
-        ? path.basename(result.vsixAsset.name)
-        : `MCDevBench-${latestVersion || 'latest'}.vsix`;
-    const tempVsixPath = path.join(tempDir, fileName);
     const abortController = new AbortController();
 
     try {
@@ -65,39 +63,70 @@ async function doDownloadAndInstallExtensionUpdate(result: UpdateCheckResult): P
                     abortController.abort();
                 });
 
+                let tempVsixPath = '';
                 let reportedPercent = 0;
-                progress.report({
-                    message: isZh ? '正在连接 GitHub 拉取扩展安装包…' : 'Downloading VSIX package from GitHub…',
-                });
+                const attemptErrors: string[] = [];
 
-                await downloadGithubReleaseAssetToFile({
-                    url: downloadUrl,
-                    destFilePath: tempVsixPath,
-                    expectedSizeBytes: result.vsixAsset?.sizeBytes,
-                    signal: abortController.signal,
-                    onProgress: info => {
-                        const mbDone = (info.downloadedBytes / (1024 * 1024)).toFixed(1);
-                        if (info.totalBytes > 0) {
-                            const mbTotal = (info.totalBytes / (1024 * 1024)).toFixed(1);
-                            const delta = Math.max(0, info.percent - reportedPercent);
-                            if (delta > 0) {
-                                reportedPercent = info.percent;
-                            }
-                            progress.report({
-                                increment: delta > 0 ? delta * 0.85 : undefined,
-                                message: isZh
-                                    ? `正在拉取安装包 (${mbDone} / ${mbTotal} MB, ${info.percent}%)…`
-                                    : `Downloading (${mbDone} / ${mbTotal} MB, ${info.percent}%)…`,
-                            });
-                        } else {
-                            progress.report({
-                                message: isZh
-                                    ? `正在拉取安装包 (已下载 ${mbDone} MB)…`
-                                    : `Downloading (${mbDone} MB)…`,
-                            });
+                for (let idx = 0; idx < candidates.length; idx += 1) {
+                    if (token.isCancellationRequested || abortController.signal.aborted) {
+                        return false;
+                    }
+                    const cand = candidates[idx];
+                    const candFilePath = path.join(tempDir, cand.fileName);
+                    progress.report({
+                        message:
+                            idx === 0
+                                ? isZh
+                                    ? `正在连接 ${cand.sourceLabel} 拉取扩展安装包…`
+                                    : `Downloading VSIX package from ${cand.sourceLabel}…`
+                                : isZh
+                                  ? `主源拉取失败，正在切换至 ${cand.sourceLabel} 重试…`
+                                  : `Primary source failed, retrying from ${cand.sourceLabel}…`,
+                    });
+
+                    try {
+                        await downloadReleaseAssetToFile({
+                            url: cand.url,
+                            destFilePath: candFilePath,
+                            expectedSizeBytes: cand.expectedSizeBytes,
+                            signal: abortController.signal,
+                            onProgress: info => {
+                                const mbDone = (info.downloadedBytes / (1024 * 1024)).toFixed(1);
+                                if (info.totalBytes > 0) {
+                                    const mbTotal = (info.totalBytes / (1024 * 1024)).toFixed(1);
+                                    const delta = Math.max(0, info.percent - reportedPercent);
+                                    if (delta > 0) {
+                                        reportedPercent = info.percent;
+                                    }
+                                    progress.report({
+                                        increment: delta > 0 ? delta * 0.85 : undefined,
+                                        message: isZh
+                                            ? `正在从 ${cand.sourceLabel} 拉取安装包 (${mbDone} / ${mbTotal} MB, ${info.percent}%)…`
+                                            : `Downloading from ${cand.sourceLabel} (${mbDone} / ${mbTotal} MB, ${info.percent}%)…`,
+                                    });
+                                } else {
+                                    progress.report({
+                                        message: isZh
+                                            ? `正在从 ${cand.sourceLabel} 拉取安装包 (已下载 ${mbDone} MB)…`
+                                            : `Downloading from ${cand.sourceLabel} (${mbDone} MB)…`,
+                                    });
+                                }
+                            },
+                        });
+                        tempVsixPath = candFilePath;
+                        break;
+                    } catch (err) {
+                        if (token.isCancellationRequested || abortController.signal.aborted) {
+                            return false;
                         }
-                    },
-                });
+                        const msg = err instanceof Error ? err.message : String(err);
+                        attemptErrors.push(`${cand.sourceLabel}: ${msg}`);
+                    }
+                }
+
+                if (!tempVsixPath) {
+                    throw new Error(attemptErrors.join('；') || '下载扩展安装包失败');
+                }
 
                 if (token.isCancellationRequested) {
                     return false;
@@ -144,15 +173,26 @@ async function doDownloadAndInstallExtensionUpdate(result: UpdateCheckResult): P
             return false;
         }
         const errMsg = err instanceof Error ? err.message : String(err);
-        const openBrowserBtn = isZh ? '前往 GitHub 手动下载' : 'Download Manually on GitHub';
+        const primaryLabel = getUpdateSourceDisplayName(result.source);
+        const openPrimaryBtn = isZh ? `前往 ${primaryLabel} 手动下载` : `Download Manually on ${primaryLabel}`;
+        const alt = result.alternateSources?.[0];
+        const openAltBtn = alt
+            ? isZh
+                ? `前往 ${alt.sourceLabel} 手动下载`
+                : `Download Manually on ${alt.sourceLabel}`
+            : undefined;
+        const buttons = openAltBtn ? [openPrimaryBtn, openAltBtn] : [openPrimaryBtn];
+
         const picked = await vscode.window.showErrorMessage(
             isZh
                 ? `自动拉取并安装 MCDevBench v${latestVersion} 失败：${errMsg}`
                 : `Failed to download and install MCDevBench v${latestVersion}: ${errMsg}`,
-            openBrowserBtn
+            ...buttons
         );
-        if (picked === openBrowserBtn) {
+        if (picked === openPrimaryBtn) {
             void vscode.env.openExternal(vscode.Uri.parse(result.htmlUrl));
+        } else if (openAltBtn && alt && picked === openAltBtn) {
+            void vscode.env.openExternal(vscode.Uri.parse(alt.htmlUrl));
         }
         return false;
     } finally {
@@ -161,8 +201,8 @@ async function doDownloadAndInstallExtensionUpdate(result: UpdateCheckResult): P
 }
 
 /**
- * 管理 MCDevBench 扩展自身的后台自动版本检查（启动时 + 每隔 30 分钟 ETag 条件轮询），
- * 当发现 GitHub Releases 存在新版本时弹出 VS Code 原生通知。
+ * 管理 MCDevBench 扩展自身的后台自动版本检查（启动时 + 每隔 30 分钟双源 ETag 条件轮询），
+ * 同时检查 GitHub 与 Gitee Releases，当发现新版本时弹出 VS Code 原生通知。
  */
 export class ExtensionUpdateManager implements vscode.Disposable {
     private _disposed = false;
@@ -171,8 +211,8 @@ export class ExtensionUpdateManager implements vscode.Disposable {
     private _configSub?: vscode.Disposable;
     private _checkInFlight: Promise<void> | undefined;
 
-    private _cachedEtag?: string;
-    private _cachedPayload?: unknown;
+    private _cachedEtags: Partial<Record<UpdateSourcePlatform, string>> = {};
+    private _cachedPayloads: Partial<Record<UpdateSourcePlatform, unknown>> = {};
     private _notifiedVersionInSession?: string;
 
     constructor(private readonly _context: vscode.ExtensionContext) {
@@ -257,17 +297,28 @@ export class ExtensionUpdateManager implements vscode.Disposable {
             return;
         }
 
-        const result = await checkLatestGithubRelease({
-            etag: this._cachedEtag,
-            cachedPayload: this._cachedPayload,
-            onRawPayload: (payload, etag) => {
-                this._cachedPayload = payload;
-                this._cachedEtag = etag;
+        const result = await checkLatestRelease({
+            etags: this._cachedEtags,
+            cachedPayloads: this._cachedPayloads,
+            onRawPayload: (source, payload, etag) => {
+                this._cachedPayloads[source] = payload;
+                if (etag) {
+                    this._cachedEtags[source] = etag;
+                }
             },
         });
 
-        if (result.etag) {
-            this._cachedEtag = result.etag;
+        if (result.sourceResults) {
+            for (const [src, srcRes] of Object.entries(result.sourceResults) as [
+                UpdateSourcePlatform,
+                UpdateCheckResult | undefined,
+            ][]) {
+                if (srcRes?.etag) {
+                    this._cachedEtags[src] = srcRes.etag;
+                }
+            }
+        } else if (result.source && result.etag) {
+            this._cachedEtags[result.source] = result.etag;
         }
 
         if (this._disposed || this.isNotificationHidden()) {
@@ -293,14 +344,15 @@ export class ExtensionUpdateManager implements vscode.Disposable {
 
     private async promptUpdateNotification(result: UpdateCheckResult, latestVersion: string): Promise<void> {
         const isZh = vscode.env.language.toLowerCase().startsWith('zh');
+        const sourceLabel = getUpdateSourceDisplayName(result.source);
         const autoInstallBtn = isZh ? '拉取并自动安装' : 'Download & Install';
-        const downloadBtn = isZh ? '前往 GitHub 下载' : 'Open GitHub Release';
+        const downloadBtn = isZh ? `前往 ${sourceLabel} 下载` : `Open ${sourceLabel} Release`;
         const ignoreBtn = isZh ? '忽略此版本' : 'Ignore This Version';
 
         const picked = await vscode.window.showInformationMessage(
             isZh
-                ? `发现新版本 MCDevBench v${latestVersion}（当前版本 v${result.currentVersion}）！`
-                : `New version MCDevBench v${latestVersion} is available (current: v${result.currentVersion})!`,
+                ? `发现新版本 MCDevBench v${latestVersion}（当前版本 v${result.currentVersion}，来源：${sourceLabel}）！`
+                : `New version MCDevBench v${latestVersion} is available (current: v${result.currentVersion}, source: ${sourceLabel})!`,
             autoInstallBtn,
             downloadBtn,
             ignoreBtn

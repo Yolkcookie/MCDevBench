@@ -97,7 +97,8 @@ public final class LicenseActivity extends NlActivity {
 
     private static final String NOTICES_TEXT =
             "MCDevBench (Android 连接器与跨端研发工作台)\n"
-            + "仓库: https://github.com/Yolkcookie/MCDevBench\n"
+            + "GitHub: https://github.com/Yolkcookie/MCDevBench\n"
+            + "Gitee: https://gitee.com/Yolkcookie/mcdev-bench\n"
             + "========================================\n\n"
             + "本项目由 Yolkcookie 深度整合与二次定制，完整保留各上游项目与第三方开源组件的版权与许可证：\n\n"
             + "1. MCDevTool / mcdev-tools (mcdk 原生核心与 VS Code 扩展宿主)\n"

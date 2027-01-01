@@ -36,11 +36,12 @@ import dev.netherlink.app.ui.Ui;
  * MCDevBench 手机端 VS Code 同款设置与关于中心：
  * - 外观主题（跟随系统 / 明亮模式 / 暗黑模式）
  * - 连接设置（开机自动连接电脑）
- * - 更新与维护（检查更新：支持从配对设备中拉取更新 / 从 GitHub 上拉取更新、恢复默认设置）
- * - 关于与许可（关于 MCDevBench、开源许可、GitHub 仓库）
+ * - 更新与维护（检查更新：支持从配对设备中拉取更新 / 从 GitHub 或 Gitee 仓库拉取更新、恢复默认设置）
+ * - 关于与许可（关于 MCDevBench、开源许可、GitHub / Gitee 仓库）
  */
 public final class SettingsActivity extends NlActivity implements AgentClient.Observer {
     private static final String GITHUB_URL = UpdateChecker.GITHUB_REPO_URL;
+    private static final String GITEE_URL = UpdateChecker.GITEE_REPO_URL;
     private static final String[] THEMES = {"跟随系统", "明亮模式", "暗黑模式"};
 
     private Ui ui;
@@ -127,7 +128,7 @@ public final class SettingsActivity extends NlActivity implements AgentClient.Ob
                 R.drawable.ic_activity,
                 p.accent,
                 "检查更新",
-                "从配对设备或 GitHub Releases 检查并拉取最新版连接器",
+                "从配对设备或在线仓库（GitHub / Gitee）检查并拉取最新版连接器",
                 curBadge,
                 v -> showCheckUpdateDialog()
         );
@@ -176,10 +177,25 @@ public final class SettingsActivity extends NlActivity implements AgentClient.Ob
                 v -> openUrl(GITHUB_URL)
         );
         repoRow.setOnLongClickListener(v -> {
-            copyGitHubUrl("已复制仓库地址");
+            copyUrl("MCDevBench GitHub", GITHUB_URL, "已复制 GitHub 仓库地址");
             return true;
         });
         about.addView(repoRow, Ui.fill());
+        about.addView(ui.divider(), Ui.fill());
+
+        View giteeRow = ui.listRow(
+                R.drawable.ic_link,
+                p.accent,
+                "国内镜像仓库（Gitee）",
+                "gitee.com/Yolkcookie/mcdev-bench · 长按复制链接",
+                null,
+                v -> openUrl(GITEE_URL)
+        );
+        giteeRow.setOnLongClickListener(v -> {
+            copyUrl("MCDevBench Gitee", GITEE_URL, "已复制 Gitee 仓库地址");
+            return true;
+        });
+        about.addView(giteeRow, Ui.fill());
 
         body.addView(about, ui.top(Ui.fill(), 6));
         return root;
@@ -257,7 +273,7 @@ public final class SettingsActivity extends NlActivity implements AgentClient.Ob
         setContentView(buildLayout());
     }
 
-    // ---- 检查更新双通道弹窗（配对设备拉取 + GitHub 拉取） --------------------
+    // ---- 检查更新双通道弹窗（配对设备拉取 + GitHub/Gitee 双平台拉取） --------
 
     private void cancelActiveDownload() {
         if (activeDownloadCancel != null) {
@@ -392,10 +408,10 @@ public final class SettingsActivity extends NlActivity implements AgentClient.Ob
             );
             actions.addView(pullFromPcBtn, Ui.fill());
 
-            TextView pullFromGithubBtn = ui.button(
-                    "从 GitHub 上拉取更新",
+            TextView pullFromOnlineBtn = ui.button(
+                    "从在线仓库拉取更新（GitHub / Gitee）",
                     Ui.ButtonStyle.TONAL,
-                    v -> performPullFromGithub(
+                    v -> performPullFromOnlineRepos(
                             dialog,
                             titleView,
                             msgView,
@@ -406,7 +422,7 @@ public final class SettingsActivity extends NlActivity implements AgentClient.Ob
                             renderSelectionHolder[0]
                     )
             );
-            actions.addView(pullFromGithubBtn, ui.top(Ui.fill(), 8));
+            actions.addView(pullFromOnlineBtn, ui.top(Ui.fill(), 8));
 
             TextView closeBtn = ui.button("取消", Ui.ButtonStyle.TONAL, v -> dialog.dismiss());
             actions.addView(closeBtn, ui.top(Ui.fill(), 8));
@@ -495,16 +511,16 @@ public final class SettingsActivity extends NlActivity implements AgentClient.Ob
                 String errMsg = err != null ? err.optString("message", "无法连接配对设备") : "无法连接配对设备";
                 titleView.setText("无法从配对设备拉取");
                 if ("device_offline".equals(code)) {
-                    msgView.setText("当前尚未连接已配对的电脑。\n\n请先在主页连接电脑端 VS Code，或改用「从 GitHub 上拉取更新」。");
+                    msgView.setText("当前尚未连接已配对的电脑。\n\n请先在主页连接电脑端 VS Code，或改用「从在线仓库拉取更新（GitHub / Gitee）」。");
                 } else if ("not_implemented".equals(code)) {
-                    msgView.setText("当前连接的电脑端 MCDevBench 守护进程版本较旧，尚不支持手机主动拉取更新。\n\n请先升级电脑端扩展，或改用「从 GitHub 上拉取更新」。");
+                    msgView.setText("当前连接的电脑端 MCDevBench 守护进程版本较旧，尚不支持手机主动拉取更新。\n\n请先升级电脑端扩展，或改用「从在线仓库拉取更新（GitHub / Gitee）」。");
                 } else {
                     msgView.setText("从配对设备拉取更新失败：" + errMsg);
                 }
                 actions.addView(ui.button(
-                        "从 GitHub 上拉取更新",
+                        "从在线仓库拉取更新（GitHub / Gitee）",
                         Ui.ButtonStyle.FILLED,
-                        v -> performPullFromGithub(
+                        v -> performPullFromOnlineRepos(
                                 dialog, titleView, msgView, progressWrap, progressBar, progressDetailView, actions, backToSelection
                         )
                 ), Ui.fill());
@@ -515,11 +531,11 @@ public final class SettingsActivity extends NlActivity implements AgentClient.Ob
             JSONObject data = res.optJSONObject("result");
             if (data == null || !data.optBoolean("available")) {
                 titleView.setText("未找到内置更新包");
-                msgView.setText("配对设备上未找到内置连接器 APK 文件，可改用「从 GitHub 上拉取更新」。");
+                msgView.setText("配对设备上未找到内置连接器 APK 文件，可改用「从在线仓库拉取更新（GitHub / Gitee）」。");
                 actions.addView(ui.button(
-                        "从 GitHub 上拉取更新",
+                        "从在线仓库拉取更新（GitHub / Gitee）",
                         Ui.ButtonStyle.FILLED,
-                        v -> performPullFromGithub(
+                        v -> performPullFromOnlineRepos(
                                 dialog, titleView, msgView, progressWrap, progressBar, progressDetailView, actions, backToSelection
                         )
                 ), Ui.fill());
@@ -552,7 +568,7 @@ public final class SettingsActivity extends NlActivity implements AgentClient.Ob
         });
     }
 
-    private void performPullFromGithub(
+    private void performPullFromOnlineRepos(
             Dialog dialog,
             TextView titleView,
             TextView msgView,
@@ -563,11 +579,11 @@ public final class SettingsActivity extends NlActivity implements AgentClient.Ob
             Runnable backToSelection
     ) {
         cancelActiveDownload();
-        titleView.setText("从 GitHub 拉取更新");
-        msgView.setText("正在连接 GitHub Releases 检查最新版本…");
+        titleView.setText("从在线仓库拉取更新");
+        msgView.setText("正在同时连接 GitHub 与 Gitee 检查最新版本…");
         progressWrap.setVisibility(View.VISIBLE);
         progressBar.setIndeterminate(true);
-        progressDetailView.setText("正在查询最新发布信息…");
+        progressDetailView.setText("正在查询双平台最新发布信息…");
         actions.removeAllViews();
         actions.addView(ui.button("取消", Ui.ButtonStyle.TONAL, v -> {
             cancelActiveDownload();
@@ -578,26 +594,42 @@ public final class SettingsActivity extends NlActivity implements AgentClient.Ob
             if (isDestroyed() || !dialog.isShowing()) {
                 return;
             }
+            final String sourceName = result.sourceDisplayName();
             switch (result.status) {
                 case UPDATE_AVAILABLE: {
+                    final String[] activeSourceName = new String[]{sourceName};
                     String summary = "发现新版本 MCDevBench v" + result.latestVersion
-                            + "（当前 v" + result.currentVersion + "），正在直接拉取安装包…";
+                            + "（当前 v" + result.currentVersion + "，来源：" + sourceName + "），正在直接拉取安装包…";
                     if (result.notes != null && !result.notes.isEmpty()) {
                         summary += "\n\n更新摘要：\n" + result.notes;
                     }
                     titleView.setText("正在拉取 v" + result.latestVersion);
                     msgView.setText(summary);
                     progressBar.setIndeterminate(true);
-                    progressDetailView.setText("正在建立 HTTPS 下载连接…");
+                    progressDetailView.setText("正在连接 " + sourceName + " 建立下载通道…");
 
                     UpdateChecker.CancelToken token = new UpdateChecker.CancelToken();
                     activeDownloadCancel = token;
-                    UpdateChecker.downloadApkAsync(
+                    UpdateChecker.downloadApkWithFallbackAsync(
                             this,
-                            result.downloadUrl,
-                            result.latestVersion,
+                            result,
                             token,
                             new UpdateChecker.DownloadCallback() {
+                                @Override
+                                public void onSwitchingSource(
+                                        UpdateChecker.Source fromSource,
+                                        UpdateChecker.Source toSource,
+                                        String reason
+                                ) {
+                                    if (isDestroyed() || !dialog.isShowing() || token.isCancelled()) {
+                                        return;
+                                    }
+                                    activeSourceName[0] = toSource.displayName;
+                                    progressBar.setIndeterminate(true);
+                                    progressDetailView.setText(fromSource.displayName
+                                            + " 拉取失败，正在自动切换至 " + toSource.displayName + " 重试…");
+                                }
+
                                 @Override
                                 public void onProgress(long downloadedBytes, long totalBytes) {
                                     if (isDestroyed() || !dialog.isShowing() || token.isCancelled()) {
@@ -610,14 +642,16 @@ public final class SettingsActivity extends NlActivity implements AgentClient.Ob
                                         progressBar.setProgress(permille);
                                         progressDetailView.setText(String.format(
                                                 Locale.ROOT,
-                                                "已下载 %d%% (%s / %s)",
+                                                "正在从 %s 下载 %d%% (%s / %s)",
+                                                activeSourceName[0],
                                                 pct,
                                                 formatBytes(downloadedBytes),
                                                 formatBytes(totalBytes)
                                         ));
                                     } else {
                                         progressBar.setIndeterminate(true);
-                                        progressDetailView.setText("已下载 " + formatBytes(downloadedBytes));
+                                        progressDetailView.setText("正在从 " + activeSourceName[0]
+                                                + " 下载 " + formatBytes(downloadedBytes));
                                     }
                                 }
 
@@ -638,7 +672,7 @@ public final class SettingsActivity extends NlActivity implements AgentClient.Ob
                                         return;
                                     }
                                     progressWrap.setVisibility(View.GONE);
-                                    titleView.setText("GitHub 拉取失败");
+                                    titleView.setText("在线拉取失败");
                                     msgView.setText("下载新版本 v" + result.latestVersion + " 失败：" + errorMessage
                                             + "\n\n您可以改用「从配对设备中拉取更新」，或在系统浏览器中打开下载链接。");
                                     actions.removeAllViews();
@@ -649,10 +683,20 @@ public final class SettingsActivity extends NlActivity implements AgentClient.Ob
                                                     dialog, titleView, msgView, progressWrap, progressBar, progressDetailView, actions, backToSelection
                                             )
                                     ), Ui.fill());
-                                    actions.addView(ui.button("浏览器打开下载", Ui.ButtonStyle.TONAL, v -> {
+                                    actions.addView(ui.button("浏览器打开 " + sourceName + " 下载", Ui.ButtonStyle.TONAL, v -> {
                                         dialog.dismiss();
                                         openUrl(result.downloadUrl);
                                     }), ui.top(Ui.fill(), 8));
+                                    if (result.hasFallbackDownload()) {
+                                        actions.addView(ui.button(
+                                                "浏览器打开 " + result.fallbackSourceDisplayName() + " 下载",
+                                                Ui.ButtonStyle.TONAL,
+                                                v -> {
+                                                    dialog.dismiss();
+                                                    openUrl(result.fallbackDownloadUrl);
+                                                }
+                                        ), ui.top(Ui.fill(), 8));
+                                    }
                                     actions.addView(ui.button("关闭", Ui.ButtonStyle.TONAL, v -> dialog.dismiss()), ui.top(Ui.fill(), 8));
                                 }
                             }
@@ -662,26 +706,32 @@ public final class SettingsActivity extends NlActivity implements AgentClient.Ob
                 case UP_TO_DATE:
                     progressWrap.setVisibility(View.GONE);
                     titleView.setText("已是最新版本");
-                    msgView.setText("当前安装的 MCDevBench v" + result.currentVersion + " 已是 GitHub 最新发布版本。");
+                    msgView.setText("当前安装的 MCDevBench v" + result.currentVersion
+                            + " 已是最新发布版本（检查来源：" + sourceName + "）。");
                     actions.removeAllViews();
                     actions.addView(ui.button("确定", Ui.ButtonStyle.FILLED, v -> dialog.dismiss()), Ui.fill());
                     break;
                 case NO_RELEASE:
                     progressWrap.setVisibility(View.GONE);
                     titleView.setText("版本状态");
-                    msgView.setText("当前运行版本为 MCDevBench v" + result.currentVersion + "（GitHub 仓库暂无更高正式版 Release）。");
+                    msgView.setText("当前运行版本为 MCDevBench v" + result.currentVersion
+                            + "（GitHub / Gitee 仓库暂无更高正式版 Release）。");
                     actions.removeAllViews();
-                    actions.addView(ui.button("访问仓库", Ui.ButtonStyle.TONAL, v -> {
+                    actions.addView(ui.button("访问 Gitee 仓库", Ui.ButtonStyle.TONAL, v -> {
+                        dialog.dismiss();
+                        openUrl(GITEE_URL);
+                    }), Ui.fill());
+                    actions.addView(ui.button("访问 GitHub 仓库", Ui.ButtonStyle.TONAL, v -> {
                         dialog.dismiss();
                         openUrl(GITHUB_URL);
-                    }), Ui.fill());
+                    }), ui.top(Ui.fill(), 8));
                     actions.addView(ui.button("关闭", Ui.ButtonStyle.FILLED, v -> dialog.dismiss()), ui.top(Ui.fill(), 8));
                     break;
                 case ERROR:
                 default:
                     progressWrap.setVisibility(View.GONE);
-                    titleView.setText("连接 GitHub 失败");
-                    msgView.setText("无法连接 GitHub Releases："
+                    titleView.setText("连接在线仓库失败");
+                    msgView.setText("无法连接 GitHub / Gitee Releases："
                             + (result.errorMessage != null ? result.errorMessage : "网络异常")
                             + "\n\n若手机已与电脑端配对连接，可直接从配对设备中高速拉取更新。");
                     actions.removeAllViews();
@@ -692,9 +742,13 @@ public final class SettingsActivity extends NlActivity implements AgentClient.Ob
                                     dialog, titleView, msgView, progressWrap, progressBar, progressDetailView, actions, backToSelection
                             )
                     ), Ui.fill());
-                    actions.addView(ui.button("浏览器打开 Releases", Ui.ButtonStyle.TONAL, v -> {
+                    actions.addView(ui.button("浏览器打开 Gitee Releases", Ui.ButtonStyle.TONAL, v -> {
                         dialog.dismiss();
-                        openUrl(UpdateChecker.RELEASES_PAGE_URL);
+                        openUrl(UpdateChecker.GITEE_RELEASES_PAGE_URL);
+                    }), ui.top(Ui.fill(), 8));
+                    actions.addView(ui.button("浏览器打开 GitHub Releases", Ui.ButtonStyle.TONAL, v -> {
+                        dialog.dismiss();
+                        openUrl(UpdateChecker.GITHUB_RELEASES_PAGE_URL);
                     }), ui.top(Ui.fill(), 8));
                     actions.addView(ui.button("关闭", Ui.ButtonStyle.TONAL, v -> dialog.dismiss()), ui.top(Ui.fill(), 8));
                     break;
@@ -755,6 +809,8 @@ public final class SettingsActivity extends NlActivity implements AgentClient.Ob
                 + "系统：Android " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ")\n\n"
                 + "面向网易《我的世界》模组开发的跨端同步热重载与低延迟投屏调试连接器。\n\n"
                 + "维护者：Yolkcookie\n"
+                + "GitHub：" + GITHUB_URL + "\n"
+                + "Gitee：" + GITEE_URL + "\n"
                 + "上游致谢：Zero123、Dofes";
         OreDialog.show(
                 this,
@@ -763,9 +819,9 @@ public final class SettingsActivity extends NlActivity implements AgentClient.Ob
                 info,
                 "关闭",
                 null,
-                "打开 GitHub",
+                "打开 Gitee",
                 false,
-                () -> openUrl(GITHUB_URL)
+                () -> openUrl(GITEE_URL)
         );
     }
 
@@ -779,14 +835,14 @@ public final class SettingsActivity extends NlActivity implements AgentClient.Ob
         try {
             startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
         } catch (ActivityNotFoundException e) {
-            copyGitHubUrl("未找到浏览器，已复制仓库地址");
+            copyUrl("MCDevBench 链接", url, "未找到浏览器，已复制链接");
         }
     }
 
-    private void copyGitHubUrl(String toast) {
+    private void copyUrl(String label, String url, String toast) {
         ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
         if (cm != null) {
-            cm.setPrimaryClip(ClipData.newPlainText("MCDevBench GitHub", GITHUB_URL));
+            cm.setPrimaryClip(ClipData.newPlainText(label, url));
             Toast.makeText(this, toast, Toast.LENGTH_SHORT).show();
         }
     }

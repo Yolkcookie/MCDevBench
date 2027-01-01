@@ -9,7 +9,7 @@
 | 项目名称 | 原作者 | 上游仓库 | 开源许可证 | 在本仓库中的位置 |
 | --- | --- | --- | --- | --- |
 | **MCDevTool / mcdev-tools** | Zero123 & Dofes | https://github.com/GitHub-Zero123/MCDevTool 、 https://github.com/Dofes/mcdev-tools | BSD 3-Clause & MIT | `native/mcdevtool/`、`src/`、`webview/`、`bin/native/windows/x64/mcdk.exe`、`mcdk-api.dll`、`mcdev-lane-shim.dll` |
-| **NetherLink (`nlk` & `nl_apk_host`)** | Zero123 | https://github.com/GitHub-Zero123/NetherLink | BSD 3-Clause | `native/netherlink/`、`bin/native/windows/x64/nlk.exe`、`nl_apk_host.exe`、`nl_guest_dynarmic.dll`、`bin/android/MCDevBench-1.6.0.apk` |
+| **NetherLink (`nlk` & `nl_apk_host`)** | Zero123 | https://github.com/GitHub-Zero123/NetherLink | BSD 3-Clause | `native/netherlink/`、`bin/native/windows/x64/nlk.exe`、`nl_apk_host.exe`、`nl_guest_dynarmic.dll`、`bin/android/MCDevBench-1.6.1.apk` |
 | **NEMC-Dev-Runner（动态转译器「虚拟内存映射」引擎）** | etrnex-studio | https://github.com/etrnex-studio/NEMC-Dev-Runner | Apache-2.0 | `native/nemc-dev-runner/`、`bin/native/windows/x64/nemc-dev-runner.exe`、`bin/native/windows/x64/licenses/netherlink/LICENSE-NEMC-Dev-Runner-Apache-2.0.txt` |
 | **MCPerfLimiter** | Zero123 | https://github.com/GitHub-Zero123/mc-perf-limiter | MIT | `native/mcdevtool/tools/mcdk_api/src/perf_limiter.cpp`、`native/mcdevtool/tools/gpu_hook/`、`src/perfLimiter/` |
 | **ApkStart（运行时思路参考）** | RoutineMiku | https://github.com/RoutineMiku/apkstart | MIT | `src/emulator/`（无 Electron 壳重写的 Google 官方 Android Emulator 自举、4KB ext4 数据盘初始化与黑窗压制设计） |

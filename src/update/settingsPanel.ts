@@ -455,7 +455,7 @@ function buildVisualSettingsHtml(initial: VisualSettingsSnapshot, cspSource: str
       <div class="setting-row">
         <div class="setting-info">
           <div class="setting-title">不显示扩展更新通知</div>
-          <div class="setting-desc">开启后不再自动检测 MCDevBench 扩展版本更新（默认在每次启动及每隔半小时检查一次 GitHub 新版本）</div>
+          <div class="setting-desc">开启后不再自动检测 MCDevBench 扩展版本更新（默认在每次启动及每隔半小时检查一次 GitHub / Gitee 新版本）</div>
         </div>
         <div class="setting-ctrl"><input type="checkbox" id="chk_hideExtensionUpdateNotification" /></div>
       </div>
